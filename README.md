@@ -58,14 +58,16 @@ python -m ventflow.data.check_db     # DB 접속과 필요한 테이블 점검
 
 ### 3. 학습과 평가
 
-```bash
-# 기반 모델 p(Y|H) (5.2의 1단계). Apple Silicon MPS에서 약 45분
-python -m ventflow.train --run profiti_base
-python -m ventflow.evaluate --run profiti_base
+주력 모델은 전략 a(0 발관, 1 유지)를 조건으로 넣어 학습한 p(Y|H,a)입니다. 같은 이력 H에 a만 바꿔 두 전략의 경과를 생성합니다(계획서 5.1). 전략 조건이 없는 p(Y|H)는 조건 효과를 보는 기준입니다.
 
-# 전략 조건 기준선 p(Y|H,a) (5.5)
+```bash
+# 주력: 전략 조건 모델 p(Y|H,a). CUDA에서 약 50분
 python -m ventflow.train --run profiti_strategy --strategy
 python -m ventflow.evaluate --run profiti_strategy
+
+# 기준: 전략 조건 없는 p(Y|H)
+python -m ventflow.train --run profiti_base
+python -m ventflow.evaluate --run profiti_base
 ```
 
 결과는 `outputs/<run>/`에 저장됩니다.
@@ -85,9 +87,9 @@ python -m ventflow.evaluate --run profiti_strategy
 | `--k 4`, `--max-queries 256` | 환자별 유지 사례 표집 수, 사례당 질의 상한 |
 | `--split test` (evaluate) | 테스트 분할 채점. 모든 선택이 끝난 뒤 한 번만 씁니다(계획서 5.3) |
 
-### 4. 전략별 생성: classifier guidance (계획서 5.2의 2단계)
+### 4. (비교 분석) classifier guidance (계획서 5.2의 2단계)
 
-기반 p(Y|H) 모델의 이력 인코더를 고정하고 전략 분류기 p_φ(a | H, Y)를 학습한 뒤, p(Y|H)의 제안 표본을 분류기 확률로 재표집해 발관·유지 경과를 생성합니다.
+처음 계획한 주력 방법이었으나, 검증 결과 발관 경과를 충분히 만들지 못해 비교 분석으로 남겼습니다(계획서 5.2 전환 기록). 기반 p(Y|H) 모델의 이력 인코더를 고정하고 전략 분류기 p_φ(a | H, Y)를 학습한 뒤, p(Y|H)의 제안 표본을 분류기 확률로 재표집해 발관·유지 경과를 생성합니다.
 
 ```bash
 # 분류기 학습 → outputs/guided_row/classifier.pt, report.json
