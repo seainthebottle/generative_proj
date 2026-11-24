@@ -22,6 +22,8 @@ class Variable:
     convert: dict[int, Callable[[np.ndarray], np.ndarray]] = field(default_factory=dict)
     arterial_only: bool = False  # 혈액가스: 같은 검체의 Specimen Type(52033)이 동맥혈인 것만
     text: bool = False  # 범주 기록(값은 문자열)
+    # 범주 기록을 순서 점수로 바꿔 수치 관측(obs_chart)으로 쓴다. 키는 앞뒤 공백을 뗀 기록값. 없는 값은 버리고 집계한다.
+    text_map: dict[str, float] | None = None
 
 
 def _f_to_c(v):
@@ -68,6 +70,14 @@ VARIABLES: list[Variable] = [
     # 산소
     Variable("oxygen_flow", "chart", (223834,), 0, 80),
     Variable("oxygen_flow_additional", "chart", (227287,), 0, 80),
+    # 기도(4.1). 범주 기록을 순서 점수로(클수록 기도 보호가 약하거나 분비물이 많음). SBT·NIF는 쓰지 않는다(4.1).
+    Variable("cough_reflex", "chart", (223905,), text_map={"Intact": 0, "Impaired": 1, "Absent": 2}),
+    Variable("cough_effort", "chart", (223991,), text_map={"Strong": 0, "Weak": 1, "None": 2}),
+    Variable("sputum_amount", "chart", (224373,),
+             text_map={"None": 0, "Scant": 1, "Small": 2, "Moderate": 3, "Copious": 4}),
+    Variable("sputum_consistency", "chart", (224369,),
+             text_map={"Thin": 0, "Frothy": 0, "Thick": 1, "Tenacious": 2, "Plug": 2}),
+    Variable("subglottal_suction", "chart", (226169,), text_map={"0": 0, "1": 1}),
     # 범주 기록(support_state·FiO₂ 환산·환기 모드에 쓴다)
     Variable("o2_device", "chart", (226732,), text=True),
     Variable("ventilator_mode", "chart", (223849, 229314), text=True),

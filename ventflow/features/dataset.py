@@ -88,6 +88,11 @@ def build_target_obs(obs: pd.DataFrame, fio2_eff: pd.DataFrame, vent, text) -> p
 
 
 # ----------------------------------------------------------------------------- 특성 공간
+STATIC_NUM_LEGACY = ("age", "vent_elapsed_log1p_h", "icu_elapsed_log1p_h")
+# prior_imv_log1p: 이번 입실에서 현재 환기 구간 이전의 침습 환기 구간 수(= 이전 발관 실패·재삽관 횟수), log1p
+STATIC_NUM_DEFAULT = STATIC_NUM_LEGACY + ("prior_imv_log1p",)
+
+
 @dataclass
 class FeatureSpace:
     hist_vars: list[str]
@@ -96,8 +101,9 @@ class FeatureSpace:
     out_scalers: dict[str, TR.Scaler] = field(default_factory=dict)
     static_scalers: dict[str, TR.Scaler] = field(default_factory=dict)
     cat_vocab: dict[str, list[str]] = field(default_factory=dict)
+    # 정적 연속 공변량. 체크포인트마다 저장해, 목록이 늘어도 예전 모델은 학습 때의 목록으로 조립한다.
+    static_num: tuple[str, ...] = field(default_factory=lambda: STATIC_NUM_DEFAULT)
 
-    STATIC_NUM = ("age", "vent_elapsed_log1p_h", "icu_elapsed_log1p_h")
     STATIC_CAT = ("gender", "first_careunit", "admission_type")
 
     @property
@@ -122,6 +128,7 @@ class FeatureSpace:
             out_scalers=sc(d["out_scalers"]),
             static_scalers=sc(d["static_scalers"]),
             cat_vocab={k: list(v) for k, v in d["cat_vocab"].items()},
+            static_num=tuple(d.get("static_num", STATIC_NUM_LEGACY)),  # 키가 없으면 도입 전 체크포인트
         )
 
     def to_raw(self, var: str, y: np.ndarray) -> np.ndarray:
@@ -138,6 +145,7 @@ class FeatureSpace:
             "out_scalers": {k: vars(s) for k, s in self.out_scalers.items()},
             "static_scalers": {k: vars(s) for k, s in self.static_scalers.items()},
             "cat_vocab": self.cat_vocab,
+            "static_num": list(self.static_num),
             "logit_eps": TR.LOGIT_EPS,
         }
 
@@ -164,12 +172,23 @@ def fit_feature_space(
         fs.out_scalers[v] = TR.Scaler.fit(tr.forward(vals), apply=tr.kind != "binary")
     tc = cases[cases.split == "train"]
     st = static_frame(tc, stays)
-    for c in fs.STATIC_NUM:
+    for c in fs.static_num:
         fs.static_scalers[c] = TR.Scaler.fit(st[c].to_numpy())
     s = stays[stays.stay_id.isin(train_stays)]
     for c in fs.STATIC_CAT:
         fs.cat_vocab[c] = sorted(s[c].dropna().astype(str).unique().tolist())
     return fs
+
+
+def prior_imv_episodes(cases: pd.DataFrame, vent: pd.DataFrame) -> pd.Series:
+    """사례별로, 같은 입실에서 현재 환기 구간 시작 전에 끝난 침습 환기 구간 수(이전 재삽관 횟수).
+
+    vent는 mimiciv_derived.ventilation 구간(발관 시각으로 자르기 전). 끝난 구간만 세므로 t₀ 이후 정보가 없다.
+    """
+    imv = vent.loc[vent.ventilation_status == "InvasiveVent", ["stay_id", "endtime"]]
+    m = cases[["stay_id", "vent_start"]].reset_index().merge(imv, on="stay_id")
+    m = m[m.endtime < m.vent_start]
+    return m.groupby("index").size().reindex(cases.index, fill_value=0).astype(int)
 
 
 def static_frame(cases: pd.DataFrame, stays: pd.DataFrame) -> pd.DataFrame:
@@ -178,6 +197,8 @@ def static_frame(cases: pd.DataFrame, stays: pd.DataFrame) -> pd.DataFrame:
     out["age"] = cases.stay_id.map(s.age).astype(float).to_numpy()
     out["vent_elapsed_log1p_h"] = np.log1p((cases.t0 - cases.vent_start) / pd.Timedelta(hours=1))
     out["icu_elapsed_log1p_h"] = np.log1p((cases.t0 - cases.intime) / pd.Timedelta(hours=1))
+    if "prior_imv_episodes" in cases:
+        out["prior_imv_log1p"] = np.log1p(cases.prior_imv_episodes.to_numpy(dtype=float))
     for c in FeatureSpace.STATIC_CAT:
         out[c] = cases.stay_id.map(s[c]).astype(str).to_numpy()
     return out
@@ -208,7 +229,7 @@ class CaseAssembler:
         self.hourly_death = hs.death.to_numpy().reshape(len(cases), -1)
         st = static_frame(cases, stays)
         self.static_num = np.stack(
-            [fs.static_scalers[c](st[c].to_numpy()) for c in fs.STATIC_NUM], axis=1
+            [fs.static_scalers[c](st[c].to_numpy()) for c in fs.static_num], axis=1
         ).astype(np.float32)
         self.static_cat = np.stack(
             [st[c].map({v: i + 1 for i, v in enumerate(fs.cat_vocab[c])}).fillna(0).to_numpy() for c in fs.STATIC_CAT],

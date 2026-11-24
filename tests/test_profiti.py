@@ -187,3 +187,32 @@ def test_training_reduces_nll(tmp_path):
     after = evaluate_nll(m, val, cfg, device)
     assert after < before - 0.5, (before, after)
     assert hist["best_val_nll"] == pytest.approx(after, abs=1e-6)
+
+
+def test_ext_weight_parts_and_weighted_mean():
+    """가중 NLL은 전략별 NLL의 (가중치 × 질의 수) 가중 평균이고, 가중치 1이면 보통 평균과 같다."""
+    from ventflow.models.training import evaluate_nll_parts
+
+    seed_everything(0)
+    m = _model(n_strategies=2)
+    _randomize_flow(m)
+    val = make_examples(40, seed=3)
+    device = select_device("cpu")
+    p1 = evaluate_nll_parts(m, val, TrainConfig(max_queries=32), device)
+    assert p1["weighted"] == pytest.approx(p1["unweighted"], rel=1e-6)
+    p5 = evaluate_nll_parts(m, val, TrainConfig(max_queries=32, ext_weight=5.0), device)
+    assert p5["unweighted"] == pytest.approx(p1["unweighted"], rel=1e-6)
+    lo, hi = sorted([p5["extubation"], p5["maintain"]])
+    assert lo - 1e-6 <= p5["weighted"] <= hi + 1e-6
+    # 발관 쪽으로 옮겨 간다
+    assert abs(p5["weighted"] - p5["extubation"]) < abs(p1["weighted"] - p1["extubation"])
+
+
+def test_fit_records_strategy_parts():
+    seed_everything(0)
+    m = ProFITi(small_config(n_strategies=2))
+    cfg = TrainConfig(epochs=2, batch_size=32, max_queries=32, ext_weight=3.0)
+    hist = fit(m, make_examples(64, seed=1), make_examples(32, seed=2), cfg, select_device("cpu"), log=lambda s: None)
+    for k in ("val_nll_unweighted", "val_nll_extubation", "val_nll_maintain"):
+        assert len(hist[k]) == 2
+    assert "best_val_nll_extubation" in hist

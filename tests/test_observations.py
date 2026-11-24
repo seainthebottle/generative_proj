@@ -4,7 +4,7 @@ import numpy as np
 import pandas as pd
 
 from ventflow.data import variables as V
-from ventflow.data.observations import _Stats, filter_arterial, tidy_numeric
+from ventflow.data.observations import _Stats, filter_arterial, map_text_scores, tidy_numeric
 from ventflow.data.readiness import latest_value_at, ne_at, readiness_flags, window_counts
 
 T = pd.Timestamp("2150-01-01")
@@ -101,3 +101,29 @@ def test_arterial_filter():
     out = filter_arterial(df, _Stats())
     assert list(out.itemid) == [50820, 50813]
     assert list(out.valuenum) == [7.4, 2.0]
+
+
+def test_airway_text_mapped_to_ordinal_scores():
+    df = pd.DataFrame(
+        {
+            "stay_id": 1,
+            "itemid": [224373, 224373, 223991, 223905, 226169, 224373],
+            "charttime": [h(1)] * 6,
+            "storetime": [h(1.2)] * 5 + [pd.NaT],
+            "valuenum": [np.nan] * 6,
+            "value_text": ["Scant ", "Copious", "Weak", "Absent", "1", "Unknown"],
+        }
+    )
+    st = _Stats()
+    out = map_text_scores(df, V.itemid_to_variable("chart"), st)
+    got = sorted(zip(out["var"], out.value.tolist()))
+    assert got == [("cough_effort", 1.0), ("cough_reflex", 2.0), ("sputum_amount", 1.0), ("sputum_amount", 4.0),
+                   ("subglottal_suction", 1.0)]
+    assert st.d["sputum_amount"]["unmapped"] == 1  # 사전에 없는 값은 버린다
+    assert (out.available_time == h(1.2)).all()
+
+
+def test_no_sbt_or_nif_items_are_extracted():
+    """SBT·NIF 기록은 의료진의 발관 고려를 담으므로 입력에 넣지 않는다(계획서 4.1)."""
+    excluded = {224715, 224716, 224717, 224833, 224740, 224419}
+    assert not excluded & set(V.chart_itemids())

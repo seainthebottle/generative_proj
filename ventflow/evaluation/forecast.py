@@ -31,8 +31,14 @@ def query_metrics(samples: np.ndarray, y: np.ndarray, last: np.ndarray) -> dict[
     return {
         "abs_err": np.abs(med - y),
         "bias": med - y,
+        # 중앙값 기준 bias는 SpO₂처럼 한쪽이 막힌 비대칭 분포에서 보정이 맞아도 0이 아니다.
+        # 평균 기준 bias와 실제 < 중앙값 비율(보정되면 0.5)을 함께 본다.
+        "bias_mean": samples.mean(0) - y,
+        "below_med": (y < med).astype(float),
         "crps": crps_samples(samples, y),
         "covered": ((y >= q10) & (y <= q90)).astype(float),
+        "below_q10": (y < q10).astype(float),  # 아래 꼬리(보정되면 0.1)
+        "above_q90": (y > q90).astype(float),  # 위 꼬리(보정되면 0.1)
         "exact": (np.round(med) == y).astype(float),
         "within1": (np.abs(np.round(med) - y) <= 1).astype(float),
         "lv_abs_err": np.abs(last - y),
@@ -46,7 +52,7 @@ def summarize(df: pd.DataFrame) -> pd.DataFrame:
     기준선 비교는 마지막 값이 있는 질의에서만 한다(lv_*가 NaN이 아닌 질의).
     """
     rows = []
-    metrics = ["abs_err", "bias", "crps", "covered", "exact", "within1"]
+    metrics = ["abs_err", "bias", "bias_mean", "below_med", "crps", "covered", "below_q10", "above_q90", "exact", "within1"]
     for var, g in df.groupby("var"):
         for band, lo, hi in BANDS:
             b = g[(g.time > lo) & (g.time <= hi)]
@@ -58,7 +64,8 @@ def summarize(df: pd.DataFrame) -> pd.DataFrame:
             pm = comp.groupby("subject_id")[metrics + ["lv_abs_err", "lv_exact"]].mean().mean()
             row = {"var": var, "band": band, "patients": int(n_pt), "queries": int(len(comp)),
                    "lv_available": round(len(comp) / max(len(b), 1), 3)}
-            row.update({k: round(float(pm[k]), 4) for k in ("abs_err", "bias", "crps", "covered")})
+            row.update({k: round(float(pm[k]), 4) for k in ("abs_err", "bias", "bias_mean", "below_med", "crps", "covered",
+                                                             "below_q10", "above_q90")})
             row["lv_abs_err"] = round(float(pm["lv_abs_err"]), 4)  # 점예측의 CRPS는 MAE와 같다
             if var in ORDINAL:
                 row.update(exact=round(float(pm["exact"]), 4), within1=round(float(pm["within1"]), 4),

@@ -94,6 +94,25 @@ def tidy_numeric(df: pd.DataFrame, item_to_var: dict[int, str], stats: _Stats) -
     return pd.concat(out, ignore_index=True) if out else pd.DataFrame(columns=OBS_SCHEMA.names)
 
 
+def map_text_scores(df: pd.DataFrame, item_to_var: dict[int, str], stats: _Stats) -> pd.DataFrame:
+    """범주 기록 → 순서 점수 수치 관측. 사전에 없는 값은 버리고 'unmapped'로 집계한다."""
+    df = df.copy()
+    df["var"] = df.itemid.map(item_to_var)
+    df["available_time"] = df.storetime.fillna(df.charttime)
+    out = []
+    for var, g in df.groupby("var", sort=False):
+        tmap = V.BY_NAME[var].text_map
+        v = g.value_text.astype("string").str.strip().map(tmap).astype(float)
+        ok = v.notna().to_numpy()
+        stats.add(var, "rows", len(g))
+        stats.add(var, "unmapped", (~ok).sum())
+        g = g.loc[ok, ["stay_id", "var", "itemid", "charttime", "available_time"]].copy()
+        g["value"] = v[ok].to_numpy(np.float32)
+        stats.add(var, "kept", len(g))
+        out.append(g)
+    return pd.concat(out, ignore_index=True) if out else pd.DataFrame(columns=OBS_SCHEMA.names)
+
+
 def _write(writer: pq.ParquetWriter, df: pd.DataFrame, schema: pa.Schema):
     if len(df):
         writer.write_table(pa.Table.from_pandas(df[schema.names], schema=schema, preserve_index=False))
@@ -102,6 +121,7 @@ def _write(writer: pq.ParquetWriter, df: pd.DataFrame, schema: pa.Schema):
 def extract_chart(conn, s, windows: pd.DataFrame, out: Path, stats: _Stats):
     num_items = [i for v in V.VARIABLES if v.source == "chart" and not v.text for i in v.itemids]
     text_items = [i for v in V.VARIABLES if v.source == "chart" and v.text for i in v.itemids]
+    mapped_items = [i for v in V.VARIABLES if v.source == "chart" and v.text_map for i in v.itemids]
     item_to_var = V.itemid_to_variable("chart")
     sql = f"""
         select ce.stay_id, ce.itemid, ce.charttime, ce.storetime, ce.valuenum,
@@ -112,8 +132,8 @@ def extract_chart(conn, s, windows: pd.DataFrame, out: Path, stats: _Stats):
         where ce.itemid = any(%(items)s) and ce.charttime >= w.lo and ce.charttime <= w.hi
     """
     params = {
-        "text": text_items,
-        "items": num_items + text_items,
+        "text": text_items + mapped_items,
+        "items": num_items + text_items + mapped_items,
         "sid": windows.stay_id.astype(int).tolist(),
         "lo": windows.lo.dt.to_pydatetime().tolist(),
         "hi": windows.hi.dt.to_pydatetime().tolist(),
@@ -133,6 +153,10 @@ def extract_chart(conn, s, windows: pd.DataFrame, out: Path, stats: _Stats):
             df = pd.DataFrame(rows, columns=cols)
             for c in ("charttime", "storetime"):
                 df[c] = pd.to_datetime(df[c])
+            is_mapped = df.itemid.isin(mapped_items)
+            if is_mapped.any():
+                _write(w_num, map_text_scores(df[is_mapped], item_to_var, stats), OBS_SCHEMA)
+            df = df[~is_mapped]
             is_text = df.itemid.isin(text_items)
             t = df[is_text & df.value_text.notna()].copy()
             if len(t):

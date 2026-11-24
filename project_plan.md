@@ -97,7 +97,7 @@ PostgreSQL에서 아래 단위로 조회한다. 각 단위는 중간 수집 파�
 | 자료 | 내용 |
 |---|---|
 | 관측값 | 관측별 긴 형식. 변수, 원래·변환 값과 단위, `charttime`, `storetime`, `available_time`, 검체, 사용 가능 여부 |
-| 과거 원기록 | 수액·배출, 기도(기침·객담·성문하 흡인·SBT), 이뇨제·항생제 원기록 |
+| 과거 원기록 | 수액·배출, 기도(기침·객담·성문하 흡인), 이뇨제·항생제 원기록 |
 | 처치 구간 | 환기(InvasiveVent/NIV/HFNC/Tracheostomy/SupplementalOxygen/None), 진정제, 승압제 구간 |
 | 처치 맥락 | 약물 투여, 환기 모드·설정, 산소 기기·유량·FiO₂, 호흡 관련 관측 |
 | 시간별 상태 | 시간별 환기·사망·censoring(ICU 퇴실) 상태 |
@@ -149,7 +149,7 @@ MIMIC-IV는 PhysioNet credentialed access 자료이며, 데이터 사용 약정(
 | 의식 | gcs_motor, rass |
 | 산소 | oxygen_flow, oxygen_flow_additional |
 | 수액·배출 원기록 | urine_output, gu_irrigation_input, gu_irrigation_output, other_output, volume_input |
-| 기도 | cough_reflex, cough_effort, sputum_amount, subglottal_suction, sbt_started, sbt_stopped, sbt_completed, sbt_deferred |
+| 기도 | cough_reflex, cough_effort, sputum_amount, subglottal_suction |
 | 약물 원기록 | 이뇨제 3종·항생제 8종 투여 여부, 이뇨제 용량(mg) |
 | 수액 요약 8개 | `documented_{input,output,balance,urine}_{6,24}h_ml` (t₀ 시점, 완료된 기록만, 진행 중 주입은 구간 겹침 비율로 배분) |
 | 승압제 | NE equivalent 속도(µg/kg/min)와 기록 여부 |
@@ -161,9 +161,10 @@ MIMIC-IV는 PhysioNet credentialed access 자료이며, 데이터 사용 약정(
 |---|---|
 | 환자 | 나이, 성별, 체중, 키 |
 | 입실 | 입원 유형, ICU 종류 |
-| 환기 경과 | 이번 침습 환기 시작 후 경과 시간, ICU 입실 후 경과 시간, 이번 입실의 이전 발관 실패(재삽관) 횟수, 이번 환기 중 SBT 시행·완료 횟수(48시간 창 밖 포함) |
+| 환기 경과 | 이번 침습 환기 시작 후 경과 시간, ICU 입실 후 경과 시간, 이번 입실의 이전 발관 실패(재삽관) 횟수 |
 | 동반 질환 | 이전 입원의 진단 코드로만 계산한다. 이번 입원의 진단 코드는 퇴원 시 부여되므로 쓰지 않는다(미래 정보) |
 
+- **SBT 기록은 입력에 넣지 않는다.** SBT 시작·중단·완료·연기(224715–224717, 224833)와 RSBI 연기(224740)는 의료진이 이미 발관을 고려하고 있다는 판단을 담고 있어, 환자 상태가 아니라 의료진 의도를 입력하는 셈이 된다. NIF(224419)도 이탈 평가 때 재는 값이라 같은 이유로 넣지 않는다. 이 연구는 SBT 없이도 발관·유지 경과를 예측할 수 있는지를 함께 묻는다. 환기 설정(PEEP, 압력 지원 등)은 낮은 설정이라도 환자 상태 정보로 그대로 쓴다.
 - 승압제·환기 구간은 저장 시각(`storetime`)이 없는 후향 정리 자료다. 구간 시작 시각을 available_time으로 간주하되, 이 자료는 원칙 1(미래 정보 차단)을 완전히 보장하지 못한다는 점을 `input_manifest`에 기록한다.
 
 **변수 유형별 변환:**
@@ -176,11 +177,11 @@ MIMIC-IV는 PhysioNet credentialed access 자료이며, 데이터 사용 약정(
 | 구간 제한 | spo2(0–100), fio2(0.21–1, support_state ≥ 1인 값만) | 구간 [lo, hi]를 0–1로 옮긴 뒤 logit. 경계값은 ε만큼 안쪽으로 당긴다 |
 | 순서형 정수 | gcs_motor(1–6), rass(−5~4) | 학습 시 [값 − 0.5, 값 + 0.5) 균일 잡음을 더해 연속값으로 편다(dequantization). 출력은 반올림하고 범위를 제한한다 |
 | 정수로 기록된 연속값 | spo2, hr, rr, map 등 정수 기록 | 학습 시에만 ±0.5 균일 잡음을 더한 뒤 위 변환을 적용한다 |
-| 이진 표시 | 기도·SBT 표시, 이뇨제·항생제 투여 여부, `spontaneous_rr_zero_recorded`, 동반 질환 | 0/1 그대로. 중심/척도를 적용하지 않는다 |
+| 이진 표시 | 기도 표시, 이뇨제·항생제 투여 여부, `spontaneous_rr_zero_recorded`, 동반 질환 | 0/1 그대로. 중심/척도를 적용하지 않는다 |
 | 승압제 | NE equivalent 속도 | `sign·log1p(\|값\|)` (양 변수와 같음) |
 | 정적 연속 | 나이, 체중, 키 | 그대로 |
 | 경과 시간 | 환기 시작 후·ICU 입실 후·현재 support_state 시작 후 경과 시간 | `log1p(h)` |
-| 횟수 | 이전 재삽관 횟수, SBT 시행·완료 횟수 | `log1p(횟수)` |
+| 횟수 | 이전 재삽관 횟수 | `log1p(횟수)` |
 | 범주형 입력 | 성별, 입원 유형, ICU 종류, 환기 모드 범주, 과거 support_state | 학습되는 embedding. 입력이므로 dequantization하지 않는다 |
 
 - dequantization은 생성 대상(출력)에만 적용한다. 입력에서는 정수·범주 값을 그대로 쓴다.

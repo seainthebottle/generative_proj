@@ -27,6 +27,7 @@ def _setup(val_extreme=False):
             "death_time_from_dod": [False, False],
             "action": [0, 1],
             "split": ["train", "val"],
+            "prior_imv_episodes": [0, 1],
         }
     )
     for c in ("t0", "vent_start", "intime", "outtime", "death_time"):
@@ -171,3 +172,27 @@ def test_strategy_not_revealed_in_anchor_or_static():
     code = fs.out_codes["support_state"]
     assert np.array_equal(a.anchor[code], b.anchor[code])
     assert np.array_equal(a.anchor[fs.out_codes["death"]], b.anchor[fs.out_codes["death"]])
+
+
+def test_prior_imv_episodes_counts_only_finished_earlier_episodes():
+    from ventflow.features.dataset import prior_imv_episodes
+
+    cases = pd.DataFrame({"stay_id": [1, 1, 2], "vent_start": [h(10), h(60), h(10)]})
+    vent = pd.DataFrame({
+        "stay_id": [1, 1, 1, 1, 2],
+        "starttime": [h(0), h(10), h(30), h(60), h(10)],
+        "endtime": [h(5), h(25), h(50), h(90), h(40)],
+        "ventilation_status": ["InvasiveVent", "InvasiveVent", "HFNC", "InvasiveVent", "InvasiveVent"],
+    })
+    # 사례 0: h(5)에 끝난 구간 1개. 사례 1: h(5)·h(25) 2개(HFNC는 세지 않음). 사례 2: 없음
+    assert prior_imv_episodes(cases, vent).tolist() == [1, 2, 0]
+
+
+def test_legacy_feature_space_keeps_three_static_covariates():
+    from ventflow.features.dataset import STATIC_NUM_LEGACY, FeatureSpace
+
+    fs, _ = _asm()
+    d = fs.to_dict()
+    assert len(fs.static_num) == 4
+    d.pop("static_num")
+    assert FeatureSpace.from_dict(d).static_num == STATIC_NUM_LEGACY

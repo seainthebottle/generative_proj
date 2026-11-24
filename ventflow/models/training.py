@@ -36,6 +36,9 @@ class TrainConfig:
     seed: int = 7
     num_workers: int = 0
     pad_multiple: int = 64  # Q·H를 이 배수로 padding(MPS 메모리, collate_examples 참고)
+    # 발관 사례(strategy 0)의 손실 가중치. 1이면 관찰 분포 그대로. 전략 조건 모델에서만 쓴다(train.py에서 막는다).
+    # 학습·검증 모두 같은 가중 목적으로 epoch를 고른다. 가중하지 않은 검증 NLL과 전략별 NLL은 따로 기록한다.
+    ext_weight: float = 1.0
 
 
 class _Collator:
@@ -66,18 +69,38 @@ def make_loader(
     )
 
 
+def case_weights(batch, ext_weight: float) -> torch.Tensor:
+    """사례별 손실 가중치 [B]. 발관(strategy 0)은 ext_weight, 나머지는 1."""
+    w = torch.ones_like(batch.query_time[:, 0])
+    if ext_weight != 1.0:
+        w = torch.where(batch.strategy == 0, torch.full_like(w, ext_weight), w)
+    return w
+
+
 @torch.no_grad()
-def evaluate_nll(model: ProFITi, examples: list[CaseExample], cfg: TrainConfig, device) -> float:
-    """질의 하나당 평균 NLL. 질의 부분집합은 고정 seed로 골라 epoch 간 비교가 가능하다."""
+def evaluate_nll_parts(model: ProFITi, examples: list[CaseExample], cfg: TrainConfig, device) -> dict[str, float]:
+    """질의 하나당 평균 NLL: 가중(학습 목적과 같음), 가중하지 않음, 전략별. 질의 부분집합은 고정 seed."""
     model.eval()
     loader = make_loader(examples, cfg, shuffle=False, seed=cfg.seed + 1)
-    total, count = 0.0, 0
+    acc = {k: [0.0, 0.0] for k in ("weighted", "unweighted", "extubation", "maintain")}
     for batch in loader:
         batch = batch.to(device)
         logp, n = model.log_prob(batch)
-        total += -logp.sum().item()
-        count += int(n.sum().item())
-    return total / max(count, 1)
+        w = case_weights(batch, cfg.ext_weight)
+        nf = n.to(logp.dtype)
+        for k, m in (("weighted", None), ("unweighted", None), ("extubation", batch.strategy == 0), ("maintain", batch.strategy == 1)):
+            if k == "weighted":
+                acc[k][0] += -(w * logp).sum().item(); acc[k][1] += (w * nf).sum().item()
+            elif m is None:
+                acc[k][0] += -logp.sum().item(); acc[k][1] += nf.sum().item()
+            else:
+                acc[k][0] += -logp[m].sum().item(); acc[k][1] += nf[m].sum().item()
+    return {k: (t / c if c > 0 else float("nan")) for k, (t, c) in acc.items()}
+
+
+def evaluate_nll(model: ProFITi, examples: list[CaseExample], cfg: TrainConfig, device) -> float:
+    """질의 하나당 평균 NLL(학습 목적과 같은 가중). ext_weight = 1이면 보통의 평균 NLL."""
+    return evaluate_nll_parts(model, examples, cfg, device)["weighted"]
 
 
 def fit(
@@ -97,7 +120,8 @@ def fit(
     opt = torch.optim.AdamW(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
     pin = device.type == "cuda"
 
-    history = {"train_nll": [], "val_nll": [], "epoch_seconds": []}
+    history = {"train_nll": [], "val_nll": [], "val_nll_unweighted": [], "val_nll_extubation": [],
+               "val_nll_maintain": [], "epoch_seconds": []}
     best_val, best_epoch, best_state, stale = float("inf"), -1, None, 0
 
     for epoch in range(cfg.epochs):
@@ -109,7 +133,8 @@ def fit(
         for batch in loader:
             batch = batch.to(device)
             logp, n = model.log_prob(batch)
-            loss = -logp.sum() / n.sum().clamp(min=1)
+            w = case_weights(batch, cfg.ext_weight)
+            loss = -(w * logp).sum() / (w * n).sum().clamp(min=1)
             opt.zero_grad(set_to_none=True)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
@@ -118,11 +143,15 @@ def fit(
             count += int(n.sum().item())
 
         train_nll = total / max(count, 1)
-        val_nll = evaluate_nll(model, val_examples, cfg, device)
+        parts = evaluate_nll_parts(model, val_examples, cfg, device)
+        val_nll = parts["weighted"]
         history["train_nll"].append(train_nll)
         history["val_nll"].append(val_nll)
+        for k in ("unweighted", "extubation", "maintain"):
+            history[f"val_nll_{k}"].append(parts[k])
         history["epoch_seconds"].append(time.time() - t0)
-        log(f"epoch {epoch + 1:3d}  train NLL {train_nll:.4f}  val NLL {val_nll:.4f}{_memory_note(device)}")
+        log(f"epoch {epoch + 1:3d}  train NLL {train_nll:.4f}  val NLL {val_nll:.4f}"
+            f" (발관 {parts['extubation']:.4f}, 유지 {parts['maintain']:.4f}){_memory_note(device)}")
 
         if val_nll < best_val:
             best_val, best_epoch, stale = val_nll, epoch, 0
@@ -136,6 +165,9 @@ def fit(
     if best_state is not None:
         model.load_state_dict(best_state)
     history.update(best_epoch=best_epoch + 1, best_val_nll=best_val)
+    if best_epoch >= 0:
+        for k in ("unweighted", "extubation", "maintain"):
+            history[f"best_val_nll_{k}"] = history[f"val_nll_{k}"][best_epoch]
     return history
 
 

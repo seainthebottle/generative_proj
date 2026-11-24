@@ -26,6 +26,7 @@ from ventflow.features.dataset import (
     FeatureSpace,
     build_target_obs,
     fit_feature_space,
+    prior_imv_episodes,
     sample_cases,
 )
 from ventflow.models import ProFITi, ProFITiConfig
@@ -71,6 +72,7 @@ def load_inputs(m1: Path, m2: Path, limit_patients: int | None, seed: int):
     vent = pd.read_parquet(m1 / "raw" / "ventilation.parquet")
     vent = vent[vent.stay_id.isin(stay_ids)].copy()
     vent["starttime"], vent["endtime"] = vent.starttime.astype(NS), vent.endtime.astype(NS)
+    cases["prior_imv_episodes"] = prior_imv_episodes(cases, vent)
     vent = truncate_at_extubation(vent, cases[cases.action == 0])
     text = pd.read_parquet(m2 / "obs_text.parquet", filters=filt)
     text["charttime"] = text.charttime.astype(NS)
@@ -93,9 +95,15 @@ def main(argv=None) -> int:
     ap.add_argument("--flow-blocks", type=int, default=3)
     ap.add_argument("--limit-patients", type=int, default=None)
     ap.add_argument("--seed", type=int, default=7)
+    ap.add_argument("--ext-weight", type=float, default=1.0,
+                    help="발관 사례 손실 가중치(전략 조건 모델 전용). p(Y|H)에 쓰면 관찰 분포가 바뀌어 guidance 전제가 깨진다")
     ap.add_argument("--m1", default=str(PROJECT_ROOT / "data" / "m1"))
     ap.add_argument("--m2", default=str(PROJECT_ROOT / "data" / "m2"))
     args = ap.parse_args(argv)
+    if args.ext_weight != 1.0 and not args.strategy:
+        ap.error("--ext-weight는 --strategy(전략 조건 모델)에서만 쓴다. p(Y|H)는 관찰 분포를 그대로 학습해야 한다(5.2).")
+    if args.ext_weight <= 0:
+        ap.error("--ext-weight는 0보다 커야 한다.")
 
     seed_everything(args.seed)
     device = select_device(args.device)
@@ -131,7 +139,7 @@ def main(argv=None) -> int:
         n_hist_vars=len(fs.hist_vars),
         n_out_vars=len(fs.out_vars),
         n_hist_feats=2,
-        n_static=len(FeatureSpace.STATIC_NUM),
+        n_static=len(fs.static_num),
         static_cat_cardinalities=fs.cat_cardinalities(),
         n_strategies=2 if args.strategy else 0,
         d_model=args.d_model,
@@ -140,7 +148,7 @@ def main(argv=None) -> int:
     model = ProFITi(cfg_model)
     cfg = TrainConfig(
         epochs=args.epochs, batch_size=args.batch_size, lr=args.lr, patience=args.patience,
-        max_queries=args.max_queries, max_history=args.max_history, seed=args.seed,
+        max_queries=args.max_queries, max_history=args.max_history, seed=args.seed, ext_weight=args.ext_weight,
     )
     hist = fit(model, train_examples, val_examples, cfg, device)
 
@@ -158,7 +166,8 @@ def main(argv=None) -> int:
     }
     save_checkpoint(out / "model.pt", model, extra=extra)
     write_report(out / "report.json", hist, cfg, device, extra={k: v for k, v in extra.items() if k != "feature_space"})
-    print(json.dumps({k: hist[k] for k in ("best_epoch", "best_val_nll")}, ensure_ascii=False))
+    print(json.dumps({k: hist[k] for k in ("best_epoch", "best_val_nll", "best_val_nll_unweighted",
+                                          "best_val_nll_extubation", "best_val_nll_maintain") if k in hist}, ensure_ascii=False))
     print(f"저장: {out / 'model.pt'}, {out / 'report.json'}")
     return 0
 
