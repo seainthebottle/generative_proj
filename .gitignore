@@ -1,0 +1,18 @@
+# 접속 정보
+.env
+
+# 식별자가 포함될 수 있는 중간 파일과 산출물
+data/
+outputs/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+
+# OS·편집기
+.DS_Store
+.vscode/
+.idea/

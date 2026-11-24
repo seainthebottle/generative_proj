@@ -1,0 +1,9 @@
+# PyTorch는 장치별로 따로 설치한다 (README.md 참고)
+numpy>=1.26
+pandas>=2.1
+pyarrow>=15
+scipy>=1.11
+scikit-learn>=1.4
+psycopg[binary]>=3.1
+python-dotenv>=1.0
+pytest>=8
