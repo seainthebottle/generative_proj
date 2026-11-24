@@ -90,3 +90,34 @@ def test_propensity_classifier_history_only():
     with pytest.raises(ValueError):  # 격자 분류기로 positivity를 내지 않는다
         propensity_extubation(base, StrategyClassifier(ClassifierConfig(d_model=32)), [c[0] for c in items[:2]],
                               torch.device("cpu"))
+
+
+def test_evaluate_scoring_pipeline_end_to_end():
+    """evaluate.py의 사례별 채점(score_case)과 요약이 합성 입력에서 끝까지 도는지."""
+    import pandas as pd
+
+    from ventflow.evaluate import score_case
+    from ventflow.evaluation.events import EVENTS, HOURS, summarize_events
+    from ventflow.evaluation.forecast import summarize
+
+    fs = _fs(3.0, 1.0)
+    s = ConditionalSampler(_model(), fs, torch.device("cpu"), FilterConfig(max_rounds=3, batch_size=4))
+    pairs = [(float(h), fs.out_codes[v]) for h in range(1, HOURS + 1) for v in ("support_state", "death")]
+    orig = make_examples(12, seed=9)
+    ext = [ensure_queries(e, pairs)[0] for e in orig]
+    per_ex, diag = s.sample(ext, [e.strategy for e in orig], n=20, seed=0)
+    rows, ev_rows = [], []
+    for e, x, smp in zip(orig, ext, per_ex):
+        met, evr = score_case(e, x, smp, fs)
+        if met is not None:
+            assert len(met) == len(e.query_time)
+            rows.append(met)
+            ev_rows += evr
+    assert rows and len(ev_rows) == len(rows) * len(EVENTS)
+    for r in ev_rows:
+        assert np.isnan(r["p"]) or 0 <= r["p"] <= 1
+        if r["event"] in ("reintubation", "rescue_ventilation") and r["action"] == 1:
+            assert np.isnan(r["p"])  # 유지 경로에서는 정의하지 않는다
+    summarize(pd.concat(rows, ignore_index=True))
+    ev = pd.DataFrame(ev_rows)
+    summarize_events(ev.assign(action=ev.action.map({0: "extubation", 1: "maintain"})))

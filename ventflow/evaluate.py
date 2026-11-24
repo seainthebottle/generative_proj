@@ -9,7 +9,10 @@
 전략 조건 모델은 관찰된 전략을 조건으로 생성하고, 첫 1시간 support_state가 전략과 모순되는 표본을 버린다
 (정합성 필터, --no-filter로 끔). 사례별 버린 비율은 generation_diagnostics_<split>.csv에 쓴다.
 
-산출: outputs/<run>/heldout_forecast_<split>.csv (변수 × 시간대 환자 평균 지표).
+산출: outputs/<run>/heldout_forecast_<split>.csv (변수 × 시간대 환자 평균 지표),
+heldout_events_<split>.csv·heldout_events_calibration_<split>.csv (24시간 event 확률, 관측 발생률, Brier, 보정 구간).
+생성 질의에는 support_state·death의 1시간 격자(+1…+24h)를 더해 4.4의 사후 제약(사망 단조, 실내 공기 FiO₂ 0.21)과
+event 판정에 쓴다. 1차 지표는 원래 질의에서만 채점하며, 사망 뒤 값 지우기는 event 판정에만 적용한다.
 guidance면 outputs/<classifier>/에 같은 표와 guidance_diagnostics_<split>.csv(사례별 p(발관|H), 버린 비율, ESS,
 신뢰 낮음·positivity 표시)를 쓴다. 화면에는 집계만 출력한다.
 """
@@ -25,10 +28,58 @@ import pandas as pd
 
 from ventflow.config import seed_everything, select_device
 from ventflow.config.settings import PROJECT_ROOT
+from ventflow.evaluation.events import (
+    EVENTS, HOURS, detect_events, follow_up_hours, observed_outcome, postprocess, summarize_events,
+)
 from ventflow.evaluation.forecast import query_metrics, summarize
+from ventflow.guidance.grid import ensure_queries
 from ventflow.features.dataset import CaseAssembler, FeatureSpace, build_target_obs, sample_cases
 from ventflow.models.training import load_checkpoint
 from ventflow.train import load_inputs
+
+
+def score_case(ex, ext, samples: np.ndarray, fs) -> tuple[pd.DataFrame | None, list[dict]]:
+    """사례 하나의 1차 지표(원래 질의)와 event 행.
+
+    ex: 원래 사례(실제 관측), ext: 생성에 쓴 사례(ex의 질의 뒤에 support_state·death 격자를 더한 것),
+    samples: ext 질의의 정규화 표본 [n, Q_ext](정합성 필터로 모자란 행은 NaN).
+    """
+    names = np.array(fs.out_vars)
+    q = len(ex.query_time)
+    sm = samples[np.isfinite(samples).all(axis=1)]
+    if not len(sm):
+        return None, []
+    # 생성값(원래 질의 + event 격자)을 원래 단위로, 4.4 사후 제약
+    names_ext, t_ext = names[ext.query_var], ext.query_time.astype(float)
+    raw_all = np.empty_like(sm, dtype=float)
+    for code in np.unique(ext.query_var):
+        m = ext.query_var == code
+        raw_all[:, m] = fs.to_raw(names[code], sm[:, m])
+    pp_keep, _ = postprocess(t_ext, names_ext, raw_all, clear_after_death=False)  # 1차 지표용
+    pp_ev, _ = postprocess(t_ext, names_ext, raw_all, clear_after_death=True)  # event용
+    y, var = ex.query_value, ex.query_var
+    raw_y, last = np.empty(q), np.full(q, np.nan)
+    for code in np.unique(var):
+        m = var == code
+        raw_y[m] = fs.to_raw(names[code], y[m])
+        if ex.anchor[code, 2] > 0:
+            last[m] = fs.to_raw(names[code], np.array([ex.anchor[code, 0]]))[0]
+    # event: 생성(관찰된 전략으로 생성했으므로 그 전략의 정의) vs 실제 관측(같은 판정 함수)
+    ev_gen = detect_events(t_ext, names_ext, pp_ev, ex.strategy)
+    obs_t, obs_n = ex.query_time.astype(float), names[var]
+    obs_pp, _ = postprocess(obs_t, obs_n, raw_y[None, :], clear_after_death=True)
+    ev_obs = detect_events(obs_t, obs_n, obs_pp, ex.strategy)
+    follow = follow_up_hours(obs_t, obs_n)
+    ev_rows = []
+    for e in EVENTS:
+        g = ev_gen[e]
+        p_e = float(np.mean(g <= HOURS)) if not np.isnan(g).all() else np.nan
+        ev_rows.append({"subject_id": ex.group_id, "action": ex.strategy, "event": e, "p": p_e,
+                        "observed": observed_outcome(float(ev_obs[e][0]), follow[e])})
+    met = query_metrics(pp_keep[:, :q], raw_y, last)
+    met_df = pd.DataFrame({"subject_id": ex.group_id, "action": ex.strategy, "var": names[var],
+                           "time": ex.query_time, **met})
+    return met_df, ev_rows
 
 
 def main(argv=None) -> int:
@@ -109,35 +160,26 @@ def main(argv=None) -> int:
         fcfg = FilterConfig(enabled=not args.no_filter, max_rounds=args.max_rounds, batch_size=args.batch_size,
                             max_history=args.max_history)
         cond = ConditionalSampler(model, fs, device, fcfg)
-    rows, diags = [], []
+    # event 판정·사후 제약용 support_state·death 1시간 격자(이미 있는 질의는 그대로 쓴다)
+    evt_pairs = [(float(h), fs.out_codes[v]) for h in range(1, HOURS + 1) for v in ("support_state", "death")]
+    rows, diags, event_rows = [], [], []
     for s in range(0, len(examples), args.batch_size):
-        chunk = examples[s : s + args.batch_size]
+        orig = examples[s : s + args.batch_size]
+        chunk = [ensure_queries(ex, evt_pairs)[0] for ex in orig]
         if sampler is not None:  # 관찰된 전략으로 guidance 생성(7장: 실제 관측된 전략에서 채점)
             per_ex, d = sampler.sample(chunk, [ex.strategy for ex in chunk], seed=args.seed + s)
         else:  # 전략 조건 모델은 관찰된 전략으로 생성 + 정합성 필터. p(Y|H)는 그대로
             strategies = [ex.strategy for ex in chunk] if cond.conditional else None
             per_ex, d = cond.sample(chunk, strategies, args.samples, seed=args.seed + s)
         diags += [dict(x, case=int(pos[s + b]), observed=int(ex.strategy), p_extubation_given_H=float(p_ext[s + b]),
-                       in_scope=bool(in_scope[s + b])) for b, (x, ex) in enumerate(zip(d, chunk))]
-        for b, ex in enumerate(chunk):
+                       in_scope=bool(in_scope[s + b])) for b, (x, ex) in enumerate(zip(d, orig))]
+        for b, ex in enumerate(orig):
             if not in_scope[s + b]:
                 continue
-            q = len(ex.query_time)
-            sm, y, var = per_ex[b], ex.query_value, ex.query_var
-            sm = sm[np.isfinite(sm).all(axis=1)]  # 정합성 필터로 모자란 행(NaN)은 뺀다
-            if not len(sm):
-                continue  # 실패 사례(진단에 기록)
-            raw_s, raw_y, last = np.empty_like(sm, dtype=float), np.empty(q), np.full(q, np.nan)
-            for code in np.unique(var):
-                m = var == code
-                v = names[code]
-                raw_s[:, m] = fs.to_raw(v, sm[:, m])
-                raw_y[m] = fs.to_raw(v, y[m])
-                if ex.anchor[code, 2] > 0:
-                    last[m] = fs.to_raw(v, np.array([ex.anchor[code, 0]]))[0]
-            met = query_metrics(raw_s, raw_y, last)
-            rows.append(pd.DataFrame({"subject_id": ex.group_id, "action": ex.strategy, "var": names[var],
-                                      "time": ex.query_time, **met}))
+            met_df, ev_rows = score_case(ex, chunk[b], per_ex[b], fs)
+            if met_df is not None:  # 표본이 하나도 없으면 실패 사례(진단에 기록)
+                rows.append(met_df)
+                event_rows += ev_rows
     df = pd.concat(rows, ignore_index=True)
     # 관찰된 전략별(7장: 실제 관측된 전략에서 채점)과 전체
     parts = [summarize(df).assign(action="all")]
@@ -149,6 +191,16 @@ def main(argv=None) -> int:
     suffix += f"_pos{args.positivity_min:g}" if args.positivity_min is not None else ""
     out = run / f"heldout_forecast_{args.split}{suffix}.csv"
     table.to_csv(out, index=False)
+    ev_df = pd.DataFrame(event_rows)
+    ev_sum, ev_cal = summarize_events(ev_df.assign(action=ev_df.action.map({0: "extubation", 1: "maintain"})))
+    ev_sum.to_csv(run / f"heldout_events_{args.split}{suffix}.csv", index=False)
+    ev_cal.to_csv(run / f"heldout_events_calibration_{args.split}{suffix}.csv", index=False)
+    with pd.option_context("display.width", 200):
+        print("24시간 event(관찰된 전략별, 환자 평균): 예측 확률, 관측 발생률, Brier(발생률 기준선), censoring 비율")
+        print("  유지 경로의 respiratory_failure는 '환기 보조 아래 악화'라 발관 경로와 의미가 다르다(4.4)")
+        cols = [c for c in ("action", "event", "patients", "predicted", "observed_rate", "brier", "brier_base", "censored_frac")
+                if c in ev_sum]
+        print(ev_sum[cols].to_string(index=False))
     dg = pd.DataFrame(diags)
     label = {0: "발관 관찰", 1: "유지 관찰"}
     if args.propensity:

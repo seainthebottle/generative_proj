@@ -126,3 +126,24 @@ def test_summarize_ignores_filtered_nan_rows():
     out = summarize(s, ("hr", "support_state"), n_paths=5)
     assert all(np.isfinite(out["hr"]["q50"])) and all(np.isfinite(p).all() for p in np.array(out["hr"]["paths"]))
     assert np.allclose(np.array(out["support_state"]["dist"]).sum(1), 1, atol=1e-2)
+
+
+def test_postprocess_grid_death_and_room_air():
+    from ventflow.review.export import postprocess_grid
+
+    times = np.arange(1, 25, dtype=float)
+    vars_ = ("hr", "fio2", "support_state", "death")
+    s = np.zeros((3, 24, 4))
+    s[..., 0] = 80.0
+    s[..., 1] = 0.5
+    s[..., 2] = 1.0
+    s[0, 10, 3] = 1  # 표본 0: 11h에 사망(이후 0으로 돌아가도 단조로 1)
+    s[1, :, 2] = 0  # 표본 1: 내내 실내 공기
+    s[2] = np.nan  # 표본 2: 정합성 필터로 비운 행
+    out = postprocess_grid(s, times, vars_)
+    assert (out[0, 10:, 3] == 1).all() and np.isnan(out[0, 10:, 0]).all() and (out[0, :10, 0] == 80).all()
+    assert (out[1, :, 1] == 0.21).all() and (out[1, :, 0] == 80).all()
+    assert np.isnan(out[2]).all()
+    summ = summarize(out, vars_, n_paths=2)
+    dist = np.array(summ["support_state"]["dist"], dtype=float)
+    assert np.allclose(dist[:10].sum(1), 1) and dist[15, 0] == 1  # 15h에 살아 있는 표본은 표본 1(실내 공기)뿐

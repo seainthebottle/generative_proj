@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import json
 import time
+import warnings
 from pathlib import Path
 from typing import Sequence
 
@@ -62,20 +63,41 @@ def summarize(samples: np.ndarray, variables: Sequence[str], n_paths: int) -> di
         s = samples[:, :, j]
         if not np.isfinite(s).any():
             continue
-        s = s[np.isfinite(s).all(axis=1)]  # 정합성 필터로 모자란 표본(NaN 행)은 뺀다
+        s = s[np.isfinite(s).any(axis=1)]  # 정합성 필터로 비운 표본(전부 NaN인 행)은 뺀다
         kind = kinds.get(v, "continuous")
         nd = 3 if v in ("fio2", "ph", "death") else 2
-        if kind == "state":
-            st = np.rint(s).astype(int)
-            dist = np.stack([(st == k).mean(0) for k in range(len(SUPPORT_STATES))], axis=1)  # [T, K]
-            out[v] = {"dist": [_r(row, 3) for row in dist]}
-        elif kind == "event":
-            out[v] = {"p": _r(np.nanmean(s, 0), 3)}
-        else:
-            q10, q50, q90 = np.nanquantile(s, [0.1, 0.5, 0.9], axis=0)
-            out[v] = {"q10": _r(q10, nd), "q50": _r(q50, nd), "q90": _r(q90, nd),
-                      "paths": [_r(p, nd) for p in s[:n_paths]]}
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)  # 사망 뒤 지운 값(NaN)만 남은 시각
+            if kind == "state":
+                # 그 시각에 살아 있는 표본 중 상태 분포(사망은 death 확률로 따로 보인다)
+                fin = np.isfinite(s)
+                st = np.where(fin, np.rint(np.nan_to_num(s)), -1).astype(int)
+                alive = np.maximum(fin.sum(0), 1)
+                dist = np.stack([(st == k).sum(0) / alive for k in range(len(SUPPORT_STATES))], axis=1)  # [T, K]
+                dist[fin.sum(0) == 0] = np.nan
+                out[v] = {"dist": [_r(row, 3) for row in dist]}
+            elif kind == "event":
+                out[v] = {"p": _r(np.nanmean(s, 0), 3)}
+            else:
+                q10, q50, q90 = np.nanquantile(s, [0.1, 0.5, 0.9], axis=0)
+                out[v] = {"q10": _r(q10, nd), "q50": _r(q50, nd), "q90": _r(q90, nd),
+                          "paths": [_r(p, nd) for p in s[:n_paths]]}
     return out
+
+
+def postprocess_grid(samples: np.ndarray, times: np.ndarray, variables: Sequence[str]) -> np.ndarray:
+    """[n, T, V] 격자 표본에 4.4 사후 제약(사망 단조·사망 뒤 값 지우기, 실내 공기 FiO₂ 0.21)을 적용."""
+    from ventflow.evaluation.events import postprocess
+
+    n, T, V = samples.shape
+    names = np.repeat(np.asarray(variables), T)  # 변수별로 T개씩
+    tt = np.tile(np.asarray(times, float), V)
+    flat = np.transpose(samples, (0, 2, 1)).reshape(n, V * T)
+    rows = np.isfinite(flat).any(axis=1)  # 정합성 필터로 비운 행은 그대로 둔다
+    out = flat.copy()
+    if rows.any():
+        out[rows], _ = postprocess(tt, names, flat[rows], clear_after_death=True)
+    return np.transpose(out.reshape(n, V, T), (0, 2, 1))
 
 
 def select_cases(cases, split: str, n_cases: int, rng: np.random.Generator) -> np.ndarray:
@@ -108,7 +130,8 @@ def build_payload(forecasters: Sequence[Forecaster], displays: list[dict], sampl
             samp = sample_fn(f, cond)
             diags = (diag_store or {}).get(cond.key) or []
             for b, case in enumerate(per_case):
-                case["forecasts"][sid] = summarize(samp[b], grid.variables, n_paths)
+                case["forecasts"][sid] = summarize(postprocess_grid(samp[b], grid.times, grid.variables),
+                                                   grid.variables, n_paths)
                 if b < len(diags):
                     keep = ("discard_frac", "n_kept", "failed", "ess_frac", "low_ess")
                     case.setdefault("diag", {})[sid] = {k: (round(float(diags[b][k]), 4) if isinstance(diags[b][k], float)

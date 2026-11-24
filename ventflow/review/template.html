@@ -431,7 +431,7 @@ function tableView(main, c) {
         let txt;
         if (f.q50) txt = `${fmt(f.q50[h - 1], v.key)} (${fmt(f.q10[h - 1], v.key)}–${fmt(f.q90[h - 1], v.key)})`;
         else if (f.p) txt = (f.p[h - 1] * 100).toFixed(1) + "%";
-        else if (f.dist) { const d = f.dist[h - 1], k = d.indexOf(Math.max(...d)); txt = `${META.support_states[k]} ${Math.round(d[k] * 100)}%`; }
+        else if (f.dist) { const d = f.dist[h - 1].map(x => x || 0), k = d.indexOf(Math.max(...d)); txt = d[k] > 0 ? `${META.support_states[k]} ${Math.round(d[k] * 100)}%` : "–"; }
         el("td", { text: txt }, tr);
       }
       el("td", { text: c.actual[v.key] ? c.actual[v.key][0].length : 0 }, tr);
