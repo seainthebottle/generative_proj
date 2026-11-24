@@ -1,0 +1,169 @@
+"""모델과 무관한 생성 인터페이스.
+
+검토 화면은 모델 내부(정규화 공간, 질의 정렬, 조건 방식)를 모른다. 모델은 다음만 제공한다.
+
+- name, kind, info: 화면에 표시할 이름·종류·요약(학습 epoch, 검증 NLL 등).
+- conditions: 생성할 수 있는 조건. p(Y | H)는 UNCONDITIONAL 하나, 전략 조건 모델이나
+  guidance 모델은 EXTUBATION·MAINTAIN.
+- sample(ctx, positions, grid, condition, n_samples, seed) → [B, n, T, V] 원래 단위 배열.
+  격자 변수 중 모델이 내지 않는 변수는 NaN.
+
+새 모델(guidance, Flow Matching 등)은 이 프로토콜을 구현하고 register()로 체크포인트의
+architecture 값에 연결하면 export.py를 고치지 않고 화면에 나온다.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, replace
+from pathlib import Path
+from typing import TYPE_CHECKING, Callable, Protocol, Sequence
+
+import numpy as np
+import torch
+
+if TYPE_CHECKING:
+    from ventflow.features.dataset import FeatureSpace
+    from ventflow.models import CaseExample
+
+    from .context import ReviewContext
+
+
+@dataclass(frozen=True)
+class Condition:
+    key: str  # 화면·파일에서 쓰는 식별자
+    label: str
+    strategy: int | None  # 0 발관, 1 유지, None 조건 없음
+
+
+UNCONDITIONAL = Condition("unconditional", "p(Y|H)", None)
+EXTUBATION = Condition("extubation", "발관", 0)
+MAINTAIN = Condition("maintain", "유지", 1)
+
+
+@dataclass(frozen=True)
+class QueryGrid:
+    """표시용 격자. times: (0, 24]의 시각(h), variables: 출력 변수 이름."""
+
+    times: np.ndarray
+    variables: tuple[str, ...]
+
+    @classmethod
+    def hourly(cls, variables: Sequence[str], horizon: int = 24) -> "QueryGrid":
+        return cls(np.arange(1, horizon + 1, dtype=np.float32), tuple(variables))
+
+
+class Forecaster(Protocol):
+    name: str
+    kind: str
+    info: dict
+    conditions: tuple[Condition, ...]
+
+    def sample(
+        self,
+        ctx: "ReviewContext",
+        positions: Sequence[int],
+        grid: QueryGrid,
+        condition: Condition,
+        n_samples: int,
+        seed: int,
+    ) -> np.ndarray: ...
+
+
+# ----------------------------------------------------------------------------- 등록
+_LOADERS: dict[str, Callable[[Path, torch.device], Forecaster]] = {}
+
+
+def register(architecture: str):
+    def deco(fn: Callable[[Path, torch.device], Forecaster]):
+        _LOADERS[architecture] = fn
+        return fn
+
+    return deco
+
+
+def load_forecaster(run_dir: Path, device: torch.device) -> Forecaster:
+    """outputs/<run>/model.pt의 architecture로 어댑터를 고른다."""
+    payload = torch.load(run_dir / "model.pt", map_location="cpu", weights_only=False)
+    arch = payload.get("architecture")
+    if arch not in _LOADERS:
+        raise ValueError(f"검토 화면에 등록되지 않은 모델입니다: {arch} ({run_dir})")
+    return _LOADERS[arch](run_dir, device)
+
+
+def _report_summary(run_dir: Path) -> dict:
+    p = run_dir / "report.json"
+    if not p.exists():
+        return {}
+    r = json.loads(p.read_text(encoding="utf-8"))
+    out = {k: r[k] for k in ("best_epoch", "best_val_nll", "device") if k in r}
+    if "best_val_nll" in out:
+        out["best_val_nll"] = round(float(out["best_val_nll"]), 4)
+    return out
+
+
+# ----------------------------------------------------------------------------- ProFITi
+class ProFITiForecaster:
+    kind = "ProFITi"
+
+    def __init__(self, name: str, model, fs: "FeatureSpace", device: torch.device, info: dict | None = None,
+                 batch_size: int = 16, max_history: int = 1024):
+        self.name = name
+        self.model = model.to(device).eval()
+        self.fs = fs
+        self.device = device
+        self.batch_size = batch_size
+        self.max_history = max_history  # 평가(ventflow.evaluate)와 같은 이력 상한
+        cfg = model.cfg
+        self.conditions = (UNCONDITIONAL,) if cfg.n_strategies == 0 else (EXTUBATION, MAINTAIN)
+        self.info = {"sita_norm": cfg.sita_norm, "n_flow_blocks": cfg.n_flow_blocks, "d_model": cfg.d_model,
+                     **(info or {})}
+
+    # 실제 자료 → 사례 → 생성
+    def sample(self, ctx, positions, grid, condition, n_samples, seed):
+        asm = ctx.assembler(self.fs)
+        examples = [asm.example(int(p), rng=None) for p in positions]
+        return self.sample_examples(examples, grid, condition, n_samples, seed)
+
+    def sample_examples(
+        self,
+        examples: list["CaseExample"],
+        grid: QueryGrid,
+        condition: Condition,
+        n_samples: int,
+        seed: int,
+    ) -> np.ndarray:
+        from ventflow.models import collate_examples
+
+        codes = self.fs.out_codes
+        cols = [j for j, v in enumerate(grid.variables) if v in codes]
+        T, V = len(grid.times), len(grid.variables)
+        qt = np.tile(grid.times, len(cols)).astype(np.float32)
+        qv = np.repeat([codes[grid.variables[j]] for j in cols], T).astype(np.int64)
+        out = np.full((len(examples), n_samples, T, V), np.nan)
+        gen = torch.Generator().manual_seed(seed)
+        for s in range(0, len(examples), self.batch_size):
+            chunk = [
+                replace(ex, query_time=qt, query_var=qv, query_value=np.zeros_like(qt),
+                        strategy=ex.strategy if condition.strategy is None else condition.strategy)
+                for ex in examples[s : s + self.batch_size]
+            ]
+            batch = collate_examples(chunk, max_queries=None, max_history=self.max_history, pad_multiple=64).to(self.device)
+            samp = self.model.sample(batch, n_samples, generator=gen).cpu().numpy()[:, :, : len(qt)]  # [n, B, Q]
+            for k, j in enumerate(cols):
+                v = grid.variables[j]
+                block = samp[:, :, k * T : (k + 1) * T]
+                with np.errstate(over="ignore", invalid="ignore"):
+                    raw = self.fs.to_raw(v, block)
+                out[s : s + len(chunk), :, :, j] = np.transpose(raw, (1, 0, 2))
+        return out
+
+
+@register("profiti")
+def _load_profiti(run_dir: Path, device: torch.device) -> ProFITiForecaster:
+    from ventflow.features.dataset import FeatureSpace
+    from ventflow.models.training import load_checkpoint
+
+    model, extra = load_checkpoint(run_dir / "model.pt", device)
+    fs = FeatureSpace.from_dict(extra["feature_space"])
+    return ProFITiForecaster(run_dir.name, model, fs, device, info=_report_summary(run_dir))

@@ -1,0 +1,478 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>VentFlow 사례 검토</title>
+<style>
+:root {
+  color-scheme: light;
+  --page: #f9f9f7; --surface: #fcfcfb; --ink: #0b0b0b; --ink-2: #52514e; --muted: #898781;
+  --grid: #e1e0d9; --axis: #c3c2b7; --border: rgba(11,11,11,0.10); --hist-bg: rgba(11,11,11,0.035);
+  --s1: #2a78d6; --s2: #eb6834; --s3: #1baf7a; --s4: #eda100; --s5: #e87ba4; --s6: #008300; --s7: #6250d6; --s8: #e34948;
+  --o0: #86b6ef; --o1: #5598e7; --o2: #2a78d6; --o3: #1c5cab; --o4: #104281;
+  --warn: #fab219; --crit: #d03b3b; --good: #0ca30c;
+}
+@media (prefers-color-scheme: dark) {
+  :root:where(:not([data-theme="light"])) {
+    color-scheme: dark;
+    --page: #0d0d0d; --surface: #1a1a19; --ink: #f0efec; --ink-2: #c3c2b7; --muted: #898781;
+    --grid: #2c2c2a; --axis: #383835; --border: rgba(255,255,255,0.10); --hist-bg: rgba(255,255,255,0.04);
+    --s1: #3987e5; --s2: #d95926; --s3: #199e70; --s4: #c98500; --s5: #d55181; --s6: #0ca30c; --s7: #9085e9; --s8: #e66767;
+    --o0: #9ec5f4; --o1: #6da7ec; --o2: #3987e5; --o3: #256abf; --o4: #184f95;
+  }
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --page: #0d0d0d; --surface: #1a1a19; --ink: #f0efec; --ink-2: #c3c2b7; --muted: #898781;
+  --grid: #2c2c2a; --axis: #383835; --border: rgba(255,255,255,0.10); --hist-bg: rgba(255,255,255,0.04);
+  --s1: #3987e5; --s2: #d95926; --s3: #199e70; --s4: #c98500; --s5: #d55181; --s6: #0ca30c; --s7: #9085e9; --s8: #e66767;
+  --o0: #9ec5f4; --o1: #6da7ec; --o2: #3987e5; --o3: #256abf; --o4: #184f95;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; }
+body { background: var(--page); color: var(--ink); font: 14px/1.45 system-ui, -apple-system, "Segoe UI", "Malgun Gothic", sans-serif; }
+button, select, input { font: inherit; color: inherit; }
+header { display: flex; align-items: baseline; gap: 16px; flex-wrap: wrap; padding: 14px 20px 10px; border-bottom: 1px solid var(--border); background: var(--surface); }
+header h1 { font-size: 17px; margin: 0; font-weight: 650; }
+header .meta { color: var(--ink-2); font-size: 13px; }
+.dua { margin-left: auto; font-size: 12px; color: var(--ink-2); border: 1px solid var(--border); border-radius: 999px; padding: 2px 10px; }
+.dua b { color: var(--crit); font-weight: 600; }
+.controls { display: flex; align-items: center; gap: 8px 14px; flex-wrap: wrap; padding: 10px 20px; border-bottom: 1px solid var(--border); background: var(--surface); position: sticky; top: 0; z-index: 5; }
+.chip { display: inline-flex; align-items: center; gap: 7px; border: 1px solid var(--border); background: transparent; border-radius: 999px; padding: 3px 11px 3px 8px; cursor: pointer; }
+.chip[aria-pressed="false"] { color: var(--muted); }
+.chip[aria-pressed="false"] .sw { opacity: 0.25; }
+.chip:focus-visible, .case:focus-visible, .tog:focus-visible { outline: 2px solid var(--s1); outline-offset: 2px; }
+.sw { width: 12px; height: 12px; border-radius: 3px; flex: none; }
+.sw.line { height: 3px; border-radius: 2px; }
+.sw.dot { width: 8px; height: 8px; border-radius: 50%; }
+.sw.dash { height: 0; border-top: 2px dashed var(--ink-2); border-radius: 0; }
+.sep { width: 1px; height: 20px; background: var(--border); }
+.tog { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; color: var(--ink-2); }
+.seg { display: inline-flex; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+.seg button { border: 0; background: transparent; padding: 3px 10px; cursor: pointer; color: var(--ink-2); }
+.seg button[aria-pressed="true"] { background: var(--grid); color: var(--ink); font-weight: 600; }
+.note { color: var(--muted); font-size: 12px; }
+.layout { display: grid; grid-template-columns: 220px 1fr; min-height: calc(100% - 110px); }
+aside { border-right: 1px solid var(--border); background: var(--surface); padding: 10px; position: sticky; top: 49px; align-self: start; max-height: calc(100vh - 49px); overflow: auto; }
+aside select { width: 100%; margin-bottom: 8px; padding: 4px 6px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface); }
+.case { display: flex; align-items: center; justify-content: space-between; width: 100%; text-align: left; border: 0; background: transparent; padding: 6px 8px; border-radius: 6px; cursor: pointer; }
+.case:hover { background: var(--hist-bg); }
+.case[aria-current="true"] { background: var(--grid); font-weight: 600; }
+.case small { color: var(--muted); font-weight: 400; font-variant-numeric: tabular-nums; }
+.badge { font-size: 11px; border-radius: 4px; padding: 1px 6px; border: 1px solid var(--border); color: var(--ink-2); white-space: nowrap; }
+main { padding: 16px 20px 40px; min-width: 0; }
+.casehead { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 4px; }
+.casehead h2 { margin: 0; font-size: 18px; }
+.ready { display: flex; gap: 6px; flex-wrap: wrap; margin: 6px 0 14px; font-size: 12px; color: var(--ink-2); }
+.ready span { border: 1px solid var(--border); border-radius: 4px; padding: 1px 6px; }
+.ready .y::before { content: "✓ "; color: var(--good); }
+.ready .n::before { content: "✗ "; color: var(--crit); }
+.ready .u::before { content: "? "; color: var(--muted); }
+h3 { font-size: 13px; font-weight: 600; color: var(--ink-2); margin: 18px 0 8px; letter-spacing: 0.02em; }
+.cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(330px, 1fr)); gap: 12px; }
+.card { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px 6px; position: relative; }
+.card.wide { grid-column: 1 / -1; }
+.card .t { display: flex; justify-content: space-between; align-items: baseline; }
+.card .t b { font-weight: 600; }
+.card .t span { color: var(--muted); font-size: 12px; }
+.card .empty { color: var(--muted); font-size: 12px; padding: 30px 0; text-align: center; }
+svg { display: block; overflow: visible; }
+svg text { fill: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+.legend { display: flex; gap: 12px; flex-wrap: wrap; font-size: 12px; color: var(--ink-2); margin: 4px 0 2px; }
+.legend span { display: inline-flex; align-items: center; gap: 5px; }
+#tip { position: fixed; pointer-events: none; z-index: 20; background: var(--surface); color: var(--ink); border: 1px solid var(--border); border-radius: 8px; padding: 7px 9px; font-size: 12px; box-shadow: 0 4px 16px rgba(0,0,0,0.12); display: none; min-width: 150px; }
+#tip .h { color: var(--ink-2); margin-bottom: 4px; }
+#tip .r { display: flex; align-items: center; gap: 6px; white-space: nowrap; }
+#tip .r b { font-variant-numeric: tabular-nums; }
+#tip .r i { color: var(--muted); font-style: normal; }
+table { border-collapse: collapse; width: 100%; font-size: 12px; background: var(--surface); }
+th, td { border-bottom: 1px solid var(--grid); padding: 4px 8px; text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+th:first-child, td:first-child, th:nth-child(2), td:nth-child(2) { text-align: left; }
+thead th { color: var(--ink-2); font-weight: 600; position: sticky; top: 49px; background: var(--surface); }
+.tablewrap { overflow: auto; border: 1px solid var(--border); border-radius: 10px; }
+@media (max-width: 760px) { .layout { grid-template-columns: 1fr; } aside { position: static; max-height: 240px; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>VentFlow 사례 검토</h1>
+  <span class="meta" id="meta"></span>
+  <span class="dua"><b>●</b> 환자 단위 자료 · 로컬 전용 · 외부 공유·업로드 금지 (DUA, 계획서 2.5)</span>
+</header>
+<div class="controls" id="controls" role="toolbar" aria-label="표시 설정"></div>
+<div class="layout">
+  <aside aria-label="사례 목록">
+    <label class="note" for="filter">관찰된 전략</label>
+    <select id="filter">
+      <option value="all">전체</option>
+      <option value="0">발관 관찰</option>
+      <option value="1">유지 관찰</option>
+    </select>
+    <div id="cases" role="list"></div>
+  </aside>
+  <main id="main"></main>
+</div>
+<div id="tip" role="tooltip"></div>
+
+<script type="application/json" id="review-data">"__REVIEW_DATA__"</script>
+<script>
+"use strict";
+const D = JSON.parse(document.getElementById("review-data").textContent);
+const META = D.meta, SERIES = D.series, CASES = D.cases;
+const VARS = META.variables, GRID = META.grid_times;
+const STRAT = ["발관", "유지"];
+const ORD_RANGE = { rass: [-5, 4], gcs_motor: [1, 6] };
+const S = {
+  idx: 0, filter: "all", hist: 12, paths: false, lv: true, table: false,
+  on: new Set(SERIES.map(s => s.id)),
+};
+const NS = "http://www.w3.org/2000/svg";
+const color = i => `var(--s${(i % 8) + 1})`;
+const sIndex = Object.fromEntries(SERIES.map((s, i) => [s.id, i]));
+
+function el(tag, attrs = {}, parent) {
+  const e = tag.startsWith("svg:") ? document.createElementNS(NS, tag.slice(4)) : document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k === "text") e.textContent = v;
+    else if (k === "class") e.setAttribute("class", v);
+    else if (v !== null && v !== undefined) e.setAttribute(k, v);
+  }
+  if (parent) parent.appendChild(e);
+  return e;
+}
+const fmt = (v, key) => v === null || v === undefined || Number.isNaN(v) ? "–" :
+  (key === "fio2" || key === "ph" ? v.toFixed(3) : Math.abs(v) >= 100 ? v.toFixed(0) : v.toFixed(1));
+const fmtT = t => (t > 0 ? "+" : "") + (Math.round(t * 10) / 10) + "h";
+
+// ------------------------------------------------------------------ 상단
+document.getElementById("meta").textContent =
+  `${META.split} 분할 · 사례 ${CASES.length} · 사례·조건당 샘플 ${META.n_samples} · seed ${META.seed} · ${META.created}`;
+
+function buildControls() {
+  const c = document.getElementById("controls");
+  c.textContent = "";
+  SERIES.forEach((s, i) => {
+    const b = el("button", { class: "chip", "aria-pressed": S.on.has(s.id), title: infoText(s) }, c);
+    el("span", { class: "sw", style: `background:${color(i)}` }, b);
+    el("span", { text: s.label }, b);
+    b.onclick = () => { S.on.has(s.id) ? S.on.delete(s.id) : S.on.add(s.id); buildControls(); render(); };
+  });
+  el("span", { class: "sep" }, c);
+  toggle(c, "예시 경로", "paths");
+  toggle(c, "마지막 값 유지", "lv");
+  toggle(c, "표 보기", "table");
+  el("span", { class: "sep" }, c);
+  el("span", { class: "note", text: "이력" }, c);
+  const seg = el("span", { class: "seg", role: "group", "aria-label": "이력 창" }, c);
+  for (const h of [12, 24, 48]) {
+    const b = el("button", { "aria-pressed": S.hist === h, text: `${h}h` }, seg);
+    b.onclick = () => { S.hist = h; buildControls(); render(); };
+  }
+  const theme = el("button", { class: "chip", text: "밝기 전환", style: "margin-left:auto" }, c);
+  theme.onclick = () => {
+    const r = document.documentElement, dark = getComputedStyle(r).colorScheme === "dark";
+    r.setAttribute("data-theme", dark ? "light" : "dark"); render();
+  };
+  if (S.on.size > 3) el("span", { class: "note", text: "4개 이상 겹치면 색 구분이 어렵습니다. 비교할 것만 켜세요." }, c);
+}
+function toggle(parent, label, key) {
+  const l = el("label", { class: "tog" }, parent);
+  const i = el("input", { type: "checkbox" }, l);
+  i.checked = S[key];
+  i.onchange = () => { S[key] = i.checked; render(); };
+  el("span", { text: label }, l);
+}
+function infoText(s) {
+  const kv = Object.entries(s.info || {}).map(([k, v]) => `${k}: ${v}`).join("\n");
+  return `${s.kind} · ${s.model} · 조건 ${s.condition_label}\n${kv}`;
+}
+
+// ------------------------------------------------------------------ 사례 목록
+function visibleCases() {
+  return CASES.map((c, i) => [c, i]).filter(([c]) => S.filter === "all" || String(c.observed) === S.filter);
+}
+function readyCount(c) {
+  const v = Object.values(c.ready || {});
+  return v.length ? `${v.filter(x => x === true).length}/${v.length}` : "";
+}
+function buildList() {
+  const box = document.getElementById("cases");
+  box.textContent = "";
+  for (const [c, i] of visibleCases()) {
+    const b = el("button", { class: "case", role: "listitem", "aria-current": i === S.idx }, box);
+    const left = el("span", {}, b);
+    el("span", { text: c.id + " " }, left);
+    el("small", { text: readyCount(c) ? `준비 ${readyCount(c)}` : "" }, left);
+    el("span", { class: "badge", text: STRAT[c.observed] + " 관찰" }, b);
+    b.onclick = () => { S.idx = i; buildList(); render(); };
+  }
+}
+document.getElementById("filter").onchange = e => {
+  S.filter = e.target.value;
+  const vc = visibleCases();
+  if (vc.length && !vc.some(([, i]) => i === S.idx)) S.idx = vc[0][1];
+  buildList(); render();
+};
+document.addEventListener("keydown", e => {
+  if (e.target.tagName === "INPUT" || e.target.tagName === "SELECT") return;
+  if (!["ArrowDown", "ArrowUp", "j", "k"].includes(e.key)) return;
+  const vc = visibleCases().map(([, i]) => i), p = vc.indexOf(S.idx);
+  const n = vc[Math.min(vc.length - 1, Math.max(0, p + (e.key === "ArrowDown" || e.key === "j" ? 1 : -1)))];
+  if (n !== undefined && n !== S.idx) { S.idx = n; buildList(); render(); e.preventDefault(); }
+});
+
+// ------------------------------------------------------------------ 축
+function niceTicks(lo, hi, n = 4) {
+  const span = hi - lo || 1, step0 = span / n, mag = Math.pow(10, Math.floor(Math.log10(step0)));
+  const step = [1, 2, 2.5, 5, 10].map(m => m * mag).find(s => s >= step0) || 10 * mag;
+  const out = [];
+  for (let v = Math.ceil(lo / step) * step; v <= hi + 1e-9; v += step) out.push(+v.toFixed(6));
+  return out;
+}
+function frame(svg, W, H, M, xd, yd, opt = {}) {
+  const x = t => M.l + (t - xd[0]) / (xd[1] - xd[0]) * (W - M.l - M.r);
+  const y = v => H - M.b - (v - yd[0]) / (yd[1] - yd[0]) * (H - M.t - M.b);
+  el("svg:rect", { x: x(xd[0]), y: M.t, width: x(0) - x(xd[0]), height: H - M.t - M.b, fill: "var(--hist-bg)" }, svg);
+  for (const v of (opt.yticks || niceTicks(yd[0], yd[1]))) {
+    el("svg:line", { x1: M.l, x2: W - M.r, y1: y(v), y2: y(v), stroke: "var(--grid)", "stroke-width": 1 }, svg);
+    el("svg:text", { x: M.l - 6, y: y(v) + 3.5, "text-anchor": "end", text: opt.yfmt ? opt.yfmt(v) : fmtTick(v) }, svg);
+  }
+  const xt = [-48, -36, -24, -12, -6, 0, 6, 12, 18, 24].filter(t => t >= xd[0] && t <= xd[1] && (xd[0] > -24 || t % 12 === 0 || t > 0));
+  for (const t of xt) el("svg:text", { x: x(t), y: H - M.b + 14, "text-anchor": "middle", text: t === 0 ? "t₀" : (t > 0 ? "+" : "") + t }, svg);
+  el("svg:line", { x1: M.l, x2: W - M.r, y1: H - M.b, y2: H - M.b, stroke: "var(--axis)" }, svg);
+  el("svg:line", { x1: x(0), x2: x(0), y1: M.t - 4, y2: H - M.b, stroke: "var(--ink-2)", "stroke-width": 1 }, svg);
+  return { x, y };
+}
+const fmtTick = v => Math.abs(v) >= 1000 ? (v / 1000) + "k" : String(+v.toFixed(3));
+function obsEnd(svg, c, x, M, H) {
+  if (c.obs_end_h === null || c.obs_end_h === undefined) return;
+  const xe = x(c.obs_end_h);
+  el("svg:line", { x1: xe, x2: xe, y1: M.t, y2: H - M.b, stroke: "var(--ink-2)", "stroke-dasharray": "3 3" }, svg);
+  el("svg:text", { x: xe - 3, y: M.t + 9, "text-anchor": "end", text: c.obs_end_reason }, svg);
+}
+
+// ------------------------------------------------------------------ 연속·순서형 그래프
+function lastValue(c, key) {
+  const h = c.history[key];
+  return h && h[0].length ? h[1][h[1].length - 1] : null;
+}
+function lineChart(card, c, v) {
+  const key = v.key, W = Math.max(300, card.clientWidth - 24), H = 170, M = { l: 40, r: 10, t: 10, b: 22 };
+  const xd = [-S.hist, 24];
+  const hist = c.history[key] ? c.history[key][0].map((t, i) => [t, c.history[key][1][i]]).filter(p => p[0] >= xd[0]) : [];
+  const act = c.actual[key] ? c.actual[key][0].map((t, i) => [t, c.actual[key][1][i]]) : [];
+  const fc = SERIES.filter(s => S.on.has(s.id) && c.forecasts[s.id] && c.forecasts[s.id][key]).map(s => [s, c.forecasts[s.id][key]]);
+  const lv = S.lv ? lastValue(c, key) : null;
+  const vals = [...hist.map(p => p[1]), ...act.map(p => p[1])];
+  for (const [, f] of fc) { vals.push(...f.q10, ...f.q90); if (S.paths) f.paths.forEach(p => vals.push(...p)); }
+  if (lv !== null) vals.push(lv);
+  const fin = vals.filter(Number.isFinite);
+  if (!fin.length) { el("div", { class: "empty", text: "표시할 값 없음" }, card); return; }
+  let yd;
+  if (ORD_RANGE[key]) yd = [ORD_RANGE[key][0] - 0.5, ORD_RANGE[key][1] + 0.5];
+  else {
+    let lo = Math.min(...fin), hi = Math.max(...fin), pad = (hi - lo || Math.abs(hi) * 0.1 || 1) * 0.08;
+    yd = [lo - pad, hi + pad];
+    if (key === "spo2") yd[1] = Math.min(yd[1], 101);
+    if (key === "fio2") yd = [Math.max(0.15, yd[0]), Math.min(1.02, yd[1])];
+  }
+  const svg = el("svg:svg", { width: W, height: H, role: "img", "aria-label": `${v.label} 경과 그래프` }, card);
+  const yt = ORD_RANGE[key] ? Array.from({ length: ORD_RANGE[key][1] - ORD_RANGE[key][0] + 1 }, (_, i) => ORD_RANGE[key][0] + i)
+    .filter((v, _, a) => a.length <= 6 || v % 2 === 0) : undefined;
+  const { x, y } = frame(svg, W, H, M, xd, yd, { yticks: yt });
+  obsEnd(svg, c, x, M, H);
+  const step = !!ORD_RANGE[key];  // 순서형은 계단으로 그린다(값 사이를 잇지 않는다)
+  const pts = (ts, vs) => {
+    const p = ts.map((t, i) => [t, vs[i]]).filter(q => q[1] !== null);
+    return step ? p.flatMap((q, i) => i ? [[q[0], p[i - 1][1]], q] : [q]) : p;
+  };
+  const pathD = p => p.map((q, i) => `${i ? "L" : "M"}${x(q[0]).toFixed(1)},${y(q[1]).toFixed(1)}`).join("");
+  for (const [s, f] of fc) {
+    const col = color(sIndex[s.id]);
+    const up = pts(GRID, f.q90), dn = pts(GRID, f.q10);
+    if (up.length) el("svg:path", { d: pathD(up) + dn.slice().reverse().map(q => `L${x(q[0]).toFixed(1)},${y(q[1]).toFixed(1)}`).join("") + "Z", fill: col, "fill-opacity": 0.14, stroke: "none" }, svg);
+    if (S.paths) for (const p of f.paths) el("svg:path", { d: pathD(pts(GRID, p)), fill: "none", stroke: col, "stroke-width": 1, "stroke-opacity": 0.45 }, svg);
+  }
+  if (lv !== null) el("svg:line", { x1: x(0), x2: x(24), y1: y(lv), y2: y(lv), stroke: "var(--ink-2)", "stroke-width": 1.5, "stroke-dasharray": "5 4" }, svg);
+  for (const [s, f] of fc) el("svg:path", { d: pathD(pts(GRID, f.q50)), fill: "none", stroke: color(sIndex[s.id]), "stroke-width": 2, "stroke-linejoin": "round" }, svg);
+  for (const p of hist) el("svg:circle", { cx: x(p[0]), cy: y(p[1]), r: 2.5, fill: "var(--muted)" }, svg);
+  for (const p of act) el("svg:circle", { cx: x(p[0]), cy: y(p[1]), r: 3.2, fill: "var(--ink)", stroke: "var(--surface)", "stroke-width": 1.5 }, svg);
+  // 십자선과 툴팁
+  const cross = el("svg:line", { y1: M.t, y2: H - M.b, stroke: "var(--ink-2)", "stroke-width": 1, visibility: "hidden" }, svg);
+  const hit = el("svg:rect", { x: M.l, y: M.t, width: W - M.l - M.r, height: H - M.t - M.b, fill: "transparent" }, svg);
+  const tAt = px => xd[0] + (px - M.l) / (W - M.l - M.r) * (xd[1] - xd[0]);
+  hit.addEventListener("pointermove", e => {
+    const r = svg.getBoundingClientRect(), t = tAt(e.clientX - r.left);
+    const rows = [];
+    let tx;
+    if (t > 0.5 && fc.length) {
+      const k = Math.max(0, Math.min(GRID.length - 1, Math.round(t) - 1)); tx = GRID[k];
+      for (const [s, f] of fc) rows.push({ c: color(sIndex[s.id]), b: fmt(f.q50[k], key), i: `${fmt(f.q10[k], key)}–${fmt(f.q90[k], key)}`, l: s.label });
+      const near = act.filter(p => Math.abs(p[0] - tx) <= 0.5);
+      for (const p of near) rows.push({ dot: "var(--ink)", b: fmt(p[1], key), l: `실제 관측 ${fmtT(p[0])}` });
+      if (lv !== null) rows.push({ dash: true, b: fmt(lv, key), l: "마지막 값 유지" });
+    } else {
+      const all = [...hist, ...act];
+      if (!all.length) return hideTip();
+      const p = all.reduce((a, b) => Math.abs(b[0] - t) < Math.abs(a[0] - t) ? b : a); tx = p[0];
+      rows.push({ dot: p[0] > 0 ? "var(--ink)" : "var(--muted)", b: fmt(p[1], key), l: p[0] > 0 ? "실제 관측" : "이력 관측" });
+    }
+    cross.setAttribute("x1", x(tx)); cross.setAttribute("x2", x(tx)); cross.setAttribute("visibility", "visible");
+    showTip(e, `${v.label} · ${fmtT(tx)}`, rows);
+  });
+  hit.addEventListener("pointerleave", () => { cross.setAttribute("visibility", "hidden"); hideTip(); });
+}
+
+// ------------------------------------------------------------------ 호흡 지원 상태
+function stateChart(card, c) {
+  const st = META.support_states, fc = SERIES.filter(s => S.on.has(s.id) && c.forecasts[s.id] && c.forecasts[s.id].support_state);
+  const lg = el("div", { class: "legend" }, card);
+  st.forEach((name, k) => { const s = el("span", {}, lg); el("span", { class: "sw", style: `background:var(--o${k})` }, s); el("span", { text: `${k} ${name}` }, s); });
+  const W = Math.max(300, card.clientWidth - 24), rowH = 46, lab = 150, M = { t: 6, r: 10 };
+  const rows = [{ label: "실제", actual: true }, ...fc.map(s => ({ label: s.label, s }))];
+  const H = M.t + rows.length * (rowH + 10) + 18;
+  const svg = el("svg:svg", { width: W, height: H, role: "img", "aria-label": "시간별 호흡 지원 상태 분포" }, card);
+  const cw = (W - lab - M.r) / 24, x = h => lab + (h - 1) * cw;
+  rows.forEach((row, ri) => {
+    const top = M.t + ri * (rowH + 10);
+    if (row.s) el("svg:rect", { x: 0, y: top + rowH / 2 - 5, width: 10, height: 10, rx: 2, fill: color(sIndex[row.s.id]) }, svg);
+    el("svg:text", { x: row.s ? 16 : 0, y: top + rowH / 2 + 4, text: row.label.length > 22 ? row.label.slice(0, 21) + "…" : row.label, style: "fill:var(--ink-2)" }, svg);
+    for (let h = 1; h <= 24; h++) {
+      let segs;
+      if (row.actual) { const a = c.actual_support[h]; segs = a === null || a === undefined ? [] : [[a, 1]]; }
+      else segs = row.s && c.forecasts[row.s.id].support_state.dist[h - 1].map((p, k) => [k, p || 0]).filter(q => q[1] > 0);
+      let y0 = top + rowH;
+      const g = el("svg:g", {}, svg);
+      if (!segs.length) el("svg:rect", { x: x(h) + 1, y: top, width: cw - 2, height: rowH, fill: "var(--hist-bg)" }, g);
+      for (const [k, p] of segs) {
+        const hh = p * rowH; y0 -= hh;
+        el("svg:rect", { x: x(h) + 1, y: y0, width: Math.max(1, cw - 2), height: Math.max(0, hh - (hh > 3 ? 1 : 0)), fill: `var(--o${k})` }, g);
+      }
+      el("svg:rect", { x: x(h), y: top, width: cw, height: rowH, fill: "transparent" }, g).addEventListener("pointermove", e => {
+        const r = row.actual ? (segs.length ? [{ sw: `var(--o${segs[0][0]})`, b: st[segs[0][0]], l: "관측" }] : [{ b: "–", l: "관측 없음(퇴실·사망 이후)" }])
+          : segs.slice().reverse().map(([k, p]) => ({ sw: `var(--o${k})`, b: Math.round(p * 100) + "%", l: st[k] }));
+        showTip(e, `${row.label} · +${h}h`, r);
+      });
+      g.lastChild.addEventListener("pointerleave", hideTip);
+    }
+  });
+  for (const h of [1, 6, 12, 18, 24]) el("svg:text", { x: x(h) + cw / 2, y: H - 4, "text-anchor": "middle", text: "+" + h }, svg);
+}
+
+// ------------------------------------------------------------------ 사망
+function deathChart(card, c) {
+  const fc = SERIES.filter(s => S.on.has(s.id) && c.forecasts[s.id] && c.forecasts[s.id].death);
+  if (!fc.length) { el("div", { class: "empty", text: "표시할 값 없음" }, card); return; }
+  const W = Math.max(300, card.clientWidth - 24), H = 150, M = { l: 40, r: 10, t: 10, b: 22 };
+  const mx = Math.max(0.05, ...fc.flatMap(s => c.forecasts[s.id].death.p.filter(Number.isFinite))) * 1.15;
+  const svg = el("svg:svg", { width: W, height: H, role: "img", "aria-label": "시간별 사망 확률" }, card);
+  const { x, y } = frame(svg, W, H, M, [0, 24], [0, mx], { yfmt: v => Math.round(v * 100) + "%" });
+  obsEnd(svg, c, x, M, H);
+  const died = c.actual_death.findIndex(v => v === 1);
+  if (died > 0) { el("svg:line", { x1: x(died), x2: x(died), y1: M.t, y2: H - M.b, stroke: "var(--crit)", "stroke-width": 1.5 }, svg); el("svg:text", { x: x(died) + 3, y: M.t + 9, text: "실제 사망" }, svg); }
+  for (const s of fc) {
+    const p = c.forecasts[s.id].death.p;
+    el("svg:path", { d: GRID.map((t, i) => `${i ? "L" : "M"}${x(t).toFixed(1)},${y(p[i] || 0).toFixed(1)}`).join(""), fill: "none", stroke: color(sIndex[s.id]), "stroke-width": 2 }, svg);
+  }
+  const cross = el("svg:line", { y1: M.t, y2: H - M.b, stroke: "var(--ink-2)", visibility: "hidden" }, svg);
+  const hit = el("svg:rect", { x: M.l, y: M.t, width: W - M.l - M.r, height: H - M.t - M.b, fill: "transparent" }, svg);
+  hit.addEventListener("pointermove", e => {
+    const r = svg.getBoundingClientRect(), t = (e.clientX - r.left - M.l) / (W - M.l - M.r) * 24;
+    const k = Math.max(0, Math.min(23, Math.round(t) - 1));
+    cross.setAttribute("x1", x(GRID[k])); cross.setAttribute("x2", x(GRID[k])); cross.setAttribute("visibility", "visible");
+    showTip(e, `사망 확률 · +${GRID[k]}h`, fc.map(s => ({ c: color(sIndex[s.id]), b: (c.forecasts[s.id].death.p[k] * 100).toFixed(1) + "%", l: s.label })));
+  });
+  hit.addEventListener("pointerleave", () => { cross.setAttribute("visibility", "hidden"); hideTip(); });
+}
+
+// ------------------------------------------------------------------ 툴팁
+const tip = document.getElementById("tip");
+function showTip(e, head, rows) {
+  tip.textContent = "";
+  el("div", { class: "h", text: head }, tip);
+  for (const r of rows) {
+    const d = el("div", { class: "r" }, tip);
+    if (r.c) el("span", { class: "sw line", style: `background:${r.c}` }, d);
+    else if (r.sw) el("span", { class: "sw", style: `background:${r.sw}` }, d);
+    else if (r.dot) el("span", { class: "sw dot", style: `background:${r.dot}` }, d);
+    else if (r.dash) el("span", { class: "sw dash" }, d);
+    el("b", { text: r.b }, d);
+    if (r.i) el("i", { text: `(${r.i})` }, d);
+    el("span", { text: r.l, style: "color:var(--ink-2)" }, d);
+  }
+  tip.style.display = "block";
+  const w = tip.offsetWidth, h = tip.offsetHeight;
+  let lx = e.clientX + 14, ly = e.clientY + 14;
+  if (lx + w > innerWidth - 8) lx = e.clientX - w - 14;
+  if (ly + h > innerHeight - 8) ly = e.clientY - h - 14;
+  tip.style.left = lx + "px"; tip.style.top = ly + "px";
+}
+function hideTip() { tip.style.display = "none"; }
+
+// ------------------------------------------------------------------ 표
+function tableView(main, c) {
+  const hours = [1, 6, 12, 24], wrap = el("div", { class: "tablewrap" }, main), t = el("table", {}, wrap);
+  const hr = el("tr", {}, el("thead", {}, t));
+  ["변수", "모델 · 조건", ...hours.map(h => `+${h}h 중앙값 (10–90%)`), "실제 관측 수"].forEach(s => el("th", { text: s }, hr));
+  const tb = el("tbody", {}, t);
+  for (const v of VARS) {
+    for (const s of SERIES.filter(s => S.on.has(s.id) && c.forecasts[s.id] && c.forecasts[s.id][v.key])) {
+      const f = c.forecasts[s.id][v.key], tr = el("tr", {}, tb);
+      el("td", { text: v.label }, tr); el("td", { text: s.label }, tr);
+      for (const h of hours) {
+        let txt;
+        if (f.q50) txt = `${fmt(f.q50[h - 1], v.key)} (${fmt(f.q10[h - 1], v.key)}–${fmt(f.q90[h - 1], v.key)})`;
+        else if (f.p) txt = (f.p[h - 1] * 100).toFixed(1) + "%";
+        else if (f.dist) { const d = f.dist[h - 1], k = d.indexOf(Math.max(...d)); txt = `${META.support_states[k]} ${Math.round(d[k] * 100)}%`; }
+        el("td", { text: txt }, tr);
+      }
+      el("td", { text: c.actual[v.key] ? c.actual[v.key][0].length : 0 }, tr);
+    }
+  }
+}
+
+// ------------------------------------------------------------------ 본문
+function render() {
+  hideTip();
+  const main = document.getElementById("main"), c = CASES[S.idx];
+  main.textContent = "";
+  if (!c) return;
+  const head = el("div", { class: "casehead" }, main);
+  el("h2", { text: c.id }, head);
+  el("span", { class: "badge", text: `관찰된 전략: ${STRAT[c.observed]}` }, head);
+  if (c.obs_end_h !== null && c.obs_end_h !== undefined) el("span", { class: "badge", text: `관측 종료 +${c.obs_end_h}h (${c.obs_end_reason})` }, head);
+  const rd = el("div", { class: "ready", "aria-label": "이탈 준비 기준(선정 기준 아님)" }, main);
+  el("span", { text: "이탈 준비 표시", style: "border:0;padding-left:0" }, rd);
+  const RL = { fio2: "FiO₂ ≤ 0.5", peep: "PEEP ≤ 8", spo2: "SpO₂ ≥ 90", map: "MAP ≥ 65", vasopressor: "승압제 ≤ 0.05", consciousness: "의식" };
+  for (const [k, v] of Object.entries(c.ready || {})) el("span", { class: v === true ? "y" : v === false ? "n" : "u", text: RL[k] || k }, rd);
+
+  const lg = el("div", { class: "legend" }, main);
+  for (const s of SERIES.filter(s => S.on.has(s.id))) { const e = el("span", {}, lg); el("span", { class: "sw line", style: `background:${color(sIndex[s.id])}` }, e); el("span", { text: `${s.label} 중앙값 · 음영 10–90%` }, e); }
+  const a = el("span", {}, lg); el("span", { class: "sw dot", style: "background:var(--muted)" }, a); el("span", { text: "이력 관측" }, a);
+  const b = el("span", {}, lg); el("span", { class: "sw dot", style: "background:var(--ink)" }, b); el("span", { text: "실제 관측(t₀ 이후)" }, b);
+  if (S.lv) { const d = el("span", {}, lg); el("span", { class: "sw dash" }, d); el("span", { text: "마지막 값 유지" }, d); }
+
+  if (S.table) { el("h3", { text: "요약 표" }, main); tableView(main, c); }
+  const groups = [...new Set(VARS.map(v => v.group))];
+  for (const gname of groups) {
+    el("h3", { text: gname }, main);
+    const cards = el("div", { class: "cards" }, main);
+    for (const v of VARS.filter(v => v.group === gname)) {
+      const card = el("div", { class: "card" + (v.kind === "state" ? " wide" : "") }, cards);
+      const t = el("div", { class: "t" }, card);
+      el("b", { text: v.label }, t);
+      el("span", { text: v.kind === "state" ? "시간별 상태 분포" : v.kind === "event" ? "시간별 확률" : v.unit }, t);
+      if (v.kind === "state") stateChart(card, c);
+      else if (v.kind === "event") deathChart(card, c);
+      else lineChart(card, c, v);
+    }
+  }
+}
+let rt;
+addEventListener("resize", () => { clearTimeout(rt); rt = setTimeout(render, 120); });
+buildControls(); buildList(); render();
+</script>
+</body>
+</html>

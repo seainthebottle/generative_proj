@@ -85,6 +85,21 @@ python -m ventflow.evaluate --run profiti_strategy
 | `--k 4`, `--max-queries 256` | 환자별 유지 사례 표집 수, 사례당 질의 상한 |
 | `--split test` (evaluate) | 테스트 분할 채점. 모든 선택이 끝난 뒤 한 번만 씁니다(계획서 5.3) |
 
+### 4. 사례 검토 화면
+
+학습한 모델이 사례별로 어떻게 예측하는지 보는 연구자용 화면입니다(계획서 6장 `review.html`). 여러 run을 주면 같은 그래프에 겹쳐 비교합니다.
+
+```bash
+python -m ventflow.review.export --runs profiti_row profiti_strategy
+# → outputs/review/review_val.html  (브라우저로 엽니다)
+```
+
+- 사례: 분할 안에서 환자당 하나, 발관·유지 관찰 반반(`--n-cases 60`, `--seed 7`).
+- 모델·조건마다 1시간 격자(+1…+24h)를 `--samples 200`번 생성해 중앙값, 10–90% 범위, 예시 경로(`--paths 5`), 호흡 지원 상태 분포, 시간별 사망 확률을 보여 줍니다. p(Y|H) 모델은 조건 없이 한 번, 전략 조건 모델은 발관·유지 각각 생성합니다.
+- 이력 관측(t₀ 이전, 모델 입력과 같은 규칙), 실제 관측(t₀ 이후), 마지막 값 유지 기준선, 이탈 준비 표시, 관측 종료(퇴실·사망)를 함께 표시합니다.
+- **환자 단위 자료가 들어 있으므로 로컬에서만 엽니다. 외부에 공유·업로드하지 않습니다(계획서 2.5).** 파일은 외부 요청 없이 혼자 동작합니다.
+- 다른 모델 연결: `ventflow/review/forecaster.py`의 `Forecaster` 프로토콜(사례 위치 + 격자 + 조건 → 원래 단위 샘플 `[B, n, T, V]`)을 구현하고, 체크포인트의 `architecture` 값으로 `@register(...)` 하면 export를 고치지 않고 화면에 나옵니다.
+
 오래 걸리는 학습을 터미널과 분리해 돌리려면:
 
 ```bash

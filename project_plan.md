@@ -351,7 +351,7 @@ t₀ 이후의 처치는 학습·생성 모두에서 모델 입력으로 쓰지 
 | `heldout_events.csv` | 관측 전략별 event(respiratory_failure, rescue_ventilation, reintubation, death)의 예측 확률과 관측 발생률, Brier 점수, 보정 구간표 |
 | `counterfactual_checks.csv` | 7장 반사실 타당성 점검 결과 |
 | `sensitivity.csv` | 7장 민감도 분석 결과 |
-| `review.html` | 연구자용. 사례별 두 전략 그래프(중앙값, 10–90% 범위, 예시 경로, 실제 관측)와 진단값 |
+| `review.html` | 연구자용. 사례별 두 전략 그래프(중앙값, 10–90% 범위, 예시 경로, 실제 관측)와 진단값. `ventflow.review.export`가 만들며, 모델과 무관한 `Forecaster` 인터페이스로 여러 모델을 겹쳐 비교한다(기본 위치 `outputs/review/review_<split>.html`) |
 | `clinician_view.html` | 임상의용 화면(6.1) |
 
 ### 6.1 임상의용 화면

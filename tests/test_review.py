@@ -1,0 +1,118 @@
+"""검토 화면(ventflow.review): 요약, ProFITi 어댑터, payload·HTML. 합성 입력만 쓴다."""
+
+import json
+import re
+
+import numpy as np
+import pytest
+import torch
+
+from ventflow.features import transforms as TR
+from ventflow.features.dataset import FeatureSpace
+from ventflow.models import ProFITi
+from ventflow.review.export import build_payload, render_html, summarize
+from ventflow.review.forecaster import EXTUBATION, MAINTAIN, UNCONDITIONAL, ProFITiForecaster, QueryGrid
+
+from .synthetic import N_OUT_VARS, make_examples, small_config
+
+OUT = ["hr", "spo2", "support_state", "death"]  # 합성 모델의 출력 4개
+assert len(OUT) == N_OUT_VARS
+
+
+def _fs():
+    return FeatureSpace(hist_vars=[f"h{i}" for i in range(6)], out_vars=OUT,
+                        out_scalers={v: TR.Scaler(0.0, 1.0, v != "death") for v in OUT})
+
+
+def _forecaster(n_strategies=0):
+    torch.manual_seed(0)
+    m = ProFITi(small_config(n_strategies=n_strategies))
+    return ProFITiForecaster("synthetic", m, _fs(), torch.device("cpu"), batch_size=3)
+
+
+def test_summarize_kinds():
+    rng = np.random.default_rng(0)
+    n, T = 50, 24
+    vars_ = ("hr", "support_state", "death", "map")
+    s = np.full((n, T, len(vars_)), np.nan)
+    s[:, :, 0] = rng.normal(80, 5, (n, T))
+    s[:, :, 1] = rng.integers(0, 5, (n, T))
+    s[:, :, 2] = rng.integers(0, 2, (n, T))
+    out = summarize(s, vars_, n_paths=3)
+    assert "map" not in out  # 모델이 내지 않은 변수
+    hr = out["hr"]
+    assert len(hr["q50"]) == T and len(hr["paths"]) == 3
+    assert all(a <= b <= c for a, b, c in zip(hr["q10"], hr["q50"], hr["q90"]))
+    dist = np.array(out["support_state"]["dist"])
+    assert dist.shape == (T, 5) and np.allclose(dist.sum(1), 1, atol=1e-2)
+    assert all(0 <= p <= 1 for p in out["death"]["p"])
+
+
+@pytest.mark.parametrize("n_strategies,conds", [(0, (UNCONDITIONAL,)), (2, (EXTUBATION, MAINTAIN))])
+def test_profiti_adapter_shapes_and_conditions(n_strategies, conds):
+    f = _forecaster(n_strategies)
+    assert f.conditions == conds
+    grid = QueryGrid.hourly(["hr", "map", "spo2", "support_state", "death"])
+    ex = make_examples(5, seed=1)
+    s = f.sample_examples(ex, grid, conds[0], n_samples=7, seed=3)
+    assert s.shape == (5, 7, 24, 5)
+    assert np.isnan(s[..., 1]).all()  # map은 이 모델의 출력이 아님
+    for j in (0, 2, 3, 4):
+        assert np.isfinite(s[..., j]).all()
+    assert set(np.unique(s[..., 3])) <= {0, 1, 2, 3, 4}
+    assert ((s[..., 2] >= 0) & (s[..., 2] <= 100)).all()  # spo2 범위 제한
+    # 같은 seed면 같은 결과
+    s2 = f.sample_examples(ex, grid, conds[0], n_samples=7, seed=3)
+    assert np.array_equal(s, s2, equal_nan=True)
+
+
+def test_strategy_condition_changes_samples():
+    f = _forecaster(2)
+    with torch.no_grad():
+        f.model.encoder.strategy_emb.weight.mul_(20)  # 전략 효과를 키워 차이가 보이게
+    grid = QueryGrid.hourly(["hr"])
+    ex = make_examples(3, seed=2)
+    a = f.sample_examples(ex, grid, EXTUBATION, 20, seed=0)
+    b = f.sample_examples(ex, grid, MAINTAIN, 20, seed=0)
+    assert not np.allclose(a, b)
+
+
+class _Fake:
+    name, kind, info = "fake", "Fake", {"note": "</script><b>x</b>"}
+    conditions = (EXTUBATION, MAINTAIN)
+
+
+def _payload():
+    grid = QueryGrid.hourly(["hr", "support_state", "death"])
+    displays = [{"observed": i % 2, "history": {"hr": [[-2.0, -1.0], [80.0, 82.0]]}, "actual": {"hr": [[0.5], [85.0]]},
+                 "actual_support": [4] * 25, "actual_death": [0] * 25, "obs_end_h": None, "obs_end_reason": None,
+                 "ready": {"fio2": True, "peep": None}} for i in range(3)]
+    rng = np.random.default_rng(0)
+
+    def sample_fn(f, cond):
+        s = np.empty((3, 10, 24, 3))
+        s[..., 0] = rng.normal(80 + 5 * cond.strategy, 3, (3, 10, 24))
+        s[..., 1] = rng.integers(0, 5, (3, 10, 24))
+        s[..., 2] = 0
+        return s
+
+    return build_payload([_Fake()], displays, sample_fn, grid, 10, 2, {"split": "val", "seed": 0, "created": "x"})
+
+
+def test_payload_structure():
+    p = _payload()
+    assert [s["id"] for s in p["series"]] == ["fake:extubation", "fake:maintain"]
+    assert [c["id"] for c in p["cases"]] == ["C001", "C002", "C003"]
+    assert set(p["cases"][0]["forecasts"]) == {"fake:extubation", "fake:maintain"}
+    assert [v["key"] for v in p["meta"]["variables"]] == ["hr", "support_state", "death"]
+
+
+def test_render_html_embeds_valid_json_and_escapes_script():
+    p = _payload()
+    html = render_html(p)
+    assert "__REVIEW_DATA__" not in html
+    m = re.search(r'<script type="application/json" id="review-data">(.*?)</script>', html, re.S)
+    assert m is not None
+    assert "</script>" not in m.group(1)
+    assert json.loads(m.group(1)) == p
+    assert "http://" not in html.replace("http://www.w3.org/2000/svg", "") and "https://" not in html  # 외부 요청 없음
