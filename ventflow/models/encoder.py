@@ -1,0 +1,165 @@
+"""이력 인코더와 질의 조건부 표현(project_plan.md 5.1, 5.2의 1단계).
+
+- 이력 인코더: [정적 공변량 토큰, 출력 변수별 anchor 토큰, 48시간 이력 토큰]을 Transformer
+  encoder로 요약해 memory를 만든다. 2단계 분류기는 이 encode_history를 고정해서 같이 쓴다.
+- 질의 decoder: 질의(시각, 출력 변수)마다 memory에 cross-attention하고, 질의끼리 self-attention해서
+  정규화 흐름의 조건 h_k를 만든다. 질의 값 y는 보지 않는다(조건은 y와 무관해야 흐름이 가역이다).
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import asdict, dataclass, field
+
+import torch
+from torch import nn
+
+from .batch import ForecastBatch
+
+
+@dataclass
+class ProFITiConfig:
+    n_hist_vars: int  # 이력 변수 수(ID 1..n, 0은 padding)
+    n_out_vars: int  # 출력 변수 수(번호 0..n-1)
+    n_hist_feats: int = 0  # 이력 토큰의 부가 특성 수(log1p 나이, log1p 저장 지연, 처치 상태 열)
+    n_static: int = 0
+    static_cat_cardinalities: tuple[int, ...] = field(default_factory=tuple)
+    n_strategies: int = 0  # 0이면 전략 조건 없음 p(Y|H), 2이면 전략 조건 기준선 p(Y|H,a)
+    d_model: int = 64
+    n_heads: int = 4
+    n_enc_layers: int = 2
+    n_dec_layers: int = 2
+    dim_ff: int = 128
+    dropout: float = 0.1
+    n_flow_blocks: int = 3
+    d_attn: int = 32  # SITA의 query/key 차원
+    horizon_hours: float = 24.0
+
+    def to_dict(self) -> dict:
+        d = asdict(self)
+        d["static_cat_cardinalities"] = list(self.static_cat_cardinalities)
+        return d
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "ProFITiConfig":
+        d = dict(d)
+        d["static_cat_cardinalities"] = tuple(d.get("static_cat_cardinalities", ()))
+        return cls(**d)
+
+
+class TimeEncoding(nn.Module):
+    """t₀ 이후 시각(h)의 Fourier 특성."""
+
+    def __init__(self, d_model: int, horizon: float, n_freq: int = 8):
+        super().__init__()
+        self.horizon = horizon
+        freqs = 2 * math.pi * torch.arange(1, n_freq + 1, dtype=torch.float32)
+        self.register_buffer("freqs", freqs, persistent=False)
+        self.proj = nn.Linear(2 * n_freq + 1, d_model)
+
+    def forward(self, t: torch.Tensor) -> torch.Tensor:
+        x = (t / self.horizon).unsqueeze(-1)
+        ang = x * self.freqs
+        return self.proj(torch.cat([x, torch.sin(ang), torch.cos(ang)], dim=-1))
+
+
+def _safe_padding_mask(valid: torch.Tensor) -> torch.Tensor:
+    """key_padding_mask(True = 무시)를 만든다. 실제 key가 하나도 없는 행은 첫 칸을 열어 NaN을 막는다."""
+    pad = ~valid
+    all_pad = pad.all(dim=-1, keepdim=True)
+    first = torch.zeros_like(pad)
+    first[..., 0] = True
+    return pad & ~(all_pad & first)
+
+
+class ConditionEncoder(nn.Module):
+    TYPE_STATIC, TYPE_ANCHOR, TYPE_HIST = 0, 1, 2
+
+    def __init__(self, cfg: ProFITiConfig):
+        super().__init__()
+        self.cfg = cfg
+        d = cfg.d_model
+
+        self.hist_var_emb = nn.Embedding(cfg.n_hist_vars + 1, d, padding_idx=0)
+        self.hist_value = nn.Linear(1, d)
+        self.hist_feat = nn.Linear(cfg.n_hist_feats, d) if cfg.n_hist_feats > 0 else None
+
+        self.static_base = nn.Parameter(torch.zeros(d))
+        self.static_proj = nn.Linear(cfg.n_static, d) if cfg.n_static > 0 else None
+        self.static_cat = nn.ModuleList(nn.Embedding(c, d) for c in cfg.static_cat_cardinalities)
+        self.strategy_emb = nn.Embedding(cfg.n_strategies, d) if cfg.n_strategies > 0 else None
+
+        self.anchor_var_emb = nn.Embedding(cfg.n_out_vars, d)
+        self.anchor_proj = nn.Linear(3, d)
+        self.type_emb = nn.Embedding(3, d)
+
+        enc_layer = nn.TransformerEncoderLayer(
+            d, cfg.n_heads, cfg.dim_ff, cfg.dropout, batch_first=True, norm_first=True
+        )
+        self.encoder = nn.TransformerEncoder(
+            enc_layer, cfg.n_enc_layers, enable_nested_tensor=False
+        )
+        self.memory_norm = nn.LayerNorm(d)
+
+        self.query_var_emb = nn.Embedding(cfg.n_out_vars, d)
+        self.time_enc = TimeEncoding(d, cfg.horizon_hours)
+        dec_layer = nn.TransformerDecoderLayer(
+            d, cfg.n_heads, cfg.dim_ff, cfg.dropout, batch_first=True, norm_first=True
+        )
+        self.decoder = nn.TransformerDecoder(dec_layer, cfg.n_dec_layers)
+        self.out_norm = nn.LayerNorm(d)
+
+    def encode_history(self, batch: ForecastBatch) -> tuple[torch.Tensor, torch.Tensor]:
+        """memory [B, 1 + V_out + H, d]와 유효 표시 [B, 1 + V_out + H]를 돌려준다."""
+        B = batch.batch_size
+        device = batch.query_time.device
+        d = self.cfg.d_model
+
+        static = self.static_base.expand(B, d)
+        if self.static_proj is not None:
+            static = static + self.static_proj(batch.static)
+        for j, emb in enumerate(self.static_cat):
+            static = static + emb(batch.static_cat[:, j])
+        if self.strategy_emb is not None:
+            if (batch.strategy < 0).any():
+                raise ValueError("전략 조건 모델에는 strategy(0/1)가 필요합니다.")
+            static = static + self.strategy_emb(batch.strategy)
+        static = (static + self.type_emb.weight[self.TYPE_STATIC]).unsqueeze(1)
+
+        var_ids = torch.arange(self.cfg.n_out_vars, device=device)
+        anchor = self.anchor_var_emb(var_ids).unsqueeze(0) + self.anchor_proj(batch.anchor)
+        anchor = anchor + self.type_emb.weight[self.TYPE_ANCHOR]
+
+        hist = self.hist_var_emb(batch.hist_var) + self.hist_value(batch.hist_value.unsqueeze(-1))
+        if self.hist_feat is not None:
+            hist = hist + self.hist_feat(batch.hist_feat)
+        hist = hist + self.type_emb.weight[self.TYPE_HIST]
+
+        tokens = torch.cat([static, anchor, hist], dim=1)
+        valid = torch.cat(
+            [
+                torch.ones(B, 1 + self.cfg.n_out_vars, dtype=torch.bool, device=device),
+                batch.hist_mask,
+            ],
+            dim=1,
+        )
+        memory = self.encoder(tokens, src_key_padding_mask=~valid)
+        return self.memory_norm(memory), valid
+
+    def condition_queries(
+        self,
+        memory: torch.Tensor,
+        memory_valid: torch.Tensor,
+        query_time: torch.Tensor,
+        query_var: torch.Tensor,
+        query_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        """질의별 조건 h [B, Q, d]."""
+        q = self.query_var_emb(query_var) + self.time_enc(query_time)
+        h = self.decoder(
+            q,
+            memory,
+            tgt_key_padding_mask=_safe_padding_mask(query_mask),
+            memory_key_padding_mask=~memory_valid,
+        )
+        return self.out_norm(h)

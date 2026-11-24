@@ -1,0 +1,157 @@
+import numpy as np
+import pytest
+import torch
+
+from ventflow.config import select_device, seed_everything
+from ventflow.models import ProFITi, collate_examples
+from ventflow.models.profiti import Shiesh
+from ventflow.models.training import TrainConfig, evaluate_nll, fit, load_checkpoint, save_checkpoint
+
+from .synthetic import make_examples, small_config
+
+MPS = torch.backends.mps.is_available()
+
+
+def _model(seed=0, **cfg):
+    seed_everything(seed)
+    m = ProFITi(small_config(**cfg))
+    m.eval()
+    return m
+
+
+def _batch(n=4, seed=0, **kw):
+    return collate_examples(make_examples(n, seed=seed, **kw), rng=np.random.default_rng(0))
+
+
+def _randomize_flow(model, scale=0.1):
+    """초기화 직후의 흐름은 항등에 가깝다. 검사가 의미 있도록 흐름 가중치를 흔든다."""
+    g = torch.Generator().manual_seed(123)
+    with torch.no_grad():
+        for p in model.flow.parameters():
+            p.add_(scale * torch.randn(p.shape, generator=g))
+
+
+def test_shiesh_inverse_and_large_values():
+    act = Shiesh()
+    u = torch.tensor([[-50.0, -19.9, -3.0, 0.0, 0.7, 19.9, 20.1, 80.0]])
+    mask = torch.ones_like(u, dtype=torch.bool)
+    v, logdet = act(u, None, mask)
+    assert torch.isfinite(v).all() and torch.isfinite(logdet).all()
+    assert torch.allclose(act.inverse(v, None, mask), u, atol=1e-4)
+
+
+def test_flow_is_invertible():
+    m = _model()
+    _randomize_flow(m)
+    b = _batch()
+    c = m.condition(b)
+    y = torch.gather(b.query_value, 1, c["perm"])
+    z, _ = m.flow(y, c["h"], c["mask"])
+    y_back = m.flow.inverse(z, c["h"], c["mask"])
+    assert torch.allclose(y_back[c["mask"]], y[c["mask"]], atol=1e-4)
+
+
+def test_logdet_matches_autograd_and_is_triangular():
+    m = _model().double()
+    _randomize_flow(m)
+    b = _batch(n=1, n_queries=(6, 7))
+    b = type(b)(**{k: (v.double() if v.is_floating_point() else v) for k, v in vars(b).items()})
+    c = m.condition(b)
+    h, mask = c["h"], c["mask"]
+    y0 = torch.gather(b.query_value, 1, c["perm"])
+
+    def f(y):
+        return m.flow(y.unsqueeze(0), h, mask)[0].squeeze(0)
+
+    J = torch.autograd.functional.jacobian(f, y0.squeeze(0))
+    _, logdet = m.flow(y0, h, mask)
+    sign, logabs = torch.linalg.slogdet(J)
+    assert sign > 0
+    assert torch.allclose(logabs, logdet.squeeze(0), atol=1e-8)
+    # 정렬된 순서에서 z_i는 y_j (j > i)에 의존하지 않는다
+    assert torch.allclose(torch.triu(J, diagonal=1), torch.zeros_like(J))
+
+
+def test_log_prob_ignores_padding_and_input_order():
+    m = _model()
+    _randomize_flow(m)
+    ex = make_examples(1, seed=3)[0]
+    longer = make_examples(1, seed=4, n_queries=(60, 61))[0]
+    b_alone = collate_examples([ex])
+    b_padded = collate_examples([ex, longer])
+    lp_alone, n_alone = m.log_prob(b_alone)
+    lp_padded, n_padded = m.log_prob(b_padded)
+    assert n_alone[0] == n_padded[0]
+    assert torch.allclose(lp_alone[0], lp_padded[0], atol=1e-4)
+
+    perm = np.random.default_rng(0).permutation(len(ex.query_time))
+    ex_perm = type(ex)(**{**vars(ex), "query_time": ex.query_time[perm], "query_var": ex.query_var[perm], "query_value": ex.query_value[perm]})
+    lp_perm, _ = m.log_prob(collate_examples([ex_perm]))
+    assert torch.allclose(lp_alone, lp_perm, atol=1e-4)
+
+
+def test_sample_shape_padding_and_reproducibility():
+    m = _model()
+    _randomize_flow(m)
+    b = _batch(n=3)
+    s1 = m.sample(b, n_samples=5, generator=torch.Generator().manual_seed(1))
+    s2 = m.sample(b, n_samples=5, generator=torch.Generator().manual_seed(1))
+    assert s1.shape == (5, 3, b.query_time.shape[1])
+    valid = b.query_mask.unsqueeze(0).expand_as(s1)
+    assert torch.isfinite(s1[valid]).all()
+    assert torch.isnan(s1[~valid]).all()
+    assert torch.equal(torch.nan_to_num(s1), torch.nan_to_num(s2))
+
+
+def test_strategy_conditioned_variant_requires_strategy():
+    m = _model(n_strategies=2)
+    b = _batch()
+    lp, _ = m.log_prob(b)
+    assert torch.isfinite(lp).all()
+    b.strategy[:] = -1
+    with pytest.raises(ValueError):
+        m.log_prob(b)
+
+
+def test_checkpoint_roundtrip(tmp_path):
+    m = _model()
+    _randomize_flow(m)
+    b = _batch()
+    lp, _ = m.log_prob(b)
+    save_checkpoint(tmp_path / "model.pt", m, extra={"note": "test"})
+    m2, extra = load_checkpoint(tmp_path / "model.pt")
+    m2.eval()
+    lp2, _ = m2.log_prob(b)
+    assert extra == {"note": "test"}
+    assert torch.allclose(lp, lp2)
+
+
+@pytest.mark.skipif(not MPS, reason="MPS 없음")
+def test_mps_matches_cpu():
+    m = _model()
+    _randomize_flow(m)
+    b = _batch()
+    lp_cpu, _ = m.log_prob(b)
+    s_cpu = m.sample(b, 4, generator=torch.Generator().manual_seed(0))
+    dev = torch.device("mps")
+    m_mps = m.to(dev)
+    b_mps = b.to(dev)
+    lp_mps, _ = m_mps.log_prob(b_mps)
+    s_mps = m_mps.sample(b_mps, 4, generator=torch.Generator().manual_seed(0)).cpu()
+    assert torch.allclose(lp_cpu, lp_mps.cpu(), rtol=1e-3, atol=1e-2)
+    valid = ~torch.isnan(s_cpu)
+    assert torch.allclose(s_cpu[valid], s_mps[valid], atol=1e-2)
+
+
+def test_training_reduces_nll(tmp_path):
+    seed_everything(0)
+    train = make_examples(256, seed=1)
+    val = make_examples(64, seed=2)
+    m = ProFITi(small_config())
+    cfg = TrainConfig(epochs=8, batch_size=32, lr=3e-3, patience=8, max_queries=32)
+    device = select_device("cpu")
+    before = evaluate_nll(m, val, cfg, device)
+    hist = fit(m, train, val, cfg, device, log=lambda s: None)
+    after = evaluate_nll(m, val, cfg, device)
+    assert after < before - 0.5, (before, after)
+    assert hist["best_val_nll"] == pytest.approx(after, abs=1e-6)

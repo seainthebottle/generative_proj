@@ -1,0 +1,220 @@
+"""ProFITi: 조건부 삼각 정규화 흐름(project_plan.md 5.2의 1단계).
+
+참고: Yalavarthy et al., "Probabilistic Forecasting of Irregularly Sampled Time Series with Missing
+Values via Conditional Normalizing Flows" (ProFITi). 질의 집합 Y = {(t_k, c_k, y_k)}의 공동 분포
+p(Y | H)를, 질의별 조건 h_k로 매개한 가역 변환 z = f(y; h)와 표준정규 기저 분포로 표현한다.
+
+흐름 한 블록 = [조건부 affine → SITA → Shiesh]. 마지막에 조건부 affine을 하나 더 둔다.
+- 조건부 affine: z_k = y_k · exp(s(h_k)) + t(h_k). 원소별.
+- SITA(sorted invertible triangular attention): z = A y. A는 h로만 만든 하삼각 행렬이고 대각은 양수라
+  가역이며 log|det| = Σ log A_kk. 질의를 (시각, 변수 ID) 순으로 정렬해 삼각 구조의 순서를 고정한다.
+  비대각은 tanh로 제한하고 행 위치의 제곱근으로 나눠, 질의가 수백 개여도 삼각 풀이가 안정적이게 한다
+  (원 논문에서 바꾼 부분).
+- Shiesh: v = asinh(e^b · sinh(b·u)) / b. 원소별 가역 활성화이며 |u|가 크면 기울기가 1로 수렴해
+  값의 범위를 제한하지 않는다. b = 1로 고정한다.
+
+padding 질의는 모든 층에서 항등으로 두고, 기저 로그밀도와 log|det|에서 뺀다.
+"""
+
+from __future__ import annotations
+
+import math
+
+import torch
+import torch.nn.functional as F
+from torch import nn
+
+from .batch import ForecastBatch
+from .encoder import ConditionEncoder, ProFITiConfig
+
+_LOG_2PI = math.log(2 * math.pi)
+_SHIESH_THRESHOLD = 20.0
+
+
+def _masked(x: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+    return torch.where(mask, x, torch.zeros_like(x))
+
+
+class ConditionalAffine(nn.Module):
+    def __init__(self, d_model: int, max_log_scale: float = 3.0):
+        super().__init__()
+        self.max_log_scale = max_log_scale
+        self.net = nn.Sequential(nn.Linear(d_model, d_model), nn.GELU(), nn.Linear(d_model, 2))
+        nn.init.zeros_(self.net[-1].weight)
+        nn.init.zeros_(self.net[-1].bias)
+
+    def _params(self, h: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        raw = self.net(h)
+        m = self.max_log_scale
+        return m * torch.tanh(raw[..., 0] / m), raw[..., 1]
+
+    def forward(self, y, h, mask):
+        s, t = self._params(h)
+        s = _masked(s, mask)
+        t = _masked(t, mask)
+        return y * torch.exp(s) + t, s.sum(-1)
+
+    def inverse(self, z, h, mask):
+        s, t = self._params(h)
+        s = _masked(s, mask)
+        t = _masked(t, mask)
+        return (z - t) * torch.exp(-s)
+
+
+class SITA(nn.Module):
+    def __init__(self, d_model: int, d_attn: int, eps: float = 1e-3):
+        super().__init__()
+        self.q = nn.Linear(d_model, d_attn)
+        self.k = nn.Linear(d_model, d_attn)
+        self.diag = nn.Linear(d_model, 1)
+        self.eps = eps
+        self.scale = 1.0 / math.sqrt(d_attn)
+        # 초기에는 항등에 가깝게: softplus(log(e-1)) = 1
+        nn.init.zeros_(self.diag.weight)
+        nn.init.constant_(self.diag.bias, math.log(math.e - 1))
+
+    def matrix(self, h: torch.Tensor, mask: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        Q = h.shape[1]
+        scores = torch.tanh(self.q(h) @ self.k(h).transpose(1, 2) * self.scale)
+        idx = torch.arange(Q, device=h.device)
+        strict_lower = idx[:, None] > idx[None, :]
+        pair = mask[:, :, None] & mask[:, None, :] & strict_lower
+        row_scale = torch.rsqrt(idx.clamp(min=1).to(h.dtype))[None, :, None]
+        off = torch.where(pair, scores * row_scale, torch.zeros_like(scores))
+        diag = F.softplus(self.diag(h).squeeze(-1)) + self.eps
+        diag = torch.where(mask, diag, torch.ones_like(diag))
+        return off + torch.diag_embed(diag), diag
+
+    def forward(self, y, h, mask):
+        A, diag = self.matrix(h, mask)
+        z = (A @ y.unsqueeze(-1)).squeeze(-1)
+        return z, _masked(torch.log(diag), mask).sum(-1)
+
+    def inverse(self, z, h, mask):
+        A, _ = self.matrix(h, mask)
+        return torch.linalg.solve_triangular(A, z.unsqueeze(-1), upper=False).squeeze(-1)
+
+
+def _shiesh_core(x: torch.Tensor, c: float) -> torch.Tensor:
+    """asinh(e^c · sinh(x)). |x|가 크면 sign(x)·(|x| + c)로 근사해 overflow를 막는다(오차 ~e^-40)."""
+    xc = x.clamp(-_SHIESH_THRESHOLD, _SHIESH_THRESHOLD)
+    exact = torch.asinh(math.exp(c) * torch.sinh(xc))
+    approx = torch.sign(x) * (x.abs() + c)
+    return torch.where(x.abs() <= _SHIESH_THRESHOLD, exact, approx)
+
+
+def _shiesh_log_derivative(x: torch.Tensor, c: float) -> torch.Tensor:
+    """d/dx asinh(e^c sinh x)의 로그. |x|가 크면 0으로 수렴한다."""
+    xc = x.clamp(-_SHIESH_THRESHOLD, _SHIESH_THRESHOLD)
+    exact = c + torch.log(torch.cosh(xc)) - 0.5 * torch.log1p(math.exp(2 * c) * torch.sinh(xc) ** 2)
+    return torch.where(x.abs() <= _SHIESH_THRESHOLD, exact, torch.zeros_like(x))
+
+
+class Shiesh(nn.Module):
+    def __init__(self, b: float = 1.0):
+        super().__init__()
+        self.b = b
+
+    def forward(self, u, h, mask):
+        b = self.b
+        v = _shiesh_core(b * u, b) / b
+        logdet = _masked(_shiesh_log_derivative(b * u, b), mask).sum(-1)
+        return torch.where(mask, v, u), logdet
+
+    def inverse(self, v, h, mask):
+        b = self.b
+        u = _shiesh_core(b * v, -b) / b
+        return torch.where(mask, u, v)
+
+
+class ConditionalTriangularFlow(nn.Module):
+    def __init__(self, cfg: ProFITiConfig):
+        super().__init__()
+        layers: list[nn.Module] = []
+        for _ in range(cfg.n_flow_blocks):
+            layers += [ConditionalAffine(cfg.d_model), SITA(cfg.d_model, cfg.d_attn), Shiesh()]
+        layers.append(ConditionalAffine(cfg.d_model))
+        self.layers = nn.ModuleList(layers)
+
+    def forward(self, y, h, mask):
+        """데이터 → 잠재. (z, log|det ∂z/∂y|)를 돌려준다."""
+        logdet = torch.zeros(y.shape[0], device=y.device, dtype=y.dtype)
+        y = _masked(y, mask)
+        for layer in self.layers:
+            y, ld = layer(y, h, mask)
+            logdet = logdet + ld
+        return y, logdet
+
+    def inverse(self, z, h, mask):
+        """잠재 → 데이터."""
+        z = _masked(z, mask)
+        for layer in reversed(self.layers):
+            z = layer.inverse(z, h, mask)
+        return z
+
+
+class ProFITi(nn.Module):
+    """p(Y | H) (n_strategies = 0) 또는 전략 조건 기준선 p(Y | H, a) (n_strategies = 2)."""
+
+    def __init__(self, cfg: ProFITiConfig):
+        super().__init__()
+        self.cfg = cfg
+        self.encoder = ConditionEncoder(cfg)
+        self.flow = ConditionalTriangularFlow(cfg)
+
+    # ----- 질의 정렬 -----
+    def _sort_order(self, batch: ForecastBatch) -> torch.Tensor:
+        """(시각, 변수 ID) 순, padding은 뒤로. 같은 키는 입력 순서를 유지한다."""
+        # MPS는 float64를 지원하지 않으므로 합친 키 대신 안정 정렬을 두 번 한다(변수 → 시각).
+        by_var = torch.argsort(batch.query_var, dim=-1, stable=True)
+        time = torch.where(batch.query_mask, batch.query_time, torch.full_like(batch.query_time, float("inf")))
+        by_time = torch.argsort(torch.gather(time, 1, by_var), dim=-1, stable=True)
+        return torch.gather(by_var, 1, by_time)
+
+    def condition(self, batch: ForecastBatch) -> dict[str, torch.Tensor]:
+        """정렬된 질의와 조건 h. 2단계 guidance에서 흐름을 직접 다룰 때도 쓴다."""
+        perm = self._sort_order(batch)
+        time = torch.gather(batch.query_time, 1, perm)
+        var = torch.gather(batch.query_var, 1, perm)
+        mask = torch.gather(batch.query_mask, 1, perm)
+        memory, memory_valid = self.encoder.encode_history(batch)
+        h = self.encoder.condition_queries(memory, memory_valid, time, var, mask)
+        return {"perm": perm, "time": time, "var": var, "mask": mask, "h": h}
+
+    # ----- 밀도 -----
+    def log_prob(self, batch: ForecastBatch) -> tuple[torch.Tensor, torch.Tensor]:
+        """사례별 log p(Y | H) [B]와 실제 질의 수 [B]."""
+        c = self.condition(batch)
+        y = torch.gather(batch.query_value, 1, c["perm"])
+        z, logdet = self.flow(y, c["h"], c["mask"])
+        base = _masked(-0.5 * (z**2 + _LOG_2PI), c["mask"]).sum(-1)
+        return base + logdet, c["mask"].sum(-1)
+
+    def nll(self, batch: ForecastBatch) -> torch.Tensor:
+        """실제 질의 하나당 평균 음의 로그우도."""
+        logp, n = self.log_prob(batch)
+        return -logp.sum() / n.sum().clamp(min=1)
+
+    # ----- 생성 -----
+    @torch.no_grad()
+    def sample(
+        self,
+        batch: ForecastBatch,
+        n_samples: int,
+        generator: torch.Generator | None = None,
+    ) -> torch.Tensor:
+        """[n_samples, B, Q] 정규화 값. 입력 질의 순서를 따르며 padding 질의는 NaN.
+
+        잡음은 CPU에서 만들어 장치로 옮기므로, 같은 seed면 장치가 달라도 같은 잡음을 쓴다.
+        """
+        c = self.condition(batch)
+        B, Q, d = c["h"].shape
+        h = c["h"].unsqueeze(0).expand(n_samples, B, Q, d).reshape(n_samples * B, Q, d)
+        mask = c["mask"].unsqueeze(0).expand(n_samples, B, Q).reshape(n_samples * B, Q)
+        z = torch.randn(n_samples * B, Q, generator=generator).to(h.device, h.dtype)
+        y_sorted = self.flow.inverse(z, h, mask).reshape(n_samples, B, Q)
+
+        perm = c["perm"].unsqueeze(0).expand(n_samples, B, Q)
+        y = torch.empty_like(y_sorted).scatter_(-1, perm, y_sorted)
+        valid = batch.query_mask.unsqueeze(0).expand(n_samples, B, Q)
+        return torch.where(valid, y, torch.full_like(y, float("nan")))
