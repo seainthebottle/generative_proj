@@ -8,8 +8,10 @@ p(Y | H)를, 질의별 조건 h_k로 매개한 가역 변환 z = f(y; h)와 표�
 - 조건부 affine: z_k = y_k · exp(s(h_k)) + t(h_k). 원소별.
 - SITA(sorted invertible triangular attention): z = A y. A는 h로만 만든 하삼각 행렬이고 대각은 양수라
   가역이며 log|det| = Σ log A_kk. 질의를 (시각, 변수 ID) 순으로 정렬해 삼각 구조의 순서를 고정한다.
-  비대각은 tanh로 제한하고 행 위치의 제곱근으로 나눠, 질의가 수백 개여도 삼각 풀이가 안정적이게 한다
-  (원 논문에서 바꾼 부분).
+  비대각은 tanh 점수를 행마다 1 + Σ|점수|로 나누고 ρ·A_kk를 곱해 행 대각 우세(Σ_j |A_kj| < ρ·A_kk)로
+  만든다. 그래서 생성 때의 삼각 풀이 증폭이 1/(1−ρ)로 묶이고, 학습(Q ≤ 256)보다 긴 질의 집합에서도
+  역변환이 폭주하지 않는다(원 논문에서 바꾼 부분). 예전의 "행 위치의 제곱근으로 나누기"는 Q ≈ 900에서
+  샘플이 1e16까지 커졌다.
 - Shiesh: v = asinh(e^b · sinh(b·u)) / b. 원소별 가역 활성화이며 |u|가 크면 기울기가 1로 수렴해
   값의 범위를 제한하지 않는다. b = 1로 고정한다.
 
@@ -62,12 +64,18 @@ class ConditionalAffine(nn.Module):
 
 
 class SITA(nn.Module):
-    def __init__(self, d_model: int, d_attn: int, eps: float = 1e-3):
+    def __init__(self, d_model: int, d_attn: int, eps: float = 1e-3, norm: str = "row", rho: float = 0.9):
         super().__init__()
+        if norm not in ("row", "sqrt"):
+            raise ValueError(norm)
+        if not 0.0 < rho < 1.0:
+            raise ValueError(f"sita_rho는 (0, 1) 안이어야 합니다: {rho}")
         self.q = nn.Linear(d_model, d_attn)
         self.k = nn.Linear(d_model, d_attn)
         self.diag = nn.Linear(d_model, 1)
         self.eps = eps
+        self.norm = norm
+        self.rho = rho
         self.scale = 1.0 / math.sqrt(d_attn)
         # 초기에는 항등에 가깝게: softplus(log(e-1)) = 1
         nn.init.zeros_(self.diag.weight)
@@ -79,10 +87,15 @@ class SITA(nn.Module):
         idx = torch.arange(Q, device=h.device)
         strict_lower = idx[:, None] > idx[None, :]
         pair = mask[:, :, None] & mask[:, None, :] & strict_lower
-        row_scale = torch.rsqrt(idx.clamp(min=1).to(h.dtype))[None, :, None]
-        off = torch.where(pair, scores * row_scale, torch.zeros_like(scores))
         diag = F.softplus(self.diag(h).squeeze(-1)) + self.eps
         diag = torch.where(mask, diag, torch.ones_like(diag))
+        w = torch.where(pair, scores, torch.zeros_like(scores))
+        if self.norm == "row":
+            # Σ_j |A_ij| = ρ·d_i·S/(1+S) < ρ·d_i (S = Σ_j |w_ij|). D⁻¹A = I + N, ‖N‖_∞ < ρ이므로
+            # ‖(D⁻¹A)⁻¹‖_∞ ≤ 1/(1−ρ): 역변환(삼각 풀이)의 증폭이 질의 수와 무관하게 묶인다.
+            off = self.rho * diag[..., None] * w / (1.0 + w.abs().sum(-1, keepdim=True))
+        else:
+            off = w * torch.rsqrt(idx.clamp(min=1).to(h.dtype))[None, :, None]
         return off + torch.diag_embed(diag), diag
 
     def forward(self, y, h, mask):
@@ -132,7 +145,11 @@ class ConditionalTriangularFlow(nn.Module):
         super().__init__()
         layers: list[nn.Module] = []
         for _ in range(cfg.n_flow_blocks):
-            layers += [ConditionalAffine(cfg.d_model), SITA(cfg.d_model, cfg.d_attn), Shiesh()]
+            layers += [
+                ConditionalAffine(cfg.d_model),
+                SITA(cfg.d_model, cfg.d_attn, norm=cfg.sita_norm, rho=cfg.sita_rho),
+                Shiesh(),
+            ]
         layers.append(ConditionalAffine(cfg.d_model))
         self.layers = nn.ModuleList(layers)
 

@@ -40,6 +40,38 @@ def test_shiesh_inverse_and_large_values():
     assert torch.allclose(act.inverse(v, None, mask), u, atol=1e-4)
 
 
+@pytest.mark.parametrize("Q", [16, 256, 1024])
+def test_sita_inverse_bounded_for_long_query_sets(Q):
+    """행 대각 우세라 역변환 증폭이 Q와 무관하게 1/(d_min(1−ρ))로 묶인다. 점수가 포화돼도 마찬가지."""
+    from ventflow.models.profiti import SITA
+
+    torch.manual_seed(0)
+    sita = SITA(8, 4, rho=0.9).double()
+    with torch.no_grad():  # tanh 점수를 ±1로 포화시키는 최악에 가까운 설정
+        sita.q.weight.mul_(50)
+        sita.k.weight.mul_(50)
+    h = torch.randn(2, Q, 8, dtype=torch.float64)
+    mask = torch.ones(2, Q, dtype=torch.bool)
+    A, diag = sita.matrix(h, mask)
+    off_row = (A - torch.diag_embed(diag)).abs().sum(-1)
+    assert (off_row < 0.9 * diag).all()
+    z = torch.randn(2, Q, dtype=torch.float64)
+    y = sita.inverse(z, h, mask)
+    bound = z.abs().amax(-1) / (diag.amin(-1) * (1 - 0.9))
+    assert torch.isfinite(y).all() and (y.abs().amax(-1) <= bound + 1e-9).all()
+    z_back, _ = sita(y, h, mask)
+    assert torch.allclose(z_back, z, atol=1e-8)
+
+
+def test_legacy_checkpoint_config_uses_sqrt_norm():
+    from ventflow.models import ProFITiConfig
+
+    d = small_config().to_dict()
+    d.pop("sita_norm")
+    assert ProFITiConfig.from_dict(d).sita_norm == "sqrt"
+    assert ProFITiConfig.from_dict(small_config().to_dict()).sita_norm == "row"
+
+
 def test_flow_is_invertible():
     m = _model()
     _randomize_flow(m)

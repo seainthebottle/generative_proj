@@ -33,6 +33,10 @@ class ProFITiConfig:
     dropout: float = 0.1
     n_flow_blocks: int = 3
     d_attn: int = 32  # SITA의 query/key 차원
+    # SITA 비대각 제한. "row": 행 대각 우세(ρ) — 역변환이 질의 수와 무관하게 안정.
+    # "sqrt": 예전 방식(행 위치의 제곱근으로 나눔). 이 키가 없는 예전 체크포인트를 읽을 때만 쓴다.
+    sita_norm: str = "row"
+    sita_rho: float = 0.9
     horizon_hours: float = 24.0
 
     def to_dict(self) -> dict:
@@ -44,6 +48,7 @@ class ProFITiConfig:
     def from_dict(cls, d: dict) -> "ProFITiConfig":
         d = dict(d)
         d["static_cat_cardinalities"] = tuple(d.get("static_cat_cardinalities", ()))
+        d.setdefault("sita_norm", "sqrt")  # sita_norm 도입 전에 저장된 체크포인트
         return cls(**d)
 
 
