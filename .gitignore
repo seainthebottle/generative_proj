@@ -2,8 +2,8 @@
 .env
 
 # 식별자가 포함될 수 있는 중간 파일과 산출물
-data/
-outputs/
+/data/
+/outputs/
 
 # Python
 __pycache__/

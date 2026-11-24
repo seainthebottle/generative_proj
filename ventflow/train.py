@@ -1,0 +1,167 @@
+"""ProFITi 학습(project_plan.md 5.2의 1단계).
+
+    python -m ventflow.train --run profiti_base                 # p(Y | H)
+    python -m ventflow.train --run profiti_strategy --strategy  # 전략 조건 기준선 p(Y | H, a) (5.5)
+    python -m ventflow.train --run smoke --limit-patients 300 --epochs 2   # 빠른 점검
+
+입력: data/m1/(cases.parquet, raw/), data/m2/(obs_*.parquet, hourly_states.parquet, fio2_effective.parquet).
+산출: outputs/<run>/model.pt, report.json. 화면에는 집계만 출력한다.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import time
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+from ventflow.config import seed_everything, select_device
+from ventflow.config.settings import PROJECT_ROOT
+from ventflow.data.support import truncate_at_extubation
+from ventflow.features.dataset import (
+    CaseAssembler,
+    FeatureSpace,
+    build_target_obs,
+    fit_feature_space,
+    sample_cases,
+)
+from ventflow.models import ProFITi, ProFITiConfig
+from ventflow.models.training import TrainConfig, fit, save_checkpoint, write_report
+
+NS = "datetime64[ns]"
+
+
+def load_inputs(m1: Path, m2: Path, limit_patients: int | None, seed: int):
+    cases = pd.read_parquet(m1 / "cases.parquet")
+    for c in ("t0", "vent_start", "vent_end", "intime", "outtime", "death_time"):
+        cases[c] = cases[c].astype(NS)
+    hourly = pd.read_parquet(m2 / "hourly_states.parquet")
+    if len(hourly) != len(cases) * 25:
+        raise RuntimeError("hourly_states가 cases와 맞지 않습니다. ventflow.data.support를 다시 실행하세요.")
+    if limit_patients:
+        rng = np.random.default_rng(seed)
+        keep = set()
+        for sp in ("train", "val", "test"):
+            subj = cases.loc[cases.split == sp, "subject_id"].unique()
+            n = max(1, int(limit_patients * {"train": 0.7, "val": 0.15, "test": 0.15}[sp]))
+            keep |= set(rng.choice(subj, size=min(n, len(subj)), replace=False).tolist())
+        pos = np.flatnonzero(cases.subject_id.isin(keep).to_numpy())
+        remap = -np.ones(len(cases), dtype=np.int64)
+        remap[pos] = np.arange(len(pos))
+        hourly = hourly[np.isin(hourly.case.to_numpy(), pos)].copy()
+        hourly["case"] = remap[hourly.case.to_numpy()]
+        cases = cases.iloc[pos].reset_index(drop=True)
+
+    stays = pd.read_parquet(m1 / "raw" / "stays.parquet")
+    stays["age"] = stays.age.astype(float)
+    stay_ids = set(cases.stay_id.unique().tolist())
+    filt = [("stay_id", "in", list(stay_ids))]
+    obs = pd.concat(
+        [pd.read_parquet(m2 / "obs_chart.parquet", filters=filt), pd.read_parquet(m2 / "obs_lab.parquet", filters=filt)],
+        ignore_index=True,
+    )
+    for c in ("charttime", "available_time"):
+        obs[c] = obs[c].astype(NS)
+    fio2 = pd.read_parquet(m2 / "fio2_effective.parquet", filters=filt)
+    for c in ("charttime", "available_time"):
+        fio2[c] = fio2[c].astype(NS)
+    vent = pd.read_parquet(m1 / "raw" / "ventilation.parquet")
+    vent = vent[vent.stay_id.isin(stay_ids)].copy()
+    vent["starttime"], vent["endtime"] = vent.starttime.astype(NS), vent.endtime.astype(NS)
+    vent = truncate_at_extubation(vent, cases[cases.action == 0])
+    text = pd.read_parquet(m2 / "obs_text.parquet", filters=filt)
+    text["charttime"] = text.charttime.astype(NS)
+    return cases, hourly, stays, obs, fio2, vent, text
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description="ProFITi 학습")
+    ap.add_argument("--run", default="profiti_base")
+    ap.add_argument("--device", default="auto", choices=["auto", "cuda", "mps", "cpu"])
+    ap.add_argument("--strategy", action="store_true", help="전략 조건 기준선 p(Y|H,a)")
+    ap.add_argument("--epochs", type=int, default=50)
+    ap.add_argument("--batch-size", type=int, default=32)
+    ap.add_argument("--lr", type=float, default=1e-3)
+    ap.add_argument("--patience", type=int, default=5)
+    ap.add_argument("--k", type=int, default=4, help="환자별 유지 사례 표집 수(2.3)")
+    ap.add_argument("--max-queries", type=int, default=256)
+    ap.add_argument("--max-history", type=int, default=1024)
+    ap.add_argument("--d-model", type=int, default=64)
+    ap.add_argument("--flow-blocks", type=int, default=3)
+    ap.add_argument("--limit-patients", type=int, default=None)
+    ap.add_argument("--seed", type=int, default=7)
+    ap.add_argument("--m1", default=str(PROJECT_ROOT / "data" / "m1"))
+    ap.add_argument("--m2", default=str(PROJECT_ROOT / "data" / "m2"))
+    args = ap.parse_args(argv)
+
+    seed_everything(args.seed)
+    device = select_device(args.device)
+    out = PROJECT_ROOT / "outputs" / args.run
+    out.mkdir(parents=True, exist_ok=True)
+    print(f"장치: {device}")
+
+    t = time.time()
+    cases, hourly, stays, obs, fio2, vent, text = load_inputs(Path(args.m1), Path(args.m2), args.limit_patients, args.seed)
+    target_obs = build_target_obs(obs, fio2, vent, text)
+    train_stays = set(cases.loc[cases.split == "train", "stay_id"].tolist())
+    fs = fit_feature_space(obs, target_obs, hourly, cases, stays, train_stays)
+    asm = CaseAssembler(fs, obs, target_obs, hourly, cases, stays)
+    print(f"입력 준비 {time.time() - t:.0f}s")
+
+    val_pos = sample_cases(cases, "val", args.k, np.random.default_rng(args.seed + 1))
+    val_rng = np.random.default_rng(args.seed + 2)
+    val_examples = [asm.example(i, val_rng) for i in val_pos]
+
+    ratios = []
+
+    def train_examples(epoch: int):
+        t1 = time.time()
+        pos = sample_cases(cases, "train", args.k, np.random.default_rng(args.seed + 100 + epoch))
+        rng = np.random.default_rng(args.seed + 10_000 + epoch)
+        ex = [asm.example(i, rng) for i in pos]
+        n_ext = int((cases.action.to_numpy()[pos] == 0).sum())
+        ratios.append({"extubation": n_ext, "maintain": len(pos) - n_ext})
+        print(f"  epoch {epoch + 1} 사례 {len(pos):,} (발관 {n_ext:,}) 조립 {time.time() - t1:.0f}s", flush=True)
+        return ex
+
+    cfg_model = ProFITiConfig(
+        n_hist_vars=len(fs.hist_vars),
+        n_out_vars=len(fs.out_vars),
+        n_hist_feats=2,
+        n_static=len(FeatureSpace.STATIC_NUM),
+        static_cat_cardinalities=fs.cat_cardinalities(),
+        n_strategies=2 if args.strategy else 0,
+        d_model=args.d_model,
+        n_flow_blocks=args.flow_blocks,
+    )
+    model = ProFITi(cfg_model)
+    cfg = TrainConfig(
+        epochs=args.epochs, batch_size=args.batch_size, lr=args.lr, patience=args.patience,
+        max_queries=args.max_queries, max_history=args.max_history, seed=args.seed,
+    )
+    hist = fit(model, train_examples, val_examples, cfg, device)
+
+    q_counts = [len(e.query_time) for e in val_examples]
+    h_counts = [len(e.hist_var) for e in val_examples]
+    extra = {
+        "feature_space": fs.to_dict(),
+        "strategy_conditioned": args.strategy,
+        "cases": {sp: int((cases.split == sp).sum()) for sp in ("train", "val", "test")},
+        "val_sample": {"cases": len(val_examples), "extubation": int((cases.action.to_numpy()[val_pos] == 0).sum())},
+        "train_epoch_ratio": ratios,
+        "val_queries_per_case": {q: float(np.percentile(q_counts, q)) for q in (50, 90, 99)},
+        "val_history_tokens_per_case": {q: float(np.percentile(h_counts, q)) for q in (50, 90, 99)},
+        "limit_patients": args.limit_patients,
+    }
+    save_checkpoint(out / "model.pt", model, extra=extra)
+    write_report(out / "report.json", hist, cfg, device, extra={k: v for k, v in extra.items() if k != "feature_space"})
+    print(json.dumps({k: hist[k] for k in ("best_epoch", "best_val_nll")}, ensure_ascii=False))
+    print(f"저장: {out / 'model.pt'}, {out / 'report.json'}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

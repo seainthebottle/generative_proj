@@ -74,11 +74,14 @@ def collate_examples(
     max_queries: int | None = None,
     max_history: int | None = None,
     rng: np.random.Generator | None = None,
+    pad_multiple: int = 1,
 ) -> ForecastBatch:
     """사례 목록을 padding한 배치로 묶는다.
 
     - max_queries: 사례당 질의 상한 Q(5.2). 넘으면 rng로 무작위 선택한다.
     - max_history: 이력 토큰 상한. 넘으면 가장 최근 토큰만 남긴다(이력은 시간순이라고 가정).
+    - pad_multiple: Q·H를 이 배수로 올려 padding한다. 텐서 크기의 종류가 줄어 MPS의 크기별
+      그래프 캐시가 커지는 것을 막는다. padding 칸은 mask로 빠지므로 결과는 같다.
     """
     rng = rng if rng is not None else np.random.default_rng()
 
@@ -102,8 +105,11 @@ def collate_examples(
         h_val.append(ex.hist_value[sl])
         h_feat.append(ex.hist_feat[sl])
 
-    Q = max(1, max(len(t) for t in q_time))
-    H = max(1, max(len(v) for v in h_var))
+    def _round(n):
+        return -(-max(1, n) // pad_multiple) * pad_multiple
+
+    Q = _round(max(len(t) for t in q_time))
+    H = _round(max(len(v) for v in h_var))
     n_feat = examples[0].hist_feat.shape[-1] if examples[0].hist_feat.ndim == 2 else 0
 
     hist_feat = np.zeros((len(examples), H, n_feat), dtype=np.float32)

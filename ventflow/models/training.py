@@ -35,18 +35,20 @@ class TrainConfig:
     max_history: int | None = None
     seed: int = 7
     num_workers: int = 0
+    pad_multiple: int = 64  # Q·H를 이 배수로 padding(MPS 메모리, collate_examples 참고)
 
 
 class _Collator:
     """epoch마다 다른 질의 부분집합을 고르되, seed로 재현 가능하게 한다. pickle 가능(macOS spawn)."""
 
-    def __init__(self, max_queries, max_history, seed):
+    def __init__(self, max_queries, max_history, seed, pad_multiple=1):
         self.max_queries = max_queries
         self.max_history = max_history
+        self.pad_multiple = pad_multiple
         self.rng = np.random.default_rng(seed)
 
     def __call__(self, examples):
-        return collate_examples(examples, self.max_queries, self.max_history, self.rng)
+        return collate_examples(examples, self.max_queries, self.max_history, self.rng, self.pad_multiple)
 
 
 def make_loader(
@@ -57,7 +59,7 @@ def make_loader(
         examples,
         batch_size=cfg.batch_size,
         shuffle=shuffle,
-        collate_fn=_Collator(cfg.max_queries, cfg.max_history, seed),
+        collate_fn=_Collator(cfg.max_queries, cfg.max_history, seed, cfg.pad_multiple),
         num_workers=cfg.num_workers,
         generator=generator,
         pin_memory=pin_memory,
@@ -80,13 +82,17 @@ def evaluate_nll(model: ProFITi, examples: list[CaseExample], cfg: TrainConfig, 
 
 def fit(
     model: ProFITi,
-    train_examples: list[CaseExample],
+    train_examples: list[CaseExample] | Callable[[int], list[CaseExample]],
     val_examples: list[CaseExample],
     cfg: TrainConfig,
     device: torch.device,
     log: Callable[[str], None] = print,
 ) -> dict:
-    """학습하고 검증 NLL이 가장 낮은 epoch의 가중치를 model에 되돌려 놓는다."""
+    """학습하고 검증 NLL이 가장 낮은 epoch의 가중치를 model에 되돌려 놓는다.
+
+    train_examples가 함수이면 epoch마다 train_examples(epoch)로 새 사례 목록을 받는다
+    (2.3의 epoch별 유지 사례 표집과 dequantization 잡음을 새로 뽑기 위해).
+    """
     model.to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
     pin = device.type == "cuda"
@@ -97,7 +103,8 @@ def fit(
     for epoch in range(cfg.epochs):
         t0 = time.time()
         model.train()
-        loader = make_loader(train_examples, cfg, shuffle=True, seed=cfg.seed + 1000 * epoch, pin_memory=pin)
+        examples = train_examples(epoch) if callable(train_examples) else train_examples
+        loader = make_loader(examples, cfg, shuffle=True, seed=cfg.seed + 1000 * epoch, pin_memory=pin)
         total, count = 0.0, 0
         for batch in loader:
             batch = batch.to(device)
@@ -115,7 +122,7 @@ def fit(
         history["train_nll"].append(train_nll)
         history["val_nll"].append(val_nll)
         history["epoch_seconds"].append(time.time() - t0)
-        log(f"epoch {epoch + 1:3d}  train NLL {train_nll:.4f}  val NLL {val_nll:.4f}")
+        log(f"epoch {epoch + 1:3d}  train NLL {train_nll:.4f}  val NLL {val_nll:.4f}{_memory_note(device)}")
 
         if val_nll < best_val:
             best_val, best_epoch, stale = val_nll, epoch, 0
@@ -130,6 +137,15 @@ def fit(
         model.load_state_dict(best_state)
     history.update(best_epoch=best_epoch + 1, best_val_nll=best_val)
     return history
+
+
+def _memory_note(device: torch.device) -> str:
+    if device.type == "mps":
+        torch.mps.empty_cache()
+        return f"  (MPS {torch.mps.current_allocated_memory() / 2**30:.1f} GiB, driver {torch.mps.driver_allocated_memory() / 2**30:.1f} GiB)"
+    if device.type == "cuda":
+        return f"  (CUDA max {torch.cuda.max_memory_allocated(device) / 2**30:.1f} GiB)"
+    return ""
 
 
 def save_checkpoint(path: str | Path, model: ProFITi, extra: dict | None = None) -> None:

@@ -1,0 +1,290 @@
+"""관측값 → CaseExample 조립(project_plan.md 4.1–4.4, 2.3).
+
+유지 사례가 많아(수십만) 모든 사례의 이력 토큰을 미리 만들지 않는다. 입실별로 정렬한 배열(ObsStore)을
+메모리에 두고, epoch마다 표집한 사례만 그때 조립한다.
+
+- 이력 토큰: charttime ∈ [t₀ − 48h, t₀], available_time ≤ t₀. 특성 = [log1p(나이 h), log1p(저장 지연 h)].
+- anchor: 출력 변수별 [마지막 정규화 값, log1p(경과 h), 관측 여부] (4.2). support_state는 t₀의 상태,
+  death는 [0, 0, 1](t₀에 생존).
+- 질의: (t₀, t₀ + 24h] 안, ICU 퇴실·사망 전 실제 관측. support_state·death는 1..24시간의 시간별 상태.
+- 정적: 나이, log1p(환기 경과 h), log1p(ICU 경과 h) / 성별, ICU 종류, 입원 유형(범주).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+import numpy as np
+import pandas as pd
+
+from ventflow.models.batch import CaseExample
+
+from . import transforms as TR
+
+BASE = np.datetime64("2100-01-01T00:00:00", "ns")
+HISTORY_H = 48.0
+HORIZON_H = 24.0
+NS = "datetime64[ns]"
+
+
+def hours(t) -> np.ndarray:
+    return (np.asarray(t, dtype=NS) - BASE) / np.timedelta64(1, "h")
+
+
+# ----------------------------------------------------------------------------- 입실별 배열
+@dataclass
+class _Block:
+    """입실별로 연속 저장한 긴 형식 표. 같은 입실은 [offset[s], offset[s+1]) 범위."""
+
+    var: np.ndarray
+    t: np.ndarray
+    avail: np.ndarray
+    value: np.ndarray
+    offsets: dict[int, tuple[int, int]]
+
+    @classmethod
+    def build(cls, df: pd.DataFrame, var_codes: dict[str, int]) -> "_Block":
+        df = df[df["var"].isin(var_codes)].sort_values(["stay_id", "charttime"], kind="stable")
+        stay = df.stay_id.to_numpy()
+        starts = np.flatnonzero(np.r_[True, stay[1:] != stay[:-1]]) if len(stay) else np.array([], int)
+        ends = np.r_[starts[1:], len(stay)]
+        return cls(
+            var=df["var"].map(var_codes).to_numpy(np.int32),
+            t=hours(df.charttime),
+            avail=hours(df.available_time),
+            value=df.value.to_numpy(np.float64),
+            offsets={int(stay[s]): (int(s), int(e)) for s, e in zip(starts, ends)},
+        )
+
+    def slice(self, stay_id: int):
+        a, b = self.offsets.get(int(stay_id), (0, 0))
+        return self.var[a:b], self.t[a:b], self.avail[a:b], self.value[a:b]
+
+
+def build_target_obs(obs: pd.DataFrame, fio2_eff: pd.DataFrame, vent, text) -> pd.DataFrame:
+    """출력 변수의 관측(4.4). rr은 침습 환기 중 장비 총 RR(없으면 일반 RR), 그 밖에는 일반 RR."""
+    from ventflow.data.support import state_at
+
+    direct = [v for v in TR.OUTPUT_VARS if v not in ("rr", "fio2", "support_state", "death")]
+    parts = [obs[obs["var"].isin(direct)]]
+
+    rr = obs[obs["var"] == "rr"]
+    tot = obs[obs["var"] == "respiratory_rate_total"]
+    st_rr, _ = state_at(rr.rename(columns={"charttime": "time"}), vent, text)
+    st_tot, _ = state_at(tot.rename(columns={"charttime": "time"}), vent, text)
+    tot_imv = tot[st_tot == 4]
+    rr_imv = rr[st_rr == 4]
+    # 침습 환기 중 일반 RR은 ±30분 안에 장비 총 RR이 없을 때만 쓴다
+    if len(rr_imv) and len(tot_imv):
+        l = rr_imv[["stay_id", "charttime"]].reset_index().sort_values("charttime")
+        r = tot_imv[["stay_id", "charttime"]].rename(columns={"charttime": "ct"}).sort_values("ct")
+        m = pd.merge_asof(l, r, left_on="charttime", right_on="ct", by="stay_id", direction="nearest",
+                          tolerance=pd.Timedelta(minutes=30))
+        rr_imv = rr_imv.loc[m.loc[m.ct.isna(), "index"]]
+    parts += [rr[st_rr != 4], rr_imv, tot_imv.assign(var="rr")]
+    parts.append(fio2_eff.assign(var="fio2")[["stay_id", "var", "charttime", "available_time", "value"]])
+    cols = ["stay_id", "var", "charttime", "available_time", "value"]
+    return pd.concat([p[cols] for p in parts], ignore_index=True)
+
+
+# ----------------------------------------------------------------------------- 특성 공간
+@dataclass
+class FeatureSpace:
+    hist_vars: list[str]
+    out_vars: list[str] = field(default_factory=lambda: list(TR.OUTPUT_VARS))
+    hist_scalers: dict[str, TR.Scaler] = field(default_factory=dict)
+    out_scalers: dict[str, TR.Scaler] = field(default_factory=dict)
+    static_scalers: dict[str, TR.Scaler] = field(default_factory=dict)
+    cat_vocab: dict[str, list[str]] = field(default_factory=dict)
+
+    STATIC_NUM = ("age", "vent_elapsed_log1p_h", "icu_elapsed_log1p_h")
+    STATIC_CAT = ("gender", "first_careunit", "admission_type")
+
+    @property
+    def hist_codes(self):  # 이력 변수 ID는 1부터(0은 padding)
+        return {v: i + 1 for i, v in enumerate(self.hist_vars)}
+
+    @property
+    def out_codes(self):
+        return {v: i for i, v in enumerate(self.out_vars)}
+
+    def cat_cardinalities(self) -> tuple[int, ...]:
+        return tuple(len(self.cat_vocab[c]) + 1 for c in self.STATIC_CAT)  # 0 = 학습에 없던 값
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "FeatureSpace":
+        """체크포인트에 저장한 특성 공간. 평가·생성은 저장된 중심/척도를 그대로 쓴다(4.1)."""
+        sc = lambda m: {k: TR.Scaler(**v) for k, v in m.items()}  # noqa: E731
+        return cls(
+            hist_vars=list(d["hist_vars"]),
+            out_vars=list(d["out_vars"]),
+            hist_scalers=sc(d["hist_scalers"]),
+            out_scalers=sc(d["out_scalers"]),
+            static_scalers=sc(d["static_scalers"]),
+            cat_vocab={k: list(v) for k, v in d["cat_vocab"].items()},
+        )
+
+    def to_raw(self, var: str, y: np.ndarray) -> np.ndarray:
+        """정규화 값 → 원래 단위(역변환, ordinal 반올림, 범위 제한)."""
+        return TR.OUTPUT_TRANSFORMS[var].inverse(self.out_scalers[var].inverse(y))
+
+    def to_dict(self) -> dict:
+        return {
+            "hist_vars": self.hist_vars,
+            "out_vars": self.out_vars,
+            "hist_transforms": {v: TR.hist_transform(v).to_dict() for v in self.hist_vars},
+            "out_transforms": {v: TR.OUTPUT_TRANSFORMS[v].to_dict() for v in self.out_vars},
+            "hist_scalers": {k: vars(s) for k, s in self.hist_scalers.items()},
+            "out_scalers": {k: vars(s) for k, s in self.out_scalers.items()},
+            "static_scalers": {k: vars(s) for k, s in self.static_scalers.items()},
+            "cat_vocab": self.cat_vocab,
+            "logit_eps": TR.LOGIT_EPS,
+        }
+
+
+def fit_feature_space(
+    hist_obs: pd.DataFrame, target_obs: pd.DataFrame, hourly: pd.DataFrame, cases: pd.DataFrame,
+    stays: pd.DataFrame, train_stays: set[int],
+) -> FeatureSpace:
+    """중심/척도와 범주 사전을 학습 분할 자료로만 정한다(4.1)."""
+    hist_vars = sorted(hist_obs["var"].unique())
+    fs = FeatureSpace(hist_vars=hist_vars)
+    h = hist_obs[hist_obs.stay_id.isin(train_stays)]
+    for v, g in h.groupby("var"):
+        fs.hist_scalers[v] = TR.Scaler.fit(TR.hist_transform(v).forward(g.value.to_numpy()))
+    t = target_obs[target_obs.stay_id.isin(train_stays)]
+    for v in fs.out_vars:
+        tr = TR.OUTPUT_TRANSFORMS[v]
+        if v in ("support_state", "death"):
+            tc = cases.loc[cases.split == "train"].index
+            hv = hourly[hourly.case.isin(tc)][v]
+            vals = hv[hv >= 0].to_numpy(dtype=float)
+        else:
+            vals = t.loc[t["var"] == v, "value"].to_numpy()
+        fs.out_scalers[v] = TR.Scaler.fit(tr.forward(vals), apply=tr.kind != "binary")
+    tc = cases[cases.split == "train"]
+    st = static_frame(tc, stays)
+    for c in fs.STATIC_NUM:
+        fs.static_scalers[c] = TR.Scaler.fit(st[c].to_numpy())
+    s = stays[stays.stay_id.isin(train_stays)]
+    for c in fs.STATIC_CAT:
+        fs.cat_vocab[c] = sorted(s[c].dropna().astype(str).unique().tolist())
+    return fs
+
+
+def static_frame(cases: pd.DataFrame, stays: pd.DataFrame) -> pd.DataFrame:
+    s = stays.set_index("stay_id")
+    out = pd.DataFrame(index=cases.index)
+    out["age"] = cases.stay_id.map(s.age).astype(float).to_numpy()
+    out["vent_elapsed_log1p_h"] = np.log1p((cases.t0 - cases.vent_start) / pd.Timedelta(hours=1))
+    out["icu_elapsed_log1p_h"] = np.log1p((cases.t0 - cases.intime) / pd.Timedelta(hours=1))
+    for c in FeatureSpace.STATIC_CAT:
+        out[c] = cases.stay_id.map(s[c]).astype(str).to_numpy()
+    return out
+
+
+# ----------------------------------------------------------------------------- 조립
+class CaseAssembler:
+    def __init__(self, fs: FeatureSpace, hist_obs: pd.DataFrame, target_obs: pd.DataFrame,
+                 hourly: pd.DataFrame, cases: pd.DataFrame, stays: pd.DataFrame):
+        self.fs = fs
+        self.hist = _Block.build(hist_obs, fs.hist_codes)
+        self.targ = _Block.build(target_obs, fs.out_codes)
+        # 이력 값은 미리 변환·정규화해 둔다(입력에는 잡음이 없다)
+        hv = np.empty_like(self.hist.value)
+        for v, code in fs.hist_codes.items():
+            m = self.hist.var == code
+            hv[m] = fs.hist_scalers[v](TR.hist_transform(v).forward(self.hist.value[m]))
+        self.hist_norm = hv.astype(np.float32)
+
+        self.cases = cases
+        self.t0h = hours(cases.t0)
+        end = cases.outtime.copy()
+        died = cases.death_time.notna() & (cases.death_time < end)
+        end[died] = cases.death_time[died]
+        self.end_h = hours(end)
+        hs = hourly.sort_values(["case", "hour"])
+        self.hourly_ss = hs.support_state.to_numpy().reshape(len(cases), -1)
+        self.hourly_death = hs.death.to_numpy().reshape(len(cases), -1)
+        st = static_frame(cases, stays)
+        self.static_num = np.stack(
+            [fs.static_scalers[c](st[c].to_numpy()) for c in fs.STATIC_NUM], axis=1
+        ).astype(np.float32)
+        self.static_cat = np.stack(
+            [st[c].map({v: i + 1 for i, v in enumerate(fs.cat_vocab[c])}).fillna(0).to_numpy() for c in fs.STATIC_CAT],
+            axis=1,
+        ).astype(np.int64)
+
+    def _out_value(self, var: str, raw: np.ndarray, rng) -> np.ndarray:
+        tr = TR.OUTPUT_TRANSFORMS[var]
+        x = TR.dequantize(raw, tr, rng) if rng is not None else raw
+        return self.fs.out_scalers[var](tr.forward(x))
+
+    def example(self, i: int, rng: np.random.Generator | None) -> CaseExample:
+        """사례 i(cases의 위치). rng가 있으면 출력값에 dequantization 잡음을 넣는다(학습)."""
+        c = self.cases.iloc[i]
+        t0, end = self.t0h[i], self.end_h[i]
+        fs = self.fs
+
+        var, t, av, _ = self.hist.slice(c.stay_id)
+        a, b = self.hist.offsets.get(int(c.stay_id), (0, 0))
+        m = (t >= t0 - HISTORY_H) & (t <= t0) & (av <= t0)
+        hist_feat = np.stack([np.log1p(t0 - t[m]), np.log1p(np.clip(av[m] - t[m], 0, None))], axis=1)
+
+        tv, tt, tav, tval = self.targ.slice(c.stay_id)
+        anchor = np.zeros((len(fs.out_vars), 3), dtype=np.float32)
+        hist_t = (tt >= t0 - HISTORY_H) & (tt <= t0) & (tav <= t0)
+        for v, code in fs.out_codes.items():
+            if v in ("support_state", "death"):
+                continue
+            mm = np.flatnonzero(hist_t & (tv == code))
+            if len(mm):
+                j = mm[np.argmax(tt[mm])]  # 측정 시각이 가장 늦은 값
+                anchor[code] = [self._out_value(v, tval[j : j + 1], None)[0], np.log1p(t0 - tt[j]), 1.0]
+        ss0 = self.hourly_ss[i, 0]
+        if ss0 >= 0:
+            anchor[fs.out_codes["support_state"]] = [self._out_value("support_state", np.array([ss0], float), None)[0], 0.0, 1.0]
+        anchor[fs.out_codes["death"]] = [0.0, 0.0, 1.0]
+
+        fut = (tt > t0) & (tt <= t0 + HORIZON_H) & (tt < end)
+        q_time, q_var, q_val = [tt[fut] - t0], [tv[fut]], []
+        raw = tval[fut]
+        vals = np.empty(len(raw))
+        for v, code in fs.out_codes.items():
+            mm = tv[fut] == code
+            if mm.any():
+                vals[mm] = self._out_value(v, raw[mm], rng)
+        q_val.append(vals)
+        for name, arr in (("support_state", self.hourly_ss[i]), ("death", self.hourly_death[i])):
+            hrs = np.arange(1, len(arr))
+            ok = arr[1:] >= 0
+            q_time.append(hrs[ok].astype(float))
+            q_var.append(np.full(ok.sum(), fs.out_codes[name]))
+            q_val.append(self._out_value(name, arr[1:][ok].astype(float), rng))
+
+        return CaseExample(
+            hist_var=var[m].astype(np.int64),
+            hist_value=self.hist_norm[a:b][m],
+            hist_feat=hist_feat.astype(np.float32),
+            static=self.static_num[i],
+            static_cat=self.static_cat[i],
+            anchor=anchor,
+            query_time=np.concatenate(q_time).astype(np.float32),
+            query_var=np.concatenate(q_var).astype(np.int64),
+            query_value=np.concatenate(q_val).astype(np.float32),
+            strategy=int(c.action),
+            group_id=int(c.subject_id),
+        )
+
+
+def sample_cases(cases: pd.DataFrame, split: str, k: int, rng: np.random.Generator) -> np.ndarray:
+    """학습 표집 규칙(2.3): 발관 사례 전부 + 환자별 유지 사례 최대 K개. cases의 위치 배열."""
+    pos = np.flatnonzero((cases.split == split).to_numpy())
+    sub = cases.iloc[pos]
+    ext = pos[(sub.action == 0).to_numpy()]
+    mnt_pos = pos[(sub.action == 1).to_numpy()]
+    subj = cases.subject_id.to_numpy()[mnt_pos]
+    order = rng.permutation(len(mnt_pos))
+    s_sorted = subj[order]
+    keep = pd.Series(s_sorted).groupby(s_sorted).cumcount().to_numpy() < k
+    return np.sort(np.r_[ext, mnt_pos[order][keep]])

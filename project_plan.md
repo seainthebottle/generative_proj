@@ -220,6 +220,11 @@ t₀ 이후의 처치는 학습·생성 모두에서 모델 입력으로 쓰지 
 | 사망 상태 | death (시간별) | 0 생존, 1 사망. 한 번 1이 되면 이후 계속 1인 흡수 상태다. 이진값이므로 dequantization해 학습하고, 출력은 반올림한 뒤 누적 최대값으로 단조성을 강제한다. 사망 시각 이후의 다른 변수 생성값은 NaN으로 지운다 |
 | event | respiratory_failure, rescue_ventilation, reintubation, death | respiratory_failure는 생성한 생리 궤적에서 판정(아래 정의). rescue_ventilation은 발관 경로에서 support_state ≥ 3, reintubation은 support_state = 4가 된 시각. death는 사망 상태가 처음 1이 된 시각 |
 
+- support_state의 원천(구현): `mimiciv_derived.ventilation` 구간(InvasiveVent 4, NonInvasiveVent 3, HFNC 2, SupplementalOxygen 1, None 0).
+  - Tracheostomy 구간은 직전 4시간 안에 환기 모드(Standby·Ambient 제외)가 기록되었으면 4, 아니면 HFNC 기기면 2, 그 밖은 1.
+  - 발관 사례의 침습 환기 구간은 발관 시각(t₀)에서 끝낸다. 파생 구간이 발관 기록보다 늦게 끝나는 경우(2.3) 발관 직후가 4로 잡히지 않게 하기 위해서다. 바로 다음 구간이 원래 끝 ± 1시간 안에 시작하면 그 시작을 t₀로 당긴다.
+  - 어느 구간에도 속하지 않는 ICU 안의 시각은 직전 4시간 안의 O2 기기 기록으로 정한다(None 0, 저유량 기기 1, HFNC 2, BiPAP·CPAP 마스크 3; 기관내관·기관절개관 기록은 쓰지 않는다). 기록이 없으면 실내 공기(0)로 본다.
+  - FiO₂ 환산의 "저유량 비강 캐뉼라"는 support_state 1이고 직전 12시간 안의 O2 기기 기록이 Nasal cannula인 경우다. 이때는 FiO₂ 기록값 대신 O₂ 유량으로 환산한다.
 - support_state와 death의 학습 목표는 시간별 실제 상태다. support_state는 ICU 퇴실(censoring) 전까지만 쓴다. death는 사망 시각을 알 수 있으면(`admissions.deathtime`) 퇴실 후에도 24시간까지 쓰고, 모르면 퇴실 전까지만 쓴다.
   - `patients.dod`는 날짜만 있으므로 사망 시각을 모르는 것으로 본다. 사례 제외(t₀ < 사망, 2.3)에는 그 날짜 00:00을 사망 시각으로 쓴다(보수적으로 자름). 사망 결과에는 ICU 퇴실 전에 그 날짜가 오는 경우만 쓰고, 그 밖에는 퇴실 시점에서 censoring한다.
 
@@ -436,7 +441,19 @@ t₀ 이후의 처치는 학습·생성 모두에서 모델 입력으로 쓰지 
 python -m pip install -r requirements.txt
 # 1) PostgreSQL 접속 설정: .env.example을 .env로 복사하고 접속 정보·스키마·MIMIC 버전을 채운다
 cp .env.example .env
-# 2) 모델: 5.2의 1~3단계 (명령은 구현하면서 정한다. 장치는 --device로 지정, 기본 auto)
+python -m ventflow.data.check_db        # 접속과 필요한 테이블 점검(집계만 출력)
+# 2) M1: 코호트·판단 사례 → data/m1/cases.parquet, report.json (--refresh로 다시 조회)
+python -m ventflow.data.cohort
+# 3) 관측값 추출 → data/m2/obs_*.parquet, ne_equivalent.parquet
+python -m ventflow.data.observations
+# 4) 이탈 준비 표시(cases.parquet에 ready_* 열 추가)와 변수별 결측률·측정 빈도 → data/m1/obs_summary.json
+python -m ventflow.data.readiness
+# 5) 시간별 support_state·death(t₀ + 0..24h)와 FiO₂ 환산 → data/m2/hourly_states.parquet, fio2_effective.parquet
+python -m ventflow.data.support
+# 6) 1단계 ProFITi 학습 → outputs/<run>/model.pt, report.json (장치는 --device, 기본 auto)
+python -m ventflow.train --run profiti_base
+python -m ventflow.train --run profiti_strategy --strategy   # 전략 조건 기준선(5.5)
+# 7) 2·3단계 (명령은 구현하면서 정한다)
 ```
 
 데이터는 `.env`의 접속 정보로 PostgreSQL에서 읽는다. `data/`에 중간 수집 파일이 있으면 그것을 재사용할 수 있다.
@@ -472,6 +489,7 @@ cp .env.example .env
 | 장치 호환 | 작은 합성 텐서로 CPU·MPS·CUDA(가능한 장치)에서 같은 코드가 돈다. 체크포인트를 다른 장치에서 읽을 수 있다 |
 | DUA | 테스트와 로그가 환자 단위 행을 출력하지 않는다 |
 
+- 사례 조립(구현): 유지 사례가 수십만 개라 모든 사례의 입력을 미리 만들지 않는다. 입실별로 정렬한 관측 배열을 메모리에 두고, epoch마다 표집한 사례만 조립한다(`ventflow/features/dataset.py`). dequantization 잡음도 epoch마다 새로 뽑는다. 검증 분할은 고정 seed로 한 번 표집·조립해 epoch 간 NLL을 비교한다.
 - 테스트는 실제 환자 자료 없이 돌 수 있게, 작은 합성 입력(형식만 같은 가짜 값)으로 만든다. 합성 입력은 테스트 전용이며 학습·평가에는 쓰지 않는다(2.1).
 
 ---
