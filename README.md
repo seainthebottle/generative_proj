@@ -25,14 +25,69 @@
    cp .env.example .env   # 접속 정보·스키마·MIMIC 버전을 채웁니다
    ```
 
-## 장치
-
-기본은 CUDA → MPS → CPU 순서의 자동 선택이며, `--device {auto,cuda,mps,cpu}`로 지정할 수 있습니다(계획서 8장).
-
-## 테스트
+가상환경을 쓰는 경우(권장) 위 명령의 `python` 대신 `.venv/bin/python`을 씁니다.
 
 ```bash
-python -m pytest
+python3 -m venv .venv
+.venv/bin/python -m pip install torch          # 장치에 맞게, 위 1번 참고
+.venv/bin/python -m pip install -r requirements.txt
 ```
 
-테스트는 실제 환자 자료 없이 형식만 같은 합성 입력으로 동작합니다.
+## 실행 순서
+
+모든 명령은 프로젝트 폴더에서 실행합니다. 화면에는 집계만 출력하며, 환자 단위 결과는 `data/`, `outputs/`에만 저장합니다.
+
+### 1. 확인
+
+```bash
+python -m pytest -q                  # 테스트(합성 입력, 실제 환자 자료 없이 동작)
+python -m ventflow.data.check_db     # DB 접속과 필요한 테이블 점검
+```
+
+### 2. 데이터 준비 (순서대로, 처음 한 번)
+
+| 순서 | 명령 | 시간(참고) | 결과 |
+|---|---|---|---|
+| 1 | `python -m ventflow.data.cohort --refresh` | 약 2분 | 코호트·판단 사례 `data/m1/cases.parquet`, 집계 `data/m1/report.json` |
+| 2 | `python -m ventflow.data.observations` | 약 2분 | 관측값 `data/m2/obs_*.parquet`, NE equivalent |
+| 3 | `python -m ventflow.data.readiness` | 약 20초 | 사례 표에 이탈 준비 표시 추가, 결측률·측정 빈도 `data/m1/obs_summary.json` |
+| 4 | `python -m ventflow.data.support` | 약 10초 | 시간별 support_state·death `data/m2/hourly_states.parquet`, FiO₂ 환산 `fio2_effective.parquet` |
+
+- 1번에서 `--refresh`를 빼면 이미 받아 둔 `data/m1/raw/`를 재사용합니다.
+- 1번을 다시 실행했다면 2–4번도 다시 실행합니다. 뒤 단계 파일은 사례 표의 행 순서를 따릅니다.
+
+### 3. 학습과 평가
+
+```bash
+# 기반 모델 p(Y|H) (5.2의 1단계). Apple Silicon MPS에서 약 45분
+python -m ventflow.train --run profiti_base
+python -m ventflow.evaluate --run profiti_base
+
+# 전략 조건 기준선 p(Y|H,a) (5.5)
+python -m ventflow.train --run profiti_strategy --strategy
+python -m ventflow.evaluate --run profiti_strategy
+```
+
+결과는 `outputs/<run>/`에 저장됩니다.
+
+| 파일 | 내용 |
+|---|---|
+| `model.pt` | 가중치, 구조 설정, 변수 목록, 정규화 중심/척도 |
+| `report.json` | 학습 곡선, 선택 epoch, 사례 수, epoch별 발관:유지 비율, 사용 장치 |
+| `heldout_forecast_val.csv` | 검증 분할의 변수 × 시간대 환자 평균 지표(관찰된 전략별), 마지막 값 유지 기준선 비교 |
+
+자주 쓰는 옵션:
+
+| 옵션 | 뜻 |
+|---|---|
+| `--limit-patients 300 --epochs 2` | 환자 일부로 빠르게 점검 |
+| `--device {auto,cuda,mps,cpu}` | 장치 지정. 기본은 CUDA → MPS → CPU 자동 선택(계획서 8장) |
+| `--k 4`, `--max-queries 256` | 환자별 유지 사례 표집 수, 사례당 질의 상한 |
+| `--split test` (evaluate) | 테스트 분할 채점. 모든 선택이 끝난 뒤 한 번만 씁니다(계획서 5.3) |
+
+오래 걸리는 학습을 터미널과 분리해 돌리려면:
+
+```bash
+nohup python -m ventflow.train --run profiti_base > outputs/profiti_base.log 2>&1 &
+tail -f outputs/profiti_base.log
+```
