@@ -82,9 +82,15 @@ def register(architecture: str):
     return deco
 
 
+CHECKPOINT_FILES = ("model.pt", "classifier.pt")  # 실행 폴더에서 찾는 순서
+
+
 def load_forecaster(run_dir: Path, device: torch.device) -> Forecaster:
-    """outputs/<run>/model.pt의 architecture로 어댑터를 고른다."""
-    payload = torch.load(run_dir / "model.pt", map_location="cpu", weights_only=False)
+    """outputs/<run>/의 체크포인트(model.pt 또는 classifier.pt) architecture로 어댑터를 고른다."""
+    path = next((run_dir / f for f in CHECKPOINT_FILES if (run_dir / f).exists()), None)
+    if path is None:
+        raise FileNotFoundError(f"체크포인트가 없습니다: {run_dir}")
+    payload = torch.load(path, map_location="cpu", weights_only=False)
     arch = payload.get("architecture")
     if arch not in _LOADERS:
         raise ValueError(f"검토 화면에 등록되지 않은 모델입니다: {arch} ({run_dir})")
@@ -96,7 +102,9 @@ def _report_summary(run_dir: Path) -> dict:
     if not p.exists():
         return {}
     r = json.loads(p.read_text(encoding="utf-8"))
-    out = {k: r[k] for k in ("best_epoch", "best_val_nll", "device") if k in r}
+    out = {k: r[k] for k in ("best_epoch", "best_val_nll", "temperature", "measurement_pattern_auroc", "device") if k in r}
+    if "val_metrics" in r:
+        out["val_auroc"] = round(float(r["val_metrics"]["auroc"]), 3)
     if "best_val_nll" in out:
         out["best_val_nll"] = round(float(out["best_val_nll"]), 4)
     return out
@@ -148,8 +156,7 @@ class ProFITiForecaster:
                         strategy=ex.strategy if condition.strategy is None else condition.strategy)
                 for ex in examples[s : s + self.batch_size]
             ]
-            batch = collate_examples(chunk, max_queries=None, max_history=self.max_history, pad_multiple=64).to(self.device)
-            samp = self.model.sample(batch, n_samples, generator=gen).cpu().numpy()[:, :, : len(qt)]  # [n, B, Q]
+            samp = self._draw(chunk, condition, n_samples, gen, seed + s)[:, :, : len(qt)]  # [n, B, Q] 정규화 값
             for k, j in enumerate(cols):
                 v = grid.variables[j]
                 block = samp[:, :, k * T : (k + 1) * T]
@@ -157,6 +164,50 @@ class ProFITiForecaster:
                     raw = self.fs.to_raw(v, block)
                 out[s : s + len(chunk), :, :, j] = np.transpose(raw, (1, 0, 2))
         return out
+
+    def _draw(self, chunk, condition, n_samples, gen, seed) -> np.ndarray:
+        from ventflow.models import collate_examples
+
+        batch = collate_examples(chunk, max_queries=None, max_history=self.max_history, pad_multiple=64).to(self.device)
+        return self.model.sample(batch, n_samples, generator=gen).cpu().numpy()
+
+
+class GuidedForecaster(ProFITiForecaster):
+    """p(Y|H) 기반 모델 + 전략 분류기 guidance(5.2의 2단계). 발관·유지를 각각 생성한다.
+
+    격자 질의에 분류기 격자(hr·map·rr·spo2 1시간)와 첫 1시간 support_state가 이미 들어 있어 그대로 쓴다.
+    """
+
+    kind = "ProFITi + guidance"
+
+    def __init__(self, name, model, fs, device, sampler, info=None):
+        super().__init__(name, model, fs, device, info=info, batch_size=sampler.cfg.batch_size,
+                         max_history=sampler.cfg.max_history or 1024)
+        self.sampler = sampler
+        self.conditions = (EXTUBATION, MAINTAIN)
+        self.diagnostics: dict[str, list[dict]] = {}
+
+    def _draw(self, chunk, condition, n_samples, gen, seed) -> np.ndarray:
+        self.sampler.cfg.n_out = n_samples
+        outs, diags = self.sampler.sample(chunk, [condition.strategy] * len(chunk), seed)
+        self.diagnostics.setdefault(condition.key, []).extend(diags)
+        return np.stack(outs, axis=1)  # [n, B, Q]
+
+
+@register("strategy_classifier")
+def _load_guided(run_dir: Path, device: torch.device) -> GuidedForecaster:
+    from ventflow.features.dataset import FeatureSpace
+    from ventflow.guidance.classifier import load_classifier
+    from ventflow.guidance.sampler import GuidanceConfig, GuidedSampler
+    from ventflow.models.training import load_checkpoint
+
+    clf, payload = load_classifier(run_dir / "classifier.pt", device)
+    base_dir = run_dir.parent / payload["base_run"]
+    model, extra = load_checkpoint(base_dir / "model.pt", device)
+    fs = FeatureSpace.from_dict(extra["feature_space"])
+    sampler = GuidedSampler(model, clf, fs, payload["variables"], device, GuidanceConfig())
+    info = {"base_run": payload["base_run"], **_report_summary(run_dir)}
+    return GuidedForecaster(run_dir.name, model, fs, device, sampler, info=info)
 
 
 @register("profiti")

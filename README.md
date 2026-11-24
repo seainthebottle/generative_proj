@@ -85,7 +85,24 @@ python -m ventflow.evaluate --run profiti_strategy
 | `--k 4`, `--max-queries 256` | 환자별 유지 사례 표집 수, 사례당 질의 상한 |
 | `--split test` (evaluate) | 테스트 분할 채점. 모든 선택이 끝난 뒤 한 번만 씁니다(계획서 5.3) |
 
-### 4. 사례 검토 화면
+### 4. 전략별 생성: classifier guidance (계획서 5.2의 2단계)
+
+기반 p(Y|H) 모델의 이력 인코더를 고정하고 전략 분류기 p_φ(a | H, Y)를 학습한 뒤, p(Y|H)의 제안 표본을 분류기 확률로 재표집해 발관·유지 경과를 생성합니다.
+
+```bash
+# 분류기 학습 → outputs/guided_row/classifier.pt, report.json
+python -m ventflow.guidance.train_classifier --base profiti_row --run guided_row
+# 관찰된 전략으로 생성해 채점 + 사례별 진단 → outputs/guided_row/heldout_forecast_val.csv, guidance_diagnostics_val.csv
+python -m ventflow.evaluate --classifier guided_row
+```
+
+- 분류기 입력: 고정한 이력 context + hr·map·rr·spo2의 1시간 격자(+1…+24h, 직전 값 채우기, 결측 mask 없음).
+- 분류기 점검(report.json): 검증 AUROC·log loss·Brier·ECE(temperature scaling 전후), `measurement_pattern_auroc`(측정 여부만으로 학습한 로지스틱 회귀의 AUROC, 0.5 근처여야 함), 분류기 확률 분포.
+- 생성: 제안 표본 `--proposals 200`개에서 정합성 필터(첫 1시간 support_state가 전략과 모순되면 버림) 후 p_φ(a|H,Y)^w로 `--samples 100`개 재표집. `--w 1`이 기본(Bayes 규칙).
+- 진단: 사례별 p(발관|H), 버린 비율, ESS(제안 수의 10% 미만이면 신뢰 낮음), positivity 표시(p(발관|H) < 0.05 또는 > 0.95).
+- 기반 모델은 전략 조건이 없는 p(Y|H)여야 하고, 분류기와 같은 입력·특성 공간을 씁니다.
+
+### 5. 사례 검토 화면
 
 학습한 모델이 사례별로 어떻게 예측하는지 보는 연구자용 화면입니다(계획서 6장 `review.html`). 여러 run을 주면 같은 그래프에 겹쳐 비교합니다.
 
@@ -98,6 +115,7 @@ python -m ventflow.review.export --runs profiti_row profiti_strategy
 - 모델·조건마다 1시간 격자(+1…+24h)를 `--samples 200`번 생성해 중앙값, 10–90% 범위, 예시 경로(`--paths 5`), 호흡 지원 상태 분포, 시간별 사망 확률을 보여 줍니다. p(Y|H) 모델은 조건 없이 한 번, 전략 조건 모델은 발관·유지 각각 생성합니다.
 - 이력 관측(t₀ 이전, 모델 입력과 같은 규칙), 실제 관측(t₀ 이후), 마지막 값 유지 기준선, 이탈 준비 표시, 관측 종료(퇴실·사망)를 함께 표시합니다.
 - **환자 단위 자료가 들어 있으므로 로컬에서만 엽니다. 외부에 공유·업로드하지 않습니다(계획서 2.5).** 파일은 외부 요청 없이 혼자 동작합니다.
+- guidance 결과도 분류기 실행 이름을 그대로 넣으면 발관·유지로 나옵니다: `--runs profiti_strategy guided_row`
 - 다른 모델 연결: `ventflow/review/forecaster.py`의 `Forecaster` 프로토콜(사례 위치 + 격자 + 조건 → 원래 단위 샘플 `[B, n, T, V]`)을 구현하고, 체크포인트의 `architecture` 값으로 `@register(...)` 하면 export를 고치지 않고 화면에 나옵니다.
 
 오래 걸리는 학습을 터미널과 분리해 돌리려면:
