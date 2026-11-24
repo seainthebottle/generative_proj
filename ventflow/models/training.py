@@ -172,4 +172,4 @@ def load_checkpoint(path: str | Path, device: torch.device | str = "cpu") -> tup
 
 def write_report(path: str | Path, history: dict, cfg: TrainConfig, device: torch.device, extra: dict | None = None) -> None:
     report = {"train_config": asdict(cfg), "device": str(device), **history, **(extra or {})}
-    Path(path).write_text(json.dumps(report, ensure_ascii=False, indent=2))
+    Path(path).write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")

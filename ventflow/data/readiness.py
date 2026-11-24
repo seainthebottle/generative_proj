@@ -244,7 +244,7 @@ def main(argv=None) -> int:
         },
         "measurement": measurement_summary(sample, obs),
     }
-    (m1 / "obs_summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2))
+    (m1 / "obs_summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     return 0
 

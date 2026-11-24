@@ -229,7 +229,7 @@ def main(argv=None) -> int:
     fio2.to_parquet(m2 / "fio2_effective.parquet", index=False)
 
     summary = summarize(cases, hourly, fio2)
-    (m2 / "support_summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2))
+    (m2 / "support_summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     return 0
 

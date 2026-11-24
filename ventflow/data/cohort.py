@@ -369,7 +369,8 @@ def load_raw(raw_dir: Path, refresh: bool) -> dict[str, pd.DataFrame]:
     (raw_dir / "manifest.json").write_text(
         json.dumps({"mimic_version": s.mimic_version, "database": s.dbname,
                     "schemas": [s.schema_hosp, s.schema_icu, s.schema_derived],
-                    "fetched_at": time.strftime("%Y-%m-%d %H:%M:%S")}, indent=2)
+                    "fetched_at": time.strftime("%Y-%m-%d %H:%M:%S")}, indent=2),
+        encoding="utf-8",
     )
     return out
 
@@ -407,7 +408,7 @@ def main(argv=None) -> int:
 
     rep = summarize(cases, flow, cfg)
     rep["code_status_records"] = {k: _cell(v) for k, v in code.status.value_counts().items()}
-    (out / "report.json").write_text(json.dumps(rep, ensure_ascii=False, indent=2, default=str))
+    (out / "report.json").write_text(json.dumps(rep, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
     print(json.dumps(rep, ensure_ascii=False, indent=2, default=str))
     print(f"\n저장: {out / 'cases.parquet'}, {out / 'report.json'}")
     return 0

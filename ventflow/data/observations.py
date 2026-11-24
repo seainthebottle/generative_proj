@@ -228,7 +228,7 @@ def main(argv=None) -> int:
         "variables": stats.d,
         "seconds": round(time.time() - t, 1),
     }
-    (out / "obs_report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2))
+    (out / "obs_report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     print(json.dumps(report, ensure_ascii=False, indent=2))
     return 0
 
