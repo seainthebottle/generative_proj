@@ -2,6 +2,7 @@
 
     python -m ventflow.review.export --runs profiti_row profiti_strategy
     python -m ventflow.review.export --runs profiti_row --split val --n-cases 80 --samples 200
+    python -m ventflow.review.export --runs profiti_strategy --propensity propensity   # 사례별 p(발관|H)와 positivity 표시
 
 - 사례: 분할 안에서 환자당 하나, 발관·유지 반반(seed 고정).
 - 모델·조건마다 1시간 격자(1..24h) × 출력 변수 질의를 생성해 10·50·90% 분위수, 예시 경로,
@@ -61,6 +62,7 @@ def summarize(samples: np.ndarray, variables: Sequence[str], n_paths: int) -> di
         s = samples[:, :, j]
         if not np.isfinite(s).any():
             continue
+        s = s[np.isfinite(s).all(axis=1)]  # 정합성 필터로 모자란 표본(NaN 행)은 뺀다
         kind = kinds.get(v, "continuous")
         nd = 3 if v in ("fio2", "ph", "death") else 2
         if kind == "state":
@@ -100,9 +102,17 @@ def build_payload(forecasters: Sequence[Forecaster], displays: list[dict], sampl
             sid = f"{f.name}:{cond.key}"
             series.append({"id": sid, "model": f.name, "kind": f.kind, "condition": cond.key,
                            "condition_label": cond.label, "label": f"{f.name} · {cond.label}", "info": f.info})
+            diag_store = getattr(f, "diagnostics", None)
+            if diag_store is not None:
+                diag_store.pop(cond.key, None)
             samp = sample_fn(f, cond)
+            diags = (diag_store or {}).get(cond.key) or []
             for b, case in enumerate(per_case):
                 case["forecasts"][sid] = summarize(samp[b], grid.variables, n_paths)
+                if b < len(diags):
+                    keep = ("discard_frac", "n_kept", "failed", "ess_frac", "low_ess")
+                    case.setdefault("diag", {})[sid] = {k: (round(float(diags[b][k]), 4) if isinstance(diags[b][k], float)
+                                                            else diags[b][k]) for k in keep if k in diags[b]}
     known = {k for k, *_ in VARIABLES}
     variables = [dict(zip(("key", "label", "unit", "group", "kind"), row)) for row in VARIABLES if row[0] in grid.variables]
     variables += [{"key": v, "label": v, "unit": "", "group": "기타", "kind": "continuous"}
@@ -133,6 +143,8 @@ def main(argv=None) -> int:
     ap.add_argument("--paths", type=int, default=5, help="사례·조건마다 저장할 예시 경로 수")
     ap.add_argument("--device", default="auto", choices=["auto", "cuda", "mps", "cpu"])
     ap.add_argument("--seed", type=int, default=7)
+    ap.add_argument("--propensity", default=None, help="positivity 분류기 실행 이름. 주면 사례별 p(발관|H)를 표시")
+    ap.add_argument("--positivity-min", type=float, default=0.05, help="p(발관|H)가 [x, 1-x] 밖이면 경고로 표시(제외하지 않음)")
     ap.add_argument("--out", default=None, help="기본: outputs/review/review_<split>.html")
     ap.add_argument("--m1", default=str(PROJECT_ROOT / "data" / "m1"))
     ap.add_argument("--m2", default=str(PROJECT_ROOT / "data" / "m2"))
@@ -149,6 +161,17 @@ def main(argv=None) -> int:
     ctx = ReviewContext(Path(args.m1), Path(args.m2), args.seed)
     pos = select_cases(ctx.cases, args.split, args.n_cases, np.random.default_rng(args.seed))
     displays = [ctx.display(int(p)) for p in pos]
+    if args.propensity:
+        from ventflow.features.dataset import FeatureSpace
+        from ventflow.guidance.classifier import load_classifier, propensity_extubation
+        from ventflow.models.training import load_checkpoint
+
+        pclf, ppay = load_classifier(PROJECT_ROOT / "outputs" / args.propensity / "classifier.pt", device)
+        pbase, pextra = load_checkpoint(PROJECT_ROOT / "outputs" / ppay["base_run"] / "model.pt", device)
+        asm = ctx.assembler(FeatureSpace.from_dict(pextra["feature_space"]))
+        p_ext = propensity_extubation(pbase, pclf, [asm.example(int(p), rng=None) for p in pos], device)
+        for d, v in zip(displays, p_ext):
+            d["p_extubation"] = round(float(v), 4)
     n_ext = sum(d["observed"] == 0 for d in displays)
     print(f"{args.split} 사례 {len(pos)}개(발관 관찰 {n_ext}, 유지 관찰 {len(pos) - n_ext}), 적재 {time.time() - t1:.0f}s, 장치 {device}")
 
@@ -162,7 +185,8 @@ def main(argv=None) -> int:
         print(f"  {f.name} · {cond.label}: {time.time() - t:.0f}s, 변수 {int(made.sum())}개, 유한하지 않은 값 비율 {bad:.4f}")
         return s
 
-    meta = {"split": args.split, "seed": args.seed, "runs": list(args.runs),
+    meta = {"split": args.split, "seed": args.seed, "runs": list(args.runs), "propensity": args.propensity,
+            "positivity_min": args.positivity_min,
             "created": time.strftime("%Y-%m-%d %H:%M")}
     payload = build_payload(forecasters, displays, sample_fn, grid, args.samples, args.paths, meta)
     out = Path(args.out) if args.out else PROJECT_ROOT / "outputs" / "review" / f"review_{args.split}.html"

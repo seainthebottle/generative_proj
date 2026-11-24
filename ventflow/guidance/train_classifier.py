@@ -1,6 +1,7 @@
 """전략 분류기 학습(project_plan.md 5.2의 2단계, 5.3, 7장 guidance 점검).
 
-    python -m ventflow.guidance.train_classifier --base profiti_row --run guided_row
+    python -m ventflow.guidance.train_classifier --base profiti_row --run guided_row            # guidance용 p(a|H,Y)
+    python -m ventflow.guidance.train_classifier --base profiti_base --run propensity --propensity  # positivity용 p(a|H)
 
 - 기반 모델(--base, 전략 조건이 없는 p(Y|H))의 이력 인코더를 고정하고, 같은 특성 공간·같은 표집 규칙
   (발관 사례 전부 + 환자별 유지 사례 최대 K개, 2.3)으로 학습한다. 기반 모델과 같은 표집 분포여야
@@ -12,6 +13,8 @@
 - 학습 격자와 생성 격자의 차이: 학습 격자는 측정이 없는 시간에 직전 값을 반복하지만(퇴실 뒤에는 +24h까지),
   생성 격자는 매시간 새 값이라 반복이 없다. 전략별 반복 비율이 다르면 반복 구간이 측정 패턴 누출 통로가
   되므로, 전략별·변수별 반복 비율을 함께 보고한다.
+--propensity: 격자 없이 이력만 보는 p(a | H). 주력 전략 조건 모델의 positivity 점검·대상 범위에 쓴다(7장).
+  확률은 학습 표집 분포(환자별 유지 최대 K개)에서의 값이다.
 산출: outputs/<run>/classifier.pt, report.json. 화면에는 집계만 출력한다.
 """
 
@@ -200,6 +203,7 @@ def main(argv=None) -> int:
     ap.add_argument("--lr", type=float, default=1e-3)
     ap.add_argument("--patience", type=int, default=5)
     ap.add_argument("--hidden", type=int, default=128)
+    ap.add_argument("--propensity", action="store_true", help="격자 없이 이력만 보는 positivity 분류기 p(a|H)")
     ap.add_argument("--k", type=int, default=4, help="환자별 유지 사례 표집 수. 기반 모델과 같게 둔다(2.3)")
     ap.add_argument("--device", default="auto", choices=["auto", "cuda", "mps", "cpu"])
     ap.add_argument("--seed", type=int, default=7)
@@ -220,7 +224,8 @@ def main(argv=None) -> int:
     t = time.time()
     cases, hourly, stays, obs, fio2, vent, text = load_inputs(Path(args.m1), Path(args.m2), extra.get("limit_patients"), args.seed)
     asm = CaseAssembler(fs, obs, build_target_obs(obs, fio2, vent, text), hourly, cases, stays)
-    var_codes = [fs.out_codes[v] for v in CLASSIFIER_VARS]
+    variables = () if args.propensity else CLASSIFIER_VARS
+    var_codes = [fs.out_codes[v] for v in variables]
     val_pos = sample_cases(cases, "val", args.k, np.random.default_rng(args.seed + 1))
     val_rng = np.random.default_rng(args.seed + 2)
     val_items = make_items([asm.example(i, val_rng) for i in val_pos], var_codes)
@@ -248,30 +253,40 @@ def main(argv=None) -> int:
     clf.temperature.fill_(T)
     p = 1 / (1 + np.exp(-logit / T))
     after = calibration_metrics(p, y_val)
-    leak = leakage_check(first_train, val_items, var_codes)
+    # 측정 패턴 점검은 격자를 쓰는 분류기에만 의미가 있다
+    leak = None if args.propensity else leakage_check(first_train, val_items, var_codes)
+    carried = None if args.propensity else carried_forward_frac(val_items, var_codes, variables)
     p_ext = 1 - p
     report = {
+        "kind": "propensity p(a|H)" if args.propensity else "guidance p(a|H,Y)",
         **hist,
         "train_config": asdict(cfg),
         "base_run": args.base,
-        "variables": list(CLASSIFIER_VARS),
+        "variables": list(variables),
         "temperature": T,
         "val_metrics_before_temperature": before,
         "val_metrics": after,
         "measurement_pattern_auroc": leak,
-        "val_carried_forward_frac": carried_forward_frac(val_items, var_codes, CLASSIFIER_VARS),
+        "val_carried_forward_frac": carried,
         "val_p_extubation_quantiles": {q: float(np.quantile(p_ext, q / 100)) for q in (1, 5, 25, 50, 75, 95, 99)},
         "val_extreme_frac": {"p_ext<0.01": float((p_ext < 0.01).mean()), "p_ext>0.99": float((p_ext > 0.99).mean())},
+        "val_positivity_frac": {f"p_ext<{c}": {"extubation": float((p_ext[y_val == 0] < c).mean()) if (y_val == 0).any() else None,
+                                              "maintain": float((p_ext[y_val == 1] < c).mean()) if (y_val == 1).any() else None}
+                                for c in (0.01, 0.02, 0.05, 0.1)},
         "val_cases": len(val_items),
         "val_extubation": int((y_val == 0).sum()),
         "device": str(device),
     }
-    save_classifier(out / "classifier.pt", clf, args.base, list(CLASSIFIER_VARS), report)
+    save_classifier(out / "classifier.pt", clf, args.base, list(variables), report)
     (out / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     show = {k: report[k] for k in ("best_epoch", "best_val_loss", "temperature", "measurement_pattern_auroc")}
     print(json.dumps({**show, "val_metrics": after, "before_temperature": before}, ensure_ascii=False, indent=1))
-    print("검증 격자 칸 중 직전 값을 반복한 비율(측정 없는 시간). 두 전략이 비슷해야 한다:")
-    print(json.dumps(report["val_carried_forward_frac"], ensure_ascii=False))
+    if args.propensity:
+        print("관찰된 전략별로 p(발관|H)가 기준보다 작은 검증 사례 비율(대상 범위 결정용):")
+        print(json.dumps(report["val_positivity_frac"], ensure_ascii=False))
+    else:
+        print("검증 격자 칸 중 직전 값을 반복한 비율(측정 없는 시간). 두 전략이 비슷해야 한다:")
+        print(json.dumps(report["val_carried_forward_frac"], ensure_ascii=False))
     print(f"저장: {out / 'classifier.pt'}, {out / 'report.json'}")
     return 0
 

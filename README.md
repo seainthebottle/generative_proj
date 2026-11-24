@@ -70,6 +70,18 @@ python -m ventflow.train --run profiti_base
 python -m ventflow.evaluate --run profiti_base
 ```
 
+전략 조건 모델을 채점할 때는 관찰된 전략으로 생성하고, **정합성 필터**로 첫 1시간 support_state가 전략과 모순되는 표본(발관인데 침습 환기, 유지인데 침습 환기가 아님)을 버린 뒤 모자란 만큼 다시 뽑습니다(최대 `--max-rounds 4`번). 사례별 버린 비율은 `generation_diagnostics_val.csv`에 남고 화면에 전략별 요약이 나옵니다. `--no-filter`로 끌 수 있습니다.
+
+**positivity(대상 범위).** 이력만 보는 분류기 p(발관|H)를 학습해 사례별로 계산합니다. 기반은 같은 입력의 p(Y|H) 모델입니다.
+
+```bash
+python -m ventflow.guidance.train_classifier --base profiti_base --run propensity --propensity
+python -m ventflow.evaluate --run profiti_strategy --propensity propensity                       # p(발관|H) 분포 보고
+python -m ventflow.evaluate --run profiti_strategy --propensity propensity --positivity-min 0.05  # [0.05, 0.95] 안 사례만 채점
+```
+
+확률은 학습 표집 분포(환자별 유지 최대 K개)에서의 값입니다. `--positivity-min`을 주면 결과 파일 이름에 `_pos0.05`처럼 붙고, 제외한 비율을 관찰된 전략별로 출력합니다.
+
 결과는 `outputs/<run>/`에 저장됩니다.
 
 | 파일 | 내용 |
@@ -117,6 +129,7 @@ python -m ventflow.review.export --runs profiti_row profiti_strategy
 - 모델·조건마다 1시간 격자(+1…+24h)를 `--samples 200`번 생성해 중앙값, 10–90% 범위, 예시 경로(`--paths 5`), 호흡 지원 상태 분포, 시간별 사망 확률을 보여 줍니다. p(Y|H) 모델은 조건 없이 한 번, 전략 조건 모델은 발관·유지 각각 생성합니다.
 - 이력 관측(t₀ 이전, 모델 입력과 같은 규칙), 실제 관측(t₀ 이후), 마지막 값 유지 기준선, 이탈 준비 표시, 관측 종료(퇴실·사망)를 함께 표시합니다.
 - **환자 단위 자료가 들어 있으므로 로컬에서만 엽니다. 외부에 공유·업로드하지 않습니다(계획서 2.5).** 파일은 외부 요청 없이 혼자 동작합니다.
+- `--propensity propensity`를 주면 사례마다 p(발관|H)를 표시하고, `--positivity-min`(기본 0.05) 밖이면 "반사실 경로는 외삽" 경고를 붙입니다. 사례 머리에는 계열별 정합성 필터로 버린 비율(guidance면 ESS)이 나옵니다.
 - guidance 결과도 분류기 실행 이름을 그대로 넣으면 발관·유지로 나옵니다: `--runs profiti_strategy guided_row`
 - 다른 모델 연결: `ventflow/review/forecaster.py`의 `Forecaster` 프로토콜(사례 위치 + 격자 + 조건 → 원래 단위 샘플 `[B, n, T, V]`)을 구현하고, 체크포인트의 `architecture` 값으로 `@register(...)` 하면 export를 고치지 않고 화면에 나옵니다.
 

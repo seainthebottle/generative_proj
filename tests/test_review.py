@@ -116,3 +116,13 @@ def test_render_html_embeds_valid_json_and_escapes_script():
     assert "</script>" not in m.group(1)
     assert json.loads(m.group(1)) == p
     assert "http://" not in html.replace("http://www.w3.org/2000/svg", "") and "https://" not in html  # 외부 요청 없음
+
+
+def test_summarize_ignores_filtered_nan_rows():
+    rng = np.random.default_rng(1)
+    s = np.full((20, 24, 2), np.nan)
+    s[:12, :, 0] = rng.normal(80, 5, (12, 24))
+    s[:12, :, 1] = rng.integers(0, 5, (12, 24))
+    out = summarize(s, ("hr", "support_state"), n_paths=5)
+    assert all(np.isfinite(out["hr"]["q50"])) and all(np.isfinite(p).all() for p in np.array(out["hr"]["paths"]))
+    assert np.allclose(np.array(out["support_state"]["dist"]).sum(1), 1, atol=1e-2)

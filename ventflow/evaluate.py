@@ -2,7 +2,12 @@
 
     python -m ventflow.evaluate --run profiti_base             # 검증 분할
     python -m ventflow.evaluate --run profiti_base --split test   # 모든 선택이 끝난 뒤 한 번만(5.3)
-    python -m ventflow.evaluate --classifier guided_row            # 2단계: p(Y|H) + guidance(관찰된 전략으로 생성)
+    python -m ventflow.evaluate --run profiti_strategy --propensity propensity   # 사례별 p(발관|H) 기록
+    python -m ventflow.evaluate --run profiti_strategy --propensity propensity --positivity-min 0.05  # 대상 범위만 채점
+    python -m ventflow.evaluate --classifier guided_row            # 비교 분석: p(Y|H) + guidance(관찰된 전략으로 생성)
+
+전략 조건 모델은 관찰된 전략을 조건으로 생성하고, 첫 1시간 support_state가 전략과 모순되는 표본을 버린다
+(정합성 필터, --no-filter로 끔). 사례별 버린 비율은 generation_diagnostics_<split>.csv에 쓴다.
 
 산출: outputs/<run>/heldout_forecast_<split>.csv (변수 × 시간대 환자 평균 지표).
 guidance면 outputs/<classifier>/에 같은 표와 guidance_diagnostics_<split>.csv(사례별 p(발관|H), 버린 비율, ESS,
@@ -12,17 +17,16 @@ guidance면 outputs/<classifier>/에 같은 표와 guidance_diagnostics_<split>.
 from __future__ import annotations
 
 import argparse
+import json
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
-import torch
 
 from ventflow.config import seed_everything, select_device
 from ventflow.config.settings import PROJECT_ROOT
 from ventflow.evaluation.forecast import query_metrics, summarize
 from ventflow.features.dataset import CaseAssembler, FeatureSpace, build_target_obs, sample_cases
-from ventflow.models import collate_examples
 from ventflow.models.training import load_checkpoint
 from ventflow.train import load_inputs
 
@@ -33,6 +37,11 @@ def main(argv=None) -> int:
     ap.add_argument("--classifier", default=None, help="전략 분류기 실행 이름. 주면 기반 모델 + guidance로 채점")
     ap.add_argument("--proposals", type=int, default=200, help="guidance 제안 표본 수(M)")
     ap.add_argument("--w", type=float, default=1.0, help="guidance 강도. 1이 Bayes 규칙(평가 기본값)")
+    ap.add_argument("--no-filter", action="store_true", help="전략 조건 모델의 정합성 필터를 끈다(버린 비율은 그대로 기록)")
+    ap.add_argument("--max-rounds", type=int, default=4, help="정합성 필터로 모자란 표본을 다시 뽑는 최대 횟수")
+    ap.add_argument("--propensity", default=None, help="positivity 분류기 실행 이름(train_classifier --propensity)")
+    ap.add_argument("--positivity-min", type=float, default=None,
+                    help="주면 p(발관|H)가 [x, 1-x] 안인 사례만 채점(대상 범위). 기본은 제외 없음")
     ap.add_argument("--split", default="val", choices=["val", "test"])
     ap.add_argument("--samples", type=int, default=100)
     ap.add_argument("--batch-size", type=int, default=16)
@@ -73,20 +82,51 @@ def main(argv=None) -> int:
     names = np.array(fs.out_vars)
     print(f"{args.split} 사례 {len(examples):,}, 장치 {device}")
 
-    gen = torch.Generator().manual_seed(args.seed)
+    # positivity: 사례별 p(발관 | H)와 대상 범위
+    p_ext = np.full(len(examples), np.nan)
+    if args.propensity:
+        from ventflow.guidance.classifier import load_classifier, propensity_extubation
+
+        pclf, ppay = load_classifier(PROJECT_ROOT / "outputs" / args.propensity / "classifier.pt", device)
+        pbase, pextra = load_checkpoint(PROJECT_ROOT / "outputs" / ppay["base_run"] / "model.pt", device)
+        pfs = FeatureSpace.from_dict(pextra["feature_space"])
+        key = lambda f: json.dumps(f.to_dict(), sort_keys=True, default=float)  # noqa: E731
+        pex = examples if key(pfs) == key(fs) else [
+            CaseAssembler(pfs, obs, target_obs, hourly, cases, stays).example(i, rng=None) for i in pos]
+        p_ext = propensity_extubation(pbase, pclf, pex, device, max_history=args.max_history)
+        print(f"positivity 분류기 {args.propensity}(기반 {ppay['base_run']}): p(발관|H) 계산")
+    elif args.positivity_min is not None:
+        ap.error("--positivity-min에는 --propensity가 필요하다.")
+    in_scope = np.ones(len(examples), dtype=bool)
+    if args.positivity_min is not None:
+        lo = args.positivity_min
+        in_scope = (p_ext >= lo) & (p_ext <= 1 - lo)
+
+    cond = None
+    if sampler is None:
+        from ventflow.generation import ConditionalSampler, FilterConfig
+
+        fcfg = FilterConfig(enabled=not args.no_filter, max_rounds=args.max_rounds, batch_size=args.batch_size,
+                            max_history=args.max_history)
+        cond = ConditionalSampler(model, fs, device, fcfg)
     rows, diags = [], []
     for s in range(0, len(examples), args.batch_size):
         chunk = examples[s : s + args.batch_size]
         if sampler is not None:  # 관찰된 전략으로 guidance 생성(7장: 실제 관측된 전략에서 채점)
             per_ex, d = sampler.sample(chunk, [ex.strategy for ex in chunk], seed=args.seed + s)
-            diags += [dict(x, case=int(pos[s + b])) for b, x in enumerate(d)]
-        else:
-            batch = collate_examples(chunk, max_queries=None, max_history=args.max_history, pad_multiple=64).to(device)
-            samp = model.sample(batch, args.samples, generator=gen).cpu().numpy()  # [n, B, Q]
-            per_ex = [samp[:, b, : len(ex.query_time)] for b, ex in enumerate(chunk)]
+        else:  # 전략 조건 모델은 관찰된 전략으로 생성 + 정합성 필터. p(Y|H)는 그대로
+            strategies = [ex.strategy for ex in chunk] if cond.conditional else None
+            per_ex, d = cond.sample(chunk, strategies, args.samples, seed=args.seed + s)
+        diags += [dict(x, case=int(pos[s + b]), observed=int(ex.strategy), p_extubation_given_H=float(p_ext[s + b]),
+                       in_scope=bool(in_scope[s + b])) for b, (x, ex) in enumerate(zip(d, chunk))]
         for b, ex in enumerate(chunk):
+            if not in_scope[s + b]:
+                continue
             q = len(ex.query_time)
             sm, y, var = per_ex[b], ex.query_value, ex.query_var
+            sm = sm[np.isfinite(sm).all(axis=1)]  # 정합성 필터로 모자란 행(NaN)은 뺀다
+            if not len(sm):
+                continue  # 실패 사례(진단에 기록)
             raw_s, raw_y, last = np.empty_like(sm, dtype=float), np.empty(q), np.full(q, np.nan)
             for code in np.unique(var):
                 m = var == code
@@ -105,10 +145,36 @@ def main(argv=None) -> int:
         parts.append(summarize(df[df.action == a]).assign(action=name))
     table = pd.concat(parts, ignore_index=True)
     suffix = f"_w{args.w:g}" if sampler is not None and args.w != 1.0 else ""
+    suffix += "_nofilter" if args.no_filter and sampler is None else ""
+    suffix += f"_pos{args.positivity_min:g}" if args.positivity_min is not None else ""
     out = run / f"heldout_forecast_{args.split}{suffix}.csv"
     table.to_csv(out, index=False)
-    if diags:
-        dg = pd.DataFrame(diags)
+    dg = pd.DataFrame(diags)
+    label = {0: "발관 관찰", 1: "유지 관찰"}
+    if args.propensity:
+        print("p(발관|H) 분포(관찰된 전략별, 학습 표집 분포에서의 확률):")
+        q = dg.groupby("observed").p_extubation_given_H.describe(percentiles=[0.05, 0.25, 0.5, 0.75, 0.95])
+        q.index = q.index.map(label)
+        print(q.round(4).to_string())
+        for c in (0.01, 0.02, 0.05, 0.1):
+            r = dg.groupby("observed").p_extubation_given_H.apply(lambda x, c=c: float((x < c).mean()))
+            print(f"  p(발관|H) < {c}: " + ", ".join(f"{label[k]} {v:.3f}" for k, v in r.items()))
+    if args.positivity_min is not None:
+        ex_frac = dg.groupby("observed").in_scope.apply(lambda x: float(1 - x.mean()))
+        print(f"대상 범위 [{args.positivity_min}, {1 - args.positivity_min}] 밖으로 제외: "
+              + ", ".join(f"{label[k]} {v:.3f}" for k, v in ex_frac.items()) + " (채점은 대상 범위 안 사례만)")
+    if sampler is None:
+        dg.to_csv(run / f"generation_diagnostics_{args.split}{suffix}.csv", index=False)
+        if cond.conditional:
+            agg = dg.groupby("observed").agg(cases=("case", "size"), discard_frac=("discard_frac", "mean"),
+                                             discard_median=("discard_frac", "median"),
+                                             short=("n_kept", lambda x: float((x < args.samples).mean())),
+                                             failed=("failed", "sum"))
+            agg.index = agg.index.map(label)
+            note = " (필터 꺼짐: 버린 비율은 켰을 때의 값)" if args.no_filter else ""
+            print(f"정합성 필터(관찰된 전략으로 생성): 버린 비율 평균·중앙값, 표본이 {args.samples}개보다 모자란 사례 비율, 실패 사례 수{note}")
+            print(agg.round(3).to_string())
+    else:
         dg.to_csv(run / f"guidance_diagnostics_{args.split}{suffix}.csv", index=False)
         agg = dg.groupby("strategy").agg(
             cases=("case", "size"), discard_frac=("discard_frac", "mean"), ess_frac_median=("ess_frac", "median"),

@@ -54,13 +54,14 @@ header .meta { color: var(--ink-2); font-size: 13px; }
 .seg button { border: 0; background: transparent; padding: 3px 10px; cursor: pointer; color: var(--ink-2); }
 .seg button[aria-pressed="true"] { background: var(--grid); color: var(--ink); font-weight: 600; }
 .note { color: var(--muted); font-size: 12px; }
-.layout { display: grid; grid-template-columns: 220px 1fr; min-height: calc(100% - 110px); }
+.layout { display: grid; grid-template-columns: 260px 1fr; min-height: calc(100% - 110px); }
 aside { border-right: 1px solid var(--border); background: var(--surface); padding: 10px; position: sticky; top: 49px; align-self: start; max-height: calc(100vh - 49px); overflow: auto; }
 aside select { width: 100%; margin-bottom: 8px; padding: 4px 6px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface); }
 .case { display: flex; align-items: center; justify-content: space-between; width: 100%; text-align: left; border: 0; background: transparent; padding: 6px 8px; border-radius: 6px; cursor: pointer; }
 .case:hover { background: var(--hist-bg); }
 .case[aria-current="true"] { background: var(--grid); font-weight: 600; }
 .case small { color: var(--muted); font-weight: 400; font-variant-numeric: tabular-nums; }
+.badge.warn { border-color: var(--warn); color: var(--ink); }
 .badge { font-size: 11px; border-radius: 4px; padding: 1px 6px; border: 1px solid var(--border); color: var(--ink-2); white-space: nowrap; }
 main { padding: 16px 20px 40px; min-width: 0; }
 .casehead { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 4px; }
@@ -193,6 +194,10 @@ function infoText(s) {
 function visibleCases() {
   return CASES.map((c, i) => [c, i]).filter(([c]) => S.filter === "all" || String(c.observed) === S.filter);
 }
+function lowPos(c) {
+  const m = META.positivity_min;
+  return c.p_extubation !== undefined && m !== null && m !== undefined && (c.p_extubation < m || c.p_extubation > 1 - m);
+}
 function readyCount(c) {
   const v = Object.values(c.ready || {});
   return v.length ? `${v.filter(x => x === true).length}/${v.length}` : "";
@@ -205,6 +210,7 @@ function buildList() {
     const left = el("span", {}, b);
     el("span", { text: c.id + " " }, left);
     el("small", { text: readyCount(c) ? `준비 ${readyCount(c)}` : "" }, left);
+    if (c.p_extubation !== undefined) el("small", { text: ` · p ${c.p_extubation < 0.01 ? "<0.01" : c.p_extubation.toFixed(2)}${lowPos(c) ? " ⚠" : ""}` }, left);
     el("span", { class: "badge", text: STRAT[c.observed] + " 관찰" }, b);
     b.onclick = () => { S.idx = i; buildList(); render(); };
   }
@@ -443,6 +449,22 @@ function render() {
   el("h2", { text: c.id }, head);
   el("span", { class: "badge", text: `관찰된 전략: ${STRAT[c.observed]}` }, head);
   if (c.obs_end_h !== null && c.obs_end_h !== undefined) el("span", { class: "badge", text: `관측 종료 +${c.obs_end_h}h (${c.obs_end_reason})` }, head);
+  if (c.p_extubation !== undefined) {
+    el("span", { class: "badge", text: `p(발관|H) ${c.p_extubation.toFixed(3)}`, title: "positivity 분류기. 학습 표집 분포(환자별 유지 최대 K개)에서의 확률" }, head);
+    if (lowPos(c)) el("span", { class: "badge warn", text: `⚠ positivity: 비슷한 환자에서 ${c.p_extubation < 0.5 ? "발관" : "유지"}이 드묾 — 반사실 경로는 외삽` }, head);
+  }
+  const dg = SERIES.filter(s => S.on.has(s.id) && c.diag && c.diag[s.id]);
+  if (dg.length) {
+    const box = el("div", { class: "ready", "aria-label": "생성 진단" }, main);
+    el("span", { text: "생성 진단", style: "border:0;padding-left:0" }, box);
+    for (const s of dg) {
+      const d = c.diag[s.id], parts = [];
+      if (d.discard_frac !== undefined && d.discard_frac !== null && !Number.isNaN(d.discard_frac)) parts.push(`정합성 필터로 버린 비율 ${Math.round(d.discard_frac * 100)}%`);
+      if (d.ess_frac !== undefined) parts.push(`ESS/M ${d.ess_frac.toFixed(2)}${d.low_ess ? " (신뢰 낮음)" : ""}`);
+      if (d.failed) parts.push("생성 실패");
+      if (parts.length) el("span", { class: (d.failed || d.low_ess) ? "n" : "", text: `${s.label}: ${parts.join(", ")}` }, box);
+    }
+  }
   const rd = el("div", { class: "ready", "aria-label": "이탈 준비 기준(선정 기준 아님)" }, main);
   el("span", { text: "이탈 준비 표시", style: "border:0;padding-left:0" }, rd);
   const RL = { fio2: "FiO₂ ≤ 0.5", peep: "PEEP ≤ 8", spo2: "SpO₂ ≥ 90", map: "MAP ≥ 65", vasopressor: "승압제 ≤ 0.05", consciousness: "의식" };

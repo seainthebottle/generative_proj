@@ -126,6 +126,11 @@ class ProFITiForecaster:
         self.conditions = (UNCONDITIONAL,) if cfg.n_strategies == 0 else (EXTUBATION, MAINTAIN)
         self.info = {"sita_norm": cfg.sita_norm, "n_flow_blocks": cfg.n_flow_blocks, "d_model": cfg.d_model,
                      **(info or {})}
+        from ventflow.generation import ConditionalSampler, FilterConfig
+
+        # 전략 조건 모델은 정합성 필터(첫 1시간 support_state)를 거친다. 조건별·사례별 진단을 모아 둔다.
+        self.cond = ConditionalSampler(model, fs, device, FilterConfig(batch_size=batch_size, max_history=max_history))
+        self.diagnostics: dict[str, list[dict]] = {}
 
     # 실제 자료 → 사례 → 생성
     def sample(self, ctx, positions, grid, condition, n_samples, seed):
@@ -166,10 +171,10 @@ class ProFITiForecaster:
         return out
 
     def _draw(self, chunk, condition, n_samples, gen, seed) -> np.ndarray:
-        from ventflow.models import collate_examples
-
-        batch = collate_examples(chunk, max_queries=None, max_history=self.max_history, pad_multiple=64).to(self.device)
-        return self.model.sample(batch, n_samples, generator=gen).cpu().numpy()
+        strategies = [condition.strategy] * len(chunk) if self.cond.conditional else None
+        outs, diags = self.cond.sample(chunk, strategies, n_samples, seed)
+        self.diagnostics.setdefault(condition.key, []).extend(diags)
+        return np.stack(outs, axis=1)  # [n, B, Q]. 정합성 필터로 모자란 표본은 NaN
 
 
 class GuidedForecaster(ProFITiForecaster):
@@ -202,6 +207,8 @@ def _load_guided(run_dir: Path, device: torch.device) -> GuidedForecaster:
     from ventflow.models.training import load_checkpoint
 
     clf, payload = load_classifier(run_dir / "classifier.pt", device)
+    if not clf.uses_grid:
+        raise ValueError(f"{run_dir.name}은 positivity 분류기 p(a|H)다. 화면에는 --propensity로 넘긴다.")
     base_dir = run_dir.parent / payload["base_run"]
     model, extra = load_checkpoint(base_dir / "model.pt", device)
     fs = FeatureSpace.from_dict(extra["feature_space"])

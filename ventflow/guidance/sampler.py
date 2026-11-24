@@ -56,6 +56,8 @@ class GuidedSampler:
                  cfg: GuidanceConfig = GuidanceConfig()):
         if base.cfg.n_strategies:
             raise ValueError("guidance의 기반 모델은 전략 조건이 없는 p(Y|H) 모델이어야 한다.")
+        if not clf.uses_grid or not variables:
+            raise ValueError("이력만 보는 positivity 분류기 p(a|H)는 guidance에 쓸 수 없다.")
         self.base, self.clf, self.fs, self.device, self.cfg = base.eval(), clf.eval(), fs, device, cfg
         self.var_codes = [fs.out_codes[v] for v in variables]
         self.ss_code = fs.out_codes["support_state"]
