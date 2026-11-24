@@ -453,6 +453,8 @@ python -m ventflow.data.support
 # 6) 1단계 ProFITi 학습 → outputs/<run>/model.pt, report.json (장치는 --device, 기본 auto)
 python -m ventflow.train --run profiti_base
 python -m ventflow.train --run profiti_strategy --strategy   # 전략 조건 기준선(5.5)
+# 검증 분할 채점(관찰된 전략별, 마지막 값 유지 기준선 비교) → outputs/<run>/heldout_forecast_val.csv
+python -m ventflow.evaluate --run profiti_base
 # 7) 2·3단계 (명령은 구현하면서 정한다)
 ```
 

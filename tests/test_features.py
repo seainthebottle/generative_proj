@@ -162,3 +162,12 @@ def test_feature_space_roundtrip():
     assert vars(fs2.out_scalers["hr"]) == vars(fs.out_scalers["hr"])
     y = fs.out_scalers["hr"](np.array([80.0]))
     assert np.allclose(fs2.to_raw("hr", y), 80.0)
+
+
+def test_strategy_not_revealed_in_anchor_or_static():
+    """두 전략이 같은 H를 공유해야 한다(원칙 3·4): 전략에 따라 정해지는 값이 입력에 없어야 한다."""
+    fs, asm = _asm()
+    a, b = asm.example(0, None), asm.example(1, None)  # 발관(t₀ 상태 1), 유지(t₀ 상태 4)
+    code = fs.out_codes["support_state"]
+    assert np.array_equal(a.anchor[code], b.anchor[code])
+    assert np.array_equal(a.anchor[fs.out_codes["death"]], b.anchor[fs.out_codes["death"]])

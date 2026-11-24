@@ -4,8 +4,8 @@
 메모리에 두고, epoch마다 표집한 사례만 그때 조립한다.
 
 - 이력 토큰: charttime ∈ [t₀ − 48h, t₀], available_time ≤ t₀. 특성 = [log1p(나이 h), log1p(저장 지연 h)].
-- anchor: 출력 변수별 [마지막 정규화 값, log1p(경과 h), 관측 여부] (4.2). support_state는 t₀의 상태,
-  death는 [0, 0, 1](t₀에 생존).
+- anchor: 출력 변수별 [마지막 정규화 값, log1p(경과 h), 관측 여부] (4.2). support_state는 t₀ 직전 상태
+  (모든 사례에서 침습 환기 4), death는 [0, 0, 1](t₀에 생존). 전략이 H에 드러나지 않게 한다.
 - 질의: (t₀, t₀ + 24h] 안, ICU 퇴실·사망 전 실제 관측. support_state·death는 1..24시간의 시간별 상태.
 - 정적: 나이, log1p(환기 경과 h), log1p(ICU 경과 h) / 성별, ICU 종류, 입원 유형(범주).
 """
@@ -241,9 +241,9 @@ class CaseAssembler:
             if len(mm):
                 j = mm[np.argmax(tt[mm])]  # 측정 시각이 가장 늦은 값
                 anchor[code] = [self._out_value(v, tval[j : j + 1], None)[0], np.log1p(t0 - tt[j]), 1.0]
-        ss0 = self.hourly_ss[i, 0]
-        if ss0 >= 0:
-            anchor[fs.out_codes["support_state"]] = [self._out_value("support_state", np.array([ss0], float), None)[0], 0.0, 1.0]
+        # support_state anchor는 t₀ 직전 상태다. 코호트 정의상 모든 사례가 t₀까지 침습 환기(4)이므로 상수다.
+        # t₀ 시점 상태를 쓰면 발관 사례는 이미 4가 아니어서 전략이 H에 드러난다(원칙 3·4 위반).
+        anchor[fs.out_codes["support_state"]] = [self._out_value("support_state", np.array([4.0]), None)[0], 0.0, 1.0]
         anchor[fs.out_codes["death"]] = [0.0, 0.0, 1.0]
 
         fut = (tt > t0) & (tt <= t0 + HORIZON_H) & (tt < end)

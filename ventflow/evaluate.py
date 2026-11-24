@@ -72,14 +72,20 @@ def main(argv=None) -> int:
                 if ex.anchor[code, 2] > 0:
                     last[m] = fs.to_raw(v, np.array([ex.anchor[code, 0]]))[0]
             met = query_metrics(raw_s, raw_y, last)
-            rows.append(pd.DataFrame({"subject_id": ex.group_id, "var": names[var], "time": ex.query_time, **met}))
+            rows.append(pd.DataFrame({"subject_id": ex.group_id, "action": ex.strategy, "var": names[var],
+                                      "time": ex.query_time, **met}))
     df = pd.concat(rows, ignore_index=True)
-    table = summarize(df)
+    # 관찰된 전략별(7장: 실제 관측된 전략에서 채점)과 전체
+    parts = [summarize(df).assign(action="all")]
+    for a, name in ((0, "extubation"), (1, "maintain")):
+        parts.append(summarize(df[df.action == a]).assign(action=name))
+    table = pd.concat(parts, ignore_index=True)
     out = run / f"heldout_forecast_{args.split}.csv"
     table.to_csv(out, index=False)
     with pd.option_context("display.max_rows", 200, "display.width", 200):
-        print(table[table.band == "0-6h"].to_string(index=False))
-        print(table[table.band == "12-24h"].to_string(index=False))
+        piv = table.pivot_table(index="var", columns=["action", "band"], values="crps_vs_lv", aggfunc="first")
+        print("CRPS / 마지막 값 유지 MAE (1보다 작으면 기준선보다 좋음)")
+        print(piv.round(3).to_string())
     print(f"저장: {out}")
     return 0
 
