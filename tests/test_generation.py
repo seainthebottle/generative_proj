@@ -106,13 +106,16 @@ def test_evaluate_scoring_pipeline_end_to_end():
     orig = make_examples(12, seed=9)
     ext = [ensure_queries(e, pairs)[0] for e in orig]
     per_ex, diag = s.sample(ext, [e.strategy for e in orig], n=20, seed=0)
-    rows, ev_rows = [], []
+    rows, ev_rows, hss = [], [], []
     for e, x, smp in zip(orig, ext, per_ex):
-        met, evr = score_case(e, x, smp, fs)
+        met, evr, hs = score_case(e, x, smp, fs)
         if met is not None:
             assert len(met) == len(e.query_time)
+            assert hs["ss_pred"].shape == (24, 5) and np.allclose(hs["ss_pred"].sum(1), 1)
+            assert ((hs["death_mono"] >= hs["death_raw"] - 1e-9)).all()  # 단조 적용은 사망 비율을 줄이지 않는다
             rows.append(met)
             ev_rows += evr
+            hss.append(hs)
     assert rows and len(ev_rows) == len(rows) * len(EVENTS)
     for r in ev_rows:
         assert np.isnan(r["p"]) or 0 <= r["p"] <= 1
@@ -121,3 +124,7 @@ def test_evaluate_scoring_pipeline_end_to_end():
     summarize(pd.concat(rows, ignore_index=True))
     ev = pd.DataFrame(ev_rows)
     summarize_events(ev.assign(action=ev.action.map({0: "extubation", 1: "maintain"})))
+    from ventflow.evaluate import summarize_hourly_states
+
+    t = summarize_hourly_states(hss, min_cell=1)
+    assert set(t.action) <= {"extubation", "maintain"} and t.hour.between(1, 24).all()

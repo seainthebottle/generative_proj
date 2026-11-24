@@ -10,7 +10,8 @@
 (정합성 필터, --no-filter로 끔). 사례별 버린 비율은 generation_diagnostics_<split>.csv에 쓴다.
 
 산출: outputs/<run>/heldout_forecast_<split>.csv (변수 × 시간대 환자 평균 지표),
-heldout_events_<split>.csv·heldout_events_calibration_<split>.csv (24시간 event 확률, 관측 발생률, Brier, 보정 구간).
+heldout_events_<split>.csv·heldout_events_calibration_<split>.csv (24시간 event 확률, 관측 발생률, Brier, 보정 구간),
+heldout_hourly_states_<split>.csv (시간별 support_state 상태 비율과 death 비율: 예측 대 관측, 7장 상태 지표).
 생성 질의에는 support_state·death의 1시간 격자(+1…+24h)를 더해 4.4의 사후 제약(사망 단조, 실내 공기 FiO₂ 0.21)과
 event 판정에 쓴다. 1차 지표는 원래 질의에서만 채점하며, 사망 뒤 값 지우기는 event 판정에만 적용한다.
 guidance면 outputs/<classifier>/에 같은 표와 guidance_diagnostics_<split>.csv(사례별 p(발관|H), 버린 비율, ESS,
@@ -29,8 +30,10 @@ import pandas as pd
 from ventflow.config import seed_everything, select_device
 from ventflow.config.settings import PROJECT_ROOT
 from ventflow.evaluation.events import (
-    EVENTS, HOURS, detect_events, follow_up_hours, observed_outcome, postprocess, summarize_events,
+    EVENTS, HOURS, detect_events, follow_up_hours, hourly, observed_outcome, postprocess, summarize_events,
 )
+
+N_STATES = 5
 from ventflow.evaluation.forecast import query_metrics, summarize
 from ventflow.guidance.grid import ensure_queries
 from ventflow.features.dataset import CaseAssembler, FeatureSpace, build_target_obs, sample_cases
@@ -38,8 +41,8 @@ from ventflow.models.training import load_checkpoint
 from ventflow.train import load_inputs
 
 
-def score_case(ex, ext, samples: np.ndarray, fs) -> tuple[pd.DataFrame | None, list[dict]]:
-    """사례 하나의 1차 지표(원래 질의)와 event 행.
+def score_case(ex, ext, samples: np.ndarray, fs) -> tuple[pd.DataFrame | None, list[dict], dict | None]:
+    """사례 하나의 1차 지표(원래 질의), event 행, 시간별 상태(예측 대 관측).
 
     ex: 원래 사례(실제 관측), ext: 생성에 쓴 사례(ex의 질의 뒤에 support_state·death 격자를 더한 것),
     samples: ext 질의의 정규화 표본 [n, Q_ext](정합성 필터로 모자란 행은 NaN).
@@ -48,7 +51,7 @@ def score_case(ex, ext, samples: np.ndarray, fs) -> tuple[pd.DataFrame | None, l
     q = len(ex.query_time)
     sm = samples[np.isfinite(samples).all(axis=1)]
     if not len(sm):
-        return None, []
+        return None, [], None
     # 생성값(원래 질의 + event 격자)을 원래 단위로, 4.4 사후 제약
     names_ext, t_ext = names[ext.query_var], ext.query_time.astype(float)
     raw_all = np.empty_like(sm, dtype=float)
@@ -79,7 +82,46 @@ def score_case(ex, ext, samples: np.ndarray, fs) -> tuple[pd.DataFrame | None, l
     met = query_metrics(pp_keep[:, :q], raw_y, last)
     met_df = pd.DataFrame({"subject_id": ex.group_id, "action": ex.strategy, "var": names[var],
                            "time": ex.query_time, **met})
-    return met_df, ev_rows
+    # 시간별 상태: 예측(표본 비율) 대 관측. death는 단조 적용 전(모델이 낸 그대로)·후를 함께 본다
+    ss = np.rint(hourly(t_ext, names_ext, pp_keep, "support_state")[:, 1:])  # [n, 24]
+    hourly_states = {
+        "action": int(ex.strategy),
+        "ss_pred": np.stack([(ss == k).mean(0) for k in range(N_STATES)], axis=1),  # [24, K]
+        "ss_obs": hourly(obs_t, obs_n, raw_y[None, :], "support_state")[0, 1:],  # [24], 모르면 NaN
+        "death_raw": np.clip(np.rint(hourly(t_ext, names_ext, raw_all, "death")[:, 1:]), 0, 1).mean(0),
+        "death_mono": hourly(t_ext, names_ext, pp_keep, "death")[:, 1:].mean(0),
+        "death_obs": hourly(obs_t, obs_n, raw_y[None, :], "death")[0, 1:],
+    }
+    return met_df, ev_rows, hourly_states
+
+
+def summarize_hourly_states(items: list[dict], min_cell: int = 10) -> pd.DataFrame:
+    """관찰된 전략 × 시각별로 상태 비율(예측 대 관측)과 death 비율. 관측을 아는 사례끼리 비교한다."""
+    rows = []
+    for a, name in ((0, "extubation"), (1, "maintain")):
+        it = [x for x in items if x["action"] == a]
+        if not it:
+            continue
+        ss_pred = np.stack([x["ss_pred"] for x in it])  # [N, 24, K]
+        ss_obs = np.stack([x["ss_obs"] for x in it])  # [N, 24]
+        d_raw = np.stack([x["death_raw"] for x in it])
+        d_mono = np.stack([x["death_mono"] for x in it])
+        d_obs = np.stack([x["death_obs"] for x in it])
+        for h in range(HOURS):
+            row = {"action": name, "hour": h + 1}
+            known = np.isfinite(ss_obs[:, h])
+            row["ss_cases"] = int(known.sum()) if known.sum() >= min_cell else f"<{min_cell}"
+            for k in range(N_STATES):
+                row[f"ss{k}_pred"] = round(float(ss_pred[known, h, k].mean()), 4) if known.sum() >= min_cell else None
+                row[f"ss{k}_obs"] = round(float((ss_obs[known, h] == k).mean()), 4) if known.sum() >= min_cell else None
+            dk = np.isfinite(d_obs[:, h])
+            ok = dk.sum() >= min_cell
+            row["death_cases"] = int(dk.sum()) if ok else f"<{min_cell}"
+            row["death_pred_raw"] = round(float(d_raw[dk, h].mean()), 4) if ok else None
+            row["death_pred"] = round(float(d_mono[dk, h].mean()), 4) if ok else None
+            row["death_obs"] = round(float(d_obs[dk, h].mean()), 4) if ok else None
+            rows.append(row)
+    return pd.DataFrame(rows)
 
 
 def main(argv=None) -> int:
@@ -162,7 +204,7 @@ def main(argv=None) -> int:
         cond = ConditionalSampler(model, fs, device, fcfg)
     # event 판정·사후 제약용 support_state·death 1시간 격자(이미 있는 질의는 그대로 쓴다)
     evt_pairs = [(float(h), fs.out_codes[v]) for h in range(1, HOURS + 1) for v in ("support_state", "death")]
-    rows, diags, event_rows = [], [], []
+    rows, diags, event_rows, hourly_items = [], [], [], []
     for s in range(0, len(examples), args.batch_size):
         orig = examples[s : s + args.batch_size]
         chunk = [ensure_queries(ex, evt_pairs)[0] for ex in orig]
@@ -176,10 +218,11 @@ def main(argv=None) -> int:
         for b, ex in enumerate(orig):
             if not in_scope[s + b]:
                 continue
-            met_df, ev_rows = score_case(ex, chunk[b], per_ex[b], fs)
+            met_df, ev_rows, hs = score_case(ex, chunk[b], per_ex[b], fs)
             if met_df is not None:  # 표본이 하나도 없으면 실패 사례(진단에 기록)
                 rows.append(met_df)
                 event_rows += ev_rows
+                hourly_items.append(hs)
     df = pd.concat(rows, ignore_index=True)
     # 관찰된 전략별(7장: 실제 관측된 전략에서 채점)과 전체
     parts = [summarize(df).assign(action="all")]
@@ -191,6 +234,14 @@ def main(argv=None) -> int:
     suffix += f"_pos{args.positivity_min:g}" if args.positivity_min is not None else ""
     out = run / f"heldout_forecast_{args.split}{suffix}.csv"
     table.to_csv(out, index=False)
+    hs_df = summarize_hourly_states(hourly_items)
+    hs_df.to_csv(run / f"heldout_hourly_states_{args.split}{suffix}.csv", index=False)
+    with pd.option_context("display.width", 220):
+        print("시간별 상태(관찰된 전략별, 관측을 아는 사례): support_state 비율과 death 비율 — 예측(pred) 대 관측(obs)")
+        print("  death_pred_raw는 단조 적용 전(모델이 매시간 낸 값), death_pred는 적용 후")
+        show = [c for c in ["action", "hour"] + [f"ss{k}_{w}" for k in range(N_STATES) for w in ("pred", "obs")]
+                + ["death_pred_raw", "death_pred", "death_obs"] if c in hs_df]
+        print(hs_df[hs_df.hour.isin([1, 3, 6, 12, 24])][show].to_string(index=False))
     ev_df = pd.DataFrame(event_rows)
     ev_sum, ev_cal = summarize_events(ev_df.assign(action=ev_df.action.map({0: "extubation", 1: "maintain"})))
     ev_sum.to_csv(run / f"heldout_events_{args.split}{suffix}.csv", index=False)

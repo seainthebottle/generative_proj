@@ -196,3 +196,16 @@ def test_legacy_feature_space_keeps_three_static_covariates():
     assert len(fs.static_num) == 4
     d.pop("static_num")
     assert FeatureSpace.from_dict(d).static_num == STATIC_NUM_LEGACY
+
+
+def test_dequantization_width_discrete_vs_integer_recorded():
+    """이산 출력은 폭 0.5(반올림 경계와 0.25 여유), 정수로 기록된 연속값은 폭 1."""
+    rng = np.random.default_rng(0)
+    x = np.zeros(20000)
+    for name, width in (("death", 0.5), ("support_state", 0.5), ("rass", 0.5), ("gcs_motor", 0.5), ("hr", 1.0)):
+        t = TR.OUTPUT_TRANSFORMS[name]
+        d = TR.dequantize(x, t, rng)
+        assert d.min() >= -width / 2 and d.max() < width / 2
+        assert d.max() - d.min() > 0.95 * width
+        if width < 1:
+            assert np.array_equal(np.rint(d), x)  # 반올림하면 원래 범주

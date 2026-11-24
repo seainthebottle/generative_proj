@@ -91,6 +91,7 @@ python -m ventflow.evaluate --run profiti_strategy --propensity propensity --pos
 | `heldout_forecast_val.csv` | 검증 분할의 변수 × 시간대 환자 평균 지표(관찰된 전략별), 마지막 값 유지 기준선 비교 |
 | `heldout_events_val.csv` | 24시간 event(death, reintubation, rescue_ventilation, respiratory_failure, respiratory_failure_2plus)의 예측 확률, 관측 발생률, Brier(발생률 기준선과 함께), censoring 비율. 관찰된 전략별 환자 평균 |
 | `heldout_events_calibration_val.csv` | event 예측 확률 구간별 관측 발생률(10명 미만 구간은 감춤) |
+| `heldout_hourly_states_val.csv` | 시각(+1…+24h)별 support_state 상태 비율과 death 비율, 예측 대 관측(관측을 아는 사례끼리). death는 단조 적용 전(`death_pred_raw`)·후(`death_pred`)를 함께 보여 이산 출력이 이웃 범주로 넘치는지 확인합니다 |
 | `generation_diagnostics_val.csv` | 사례별 정합성 필터로 버린 비율, 남은 표본 수, 실패 여부, p(발관\|H), 대상 범위 여부 |
 
 event는 계획서 4.4 정의를 생성 표본과 실제 관측에 같은 함수로 적용합니다. reintubation·rescue_ventilation은 발관 경로에서만 정의합니다. 유지 경로의 respiratory_failure는 '환기 보조 아래 악화'라 발관 경로와 직접 비교하지 않습니다. 24시간 전에 퇴실해 그때까지 event가 없는 사례는 관측 결과를 모르므로 발생률·Brier에서 빼고 비율을 보고합니다(informative censoring 점검은 계획서 7장). 생성값에는 사망 단조(한 번 1이면 계속 1)·사망 뒤 값 지우기·실내 공기 FiO₂ 0.21을 적용하며, 1차 지표 채점에는 사망 뒤 값 지우기를 쓰지 않습니다.

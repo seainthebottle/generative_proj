@@ -1,7 +1,12 @@
 """변수 유형별 변환, dequantization, 중심/척도(project_plan.md 4.1).
 
 - 변환: identity / log / slog1p(sign·log1p|x|) / logit(구간 [lo, hi]) / ordinal / binary.
-- dequantization: 생성 대상(출력)에만, 학습 시에만 [값 − 0.5, 값 + 0.5) 균일 잡음. 입력에는 쓰지 않는다.
+- dequantization: 생성 대상(출력)에만, 학습 시에만 균일 잡음. 입력에는 쓰지 않는다.
+  - 정수로 기록된 연속값(hr, map, rr, spo2): 폭 1([값 − 0.5, 값 + 0.5)). 실제 값이 그 안 어딘가에 있다.
+  - 이산 출력(death, support_state, rass, gcs_motor): 폭 0.5([값 − 0.25,값 + 0.25)). 출력은 반올림하므로
+    폭 1이면 흐름이 범주 경계(±0.5)를 부드럽게 근사하면서 질량이 이웃 범주로 넘어간다. 첫 평가에서 매시간
+    약 4–5%의 표본이 death 1로 넘어가, 사망 단조(4.4)를 적용하면 24시간 사망 예측이 70%대가 됐다.
+    폭을 줄이면 경계와 반올림 기준 사이에 0.25의 여유가 생긴다.
 - 중심/척도: 변환한 값의 중앙값과 IQR / 1.349. 학습 분할 자료만 쓴다. 척도가 0이면 1. binary는 적용하지 않는다.
 """
 
@@ -11,7 +16,8 @@ from dataclasses import asdict, dataclass
 
 import numpy as np
 
-LOGIT_EPS = 1e-3  # 11.3: 경계값 비율을 보고 조정한다
+LOGIT_EPS = 1e-3
+DISCRETE_DQ_WIDTH = 0.5  # 이산 출력(반올림하는 출력)의 dequantization 폭  # 11.3: 경계값 비율을 보고 조정한다
 
 
 @dataclass(frozen=True)
@@ -19,7 +25,8 @@ class Transform:
     kind: str  # identity | log | slog1p | logit | ordinal | binary
     lo: float = 0.0
     hi: float = 1.0
-    dequantize: bool = False  # 출력일 때 학습 시 ±0.5 균일 잡음
+    dequantize: bool = False  # 출력일 때 학습 시 균일 잡음
+    dq_width: float = 1.0  # 잡음 폭: [값 − 폭/2, 값 + 폭/2)
     vmin: float | None = None  # 출력 후처리 범위(ordinal 반올림 등)
     vmax: float | None = None
 
@@ -109,10 +116,10 @@ OUTPUT_TRANSFORMS: dict[str, Transform] = {
     "spo2": Transform("logit", lo=0.0, hi=100.5, dequantize=True, vmin=0, vmax=100),
     "fio2": Transform("logit", lo=0.21, hi=1.0),
     "pao2": Transform("identity", vmin=0),
-    "rass": Transform("ordinal", dequantize=True, vmin=-5, vmax=4),
-    "gcs_motor": Transform("ordinal", dequantize=True, vmin=1, vmax=6),
-    "support_state": Transform("ordinal", dequantize=True, vmin=0, vmax=4),
-    "death": Transform("binary", dequantize=True, vmin=0, vmax=1),
+    "rass": Transform("ordinal", dequantize=True, dq_width=DISCRETE_DQ_WIDTH, vmin=-5, vmax=4),
+    "gcs_motor": Transform("ordinal", dequantize=True, dq_width=DISCRETE_DQ_WIDTH, vmin=1, vmax=6),
+    "support_state": Transform("ordinal", dequantize=True, dq_width=DISCRETE_DQ_WIDTH, vmin=0, vmax=4),
+    "death": Transform("binary", dequantize=True, dq_width=DISCRETE_DQ_WIDTH, vmin=0, vmax=1),
 }
 OUTPUT_VARS = list(OUTPUT_TRANSFORMS)
 
@@ -124,4 +131,5 @@ def hist_transform(name: str) -> Transform:
 def dequantize(x: np.ndarray, t: Transform, rng: np.random.Generator) -> np.ndarray:
     if not t.dequantize:
         return x
-    return x + rng.uniform(-0.5, 0.5, size=np.shape(x))
+    h = t.dq_width / 2
+    return x + rng.uniform(-h, h, size=np.shape(x))
