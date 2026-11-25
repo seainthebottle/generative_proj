@@ -21,6 +21,12 @@
 
     python -m ventflow.evaluation.abrupt                 # 전후 6시간
     python -m ventflow.evaluation.abrupt --window 12     # 12시간 구간(비교용)
+    python -m ventflow.evaluation.abrupt --extra         # ④ 추가 입력 후보(승압제·진정제·동반 질환·SBT 등) 비교
+
+④(--extra): ③의 이력 특성에 후보 묶음을 더했을 때 검증 분할 순위 상관·AUROC가 얼마나 오르는지, 검증 사례를
+다시 뽑는 bootstrap으로 기준(③의 특성) 대비 차이와 95% 구간을 낸다. 후보는 data/m2/extra(분석 전용 추출,
+ventflow.data.extra_inputs)와 ne_equivalent에서 만든다(evaluation/extra_features.py). SBT·NIF·RSBI(wean)는
+발관을 고려할 때만 시행하는 항목이라 누출이다. 묶음별 기록 비율을 발관·유지로 나눠 함께 낸다.
 산출: outputs/abrupt_check/*.csv. 화면에는 집계만, 10 미만 셀은 숨긴다.
 """
 
@@ -133,6 +139,59 @@ def spearman(x: np.ndarray, y: np.ndarray) -> float:
     return float(pd.Series(x[m]).rank().corr(pd.Series(y[m]).rank())) if m.sum() >= MIN_CELL else np.nan
 
 
+def _fit_predict(tr: pd.DataFrame, va: pd.DataFrame, feats: list, col: str, seed: int) -> np.ndarray:
+    from sklearn.ensemble import HistGradientBoostingRegressor
+
+    m = HistGradientBoostingRegressor(max_iter=300, learning_rate=0.05, max_leaf_nodes=15, min_samples_leaf=20,
+                                      l2_regularization=1.0, random_state=seed)
+    m.fit(tr[feats], np.log1p(tr[col]))
+    return m.predict(va[feats])
+
+
+def _auc(y: np.ndarray, p: np.ndarray) -> float:
+    pos, neg = y == 1, y == 0
+    if pos.sum() < 2 or neg.sum() < 2:
+        return np.nan
+    r = pd.Series(p).rank().to_numpy()
+    return float((r[pos].sum() - pos.sum() * (pos.sum() + 1) / 2) / (pos.sum() * neg.sum()))
+
+
+def compare_feature_sets(df: pd.DataFrame, base: list, sets: dict, col: str, seed: int, n_boot: int = 500) -> pd.DataFrame:
+    """발관 사례: 학습 분할로 맞추고 검증 분할에서 순위 상관·AUROC(학습 분할 상위 20%). 묶음마다 기준(base) 대비
+    차이와 검증 사례 bootstrap 95% 구간(같은 재표본에서 짝지어 비교)."""
+    tr = df[(df.split == "train") & (df.action == 0) & np.isfinite(df[col])]
+    va = df[(df.split == "val") & (df.action == 0) & np.isfinite(df[col])]
+    if len(tr) < 50 or len(va) < MIN_CELL:
+        return pd.DataFrame()
+    y = va[col].to_numpy()
+    top = (y > np.quantile(tr[col], 1 - TOP_FRAC)).astype(int)
+    preds = {"base": _fit_predict(tr, va, base, col, seed)}
+    for name, extra in sets.items():
+        preds[name] = _fit_predict(tr, va, base + extra, col, seed)
+    rng = np.random.default_rng(seed)
+    idx = [rng.integers(0, len(y), len(y)) for _ in range(n_boot)]
+
+    def stats(p, ii):
+        return spearman(p[ii], y[ii]), _auc(top[ii], p[ii])
+
+    all_i = np.arange(len(y))
+    full = {k: stats(v, all_i) for k, v in preds.items()}
+    base_b = np.array([stats(preds["base"], ii) for ii in idx])
+    out = []
+    for name, p in preds.items():
+        r = {"score": col, "features": name, "n_extra": len(sets.get(name, [])), "n_val": len(y),
+             "spearman_val": round(full[name][0], 3), "auroc_val_top20": round(full[name][1], 3)}
+        if name != "base":
+            b = np.array([stats(p, ii) for ii in idx]) - base_b
+            for k, nm in ((0, "spearman"), (1, "auroc")):
+                d = b[:, k][np.isfinite(b[:, k])]
+                r[f"d_{nm}"] = round(full[name][k] - full["base"][k], 3)
+                r[f"d_{nm}_lo"] = round(float(np.quantile(d, 0.025)), 3)
+                r[f"d_{nm}_hi"] = round(float(np.quantile(d, 0.975)), 3)
+        out.append(r)
+    return pd.DataFrame(out)
+
+
 def main(argv=None) -> int:
     from sklearn.ensemble import HistGradientBoostingRegressor
     from sklearn.metrics import roc_auc_score
@@ -149,6 +208,8 @@ def main(argv=None) -> int:
     ap.add_argument("--seed", type=int, default=7)
     ap.add_argument("--window", type=float, default=6.0, help="전후 구간 길이(h)")
     ap.add_argument("--out", default=str(PROJECT_ROOT / "outputs" / "abrupt_check"))
+    ap.add_argument("--extra", action="store_true", help="④ 추가 입력 후보 비교(data/m2/extra 필요)")
+    ap.add_argument("--n-boot", type=int, default=500)
     args = ap.parse_args(argv)
     global WIN
     WIN = float(args.window)
@@ -158,6 +219,11 @@ def main(argv=None) -> int:
     out.mkdir(parents=True, exist_ok=True)
     ctx = ReviewContext(Path(args.m1), Path(args.m2))
     cases = ctx.cases
+    extra = None
+    if args.extra:
+        from .extra_features import ExtraInputs
+
+        extra = ExtraInputs(Path(args.m2))
     rng = np.random.default_rng(args.seed)
     pos = {}
     for sp in ("train", "val"):
@@ -176,7 +242,9 @@ def main(argv=None) -> int:
             rows.append({"split": sp, "action": int(cases.action.iat[p]), **change_features(d), **history_features(d),
                          "s_age": float(st.age.iat[k]), "s_vent_h": float(np.expm1(st.vent_elapsed_log1p_h.iat[k])),
                          "s_icu_h": float(np.expm1(st.icu_elapsed_log1p_h.iat[k])),
-                         "s_prior_imv": float(cases.prior_imv_episodes.iat[p]) if "prior_imv_episodes" in cases else np.nan})
+                         "s_prior_imv": float(cases.prior_imv_episodes.iat[p]) if "prior_imv_episodes" in cases else np.nan,
+                         **(extra.features(int(cases.stay_id.iat[p]), cases.hadm_id.iat[p], cases.t0.iat[p])
+                            if extra is not None else {})})
     df = pd.DataFrame(rows)
     chg = [f"{v}_{f}" for v in VARS for f in ("dmu", "lsr")]
     scale = fit_scale(df[(df.split == "train") & (df.action == 1)], chg)  # 유지 사례(평탄한 기준)
@@ -246,6 +314,34 @@ def main(argv=None) -> int:
     print("\n③ 이력만으로 급변 정도 예측(발관 사례, 학습 분할로 맞추고 검증 분할에서 평가)")
     print("  spearman = 예측과 실제 A의 순위 상관, auroc_val_top20 = 학습 분할 상위 20%를 급변으로 볼 때의 구분력(0.5 = 우연)")
     print(pred.to_string(index=False))
+
+    if extra is not None:
+        from .extra_features import GROUPS, LEAKY
+
+        cols = {g: [c for c in df.columns if c.startswith(pref)] for g, pref in GROUPS.items()}
+        # 묶음별 기록 비율(학습 분할, 발관 대 유지): 누출 정도를 본다
+        avail = []
+        for g, cs in cols.items():
+            flag = ([c for c in cs if c != "x_com_n_prior"] if g == "comorbid"
+                    else [c for c in cs if c.endswith(("_n24", "_hours24", "_now"))])
+            has = (df[flag].fillna(0) > 0).any(axis=1)
+            for a, nm in ((0, "extubation"), (1, "maintain")):
+                m = (df.split == "train") & (df.action == a)
+                avail.append({"group": g, "action": nm, "cases": int(m.sum()), "with_record": round(float(has[m].mean()), 3)})
+        avail = pd.DataFrame(avail)
+        avail.to_csv(out / "extra_availability.csv", index=False)
+        print("\n④ 추가 입력 후보: 24시간 안 기록이 있는 사례 비율(학습 분할). wean(SBT·NIF·RSBI)은 발관 고려 때만 시행(누출)")
+        print(avail.pivot(index="group", columns="action", values="with_record").to_string())
+        base = [c for c in df.columns if c.startswith(("h_", "s_"))]
+        no_leak = [c for g, cs in cols.items() if g not in LEAKY for c in cs]
+        sets = {**{f"+{g}": cs for g, cs in cols.items()}, "+all_no_leak": no_leak,
+                "+all": [c for cs in cols.values() for c in cs]}
+        cmp = pd.concat([compare_feature_sets(df, base, sets, col, args.seed, args.n_boot)
+                         for col in ("A_physio_rr", "A_physio")], ignore_index=True)
+        cmp.to_csv(out / "extra_predictability.csv", index=False)
+        print("\n④ 이력 특성(③) + 후보 묶음으로 급변 정도 예측(발관 사례, 검증 분할). d_* = 기준(base) 대비 차이,")
+        print(f"  [lo, hi] = 검증 사례 bootstrap({args.n_boot}회) 95% 구간. 구간이 0을 넘으면 개선이 우연보다 크다")
+        print(cmp.to_string(index=False))
     print(f"\n저장: {out}")
     return 0
 
