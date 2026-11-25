@@ -70,11 +70,11 @@ python -m ventflow.train --run profiti_base
 python -m ventflow.evaluate --run profiti_base
 ```
 
-**이산 상태 사슬(`--discrete-states`).** support_state와 death를 흐름 대신 시간별 6상태 범주 사슬(0..4, 5 사망)로 냅니다. 연속 변수 흐름은 그 경로를 조건으로 받습니다(계획서 5.2). 학습 로그에 상태 사슬 NLL(시각당)과 연속 NLL(질의당)이 따로 나옵니다. 평가·화면 명령은 같습니다.
+**이산 상태 사슬(`--discrete-states`).** support_state와 death를 흐름 대신 시간별 6상태 범주 사슬(0..4, 5 사망)로 냅니다. 연속 변수 흐름은 그 경로를 조건으로 받습니다(계획서 5.2). 학습 로그에 상태 사슬 NLL(시각당)과 연속 NLL(질의당)이 따로 나옵니다. 사슬은 층마다 이력을 읽는 인과 decoder이고 전용 이력 인코더를 써서, 두 성분의 epoch를 따로 고릅니다(마지막에 `선택: 상태 사슬 epoch …, 흐름 epoch …`). `--path-arch ctx --shared-state-encoder`는 strategy_v3의 예전 구조입니다. 평가·화면 명령은 같습니다.
 
 ```bash
-python -m ventflow.train --run strategy_v3 --strategy --discrete-states
-python -m ventflow.evaluate --run strategy_v3 --propensity propensity_v2 --batch-size 8
+python -m ventflow.train --run strategy_v4 --strategy --discrete-states
+python -m ventflow.evaluate --run strategy_v4 --propensity propensity_v2 --batch-size 8
 ```
 
 전략 조건 모델을 채점할 때는 관찰된 전략으로 생성하고, **정합성 필터**로 첫 1시간 support_state가 전략과 모순되는 표본(발관인데 침습 환기, 유지인데 침습 환기가 아님)을 버린 뒤 모자란 만큼 다시 뽑습니다(최대 `--max-rounds 4`번). 사례별 버린 비율은 `generation_diagnostics_val.csv`에 남고 화면에 전략별 요약이 나옵니다. `--no-filter`로 끌 수 있습니다.

@@ -100,6 +100,10 @@ def main(argv=None) -> int:
                     help="발관 사례 손실 가중치(전략 조건 모델 전용). p(Y|H)에 쓰면 관찰 분포가 바뀌어 guidance 전제가 깨진다")
     ap.add_argument("--discrete-states", action="store_true",
                     help="support_state·death를 흐름 대신 시간별 6상태 범주 사슬로 낸다(models/states.py)")
+    ap.add_argument("--path-arch", default="decoder", choices=["decoder", "ctx"],
+                    help="상태 사슬 구조. ctx는 strategy_v3의 예전 구조(비교용)")
+    ap.add_argument("--shared-state-encoder", action="store_true",
+                    help="상태 사슬이 흐름과 이력 인코더를 공유(strategy_v3 방식). 기본은 전용 인코더 + 성분별 epoch 선택")
     ap.add_argument("--m1", default=str(PROJECT_ROOT / "data" / "m1"))
     ap.add_argument("--m2", default=str(PROJECT_ROOT / "data" / "m2"))
     args = ap.parse_args(argv)
@@ -154,6 +158,8 @@ def main(argv=None) -> int:
         cfg_model.discrete_states = True
         cfg_model.ss_var, cfg_model.death_var = fs.out_codes["support_state"], fs.out_codes["death"]
         cfg_model.ss_center, cfg_model.ss_scale = float(ss.center), float(ss.scale)
+        cfg_model.path_arch = args.path_arch
+        cfg_model.state_encoder = not args.shared_state_encoder
     model = ProFITi(cfg_model)
     cfg = TrainConfig(
         epochs=args.epochs, batch_size=args.batch_size, lr=args.lr, patience=args.patience,
@@ -178,7 +184,8 @@ def main(argv=None) -> int:
     write_report(out / "report.json", hist, cfg, device, extra={k: v for k, v in extra.items() if k != "feature_space"})
     print(json.dumps({k: hist[k] for k in ("best_epoch", "best_val_nll", "best_val_nll_unweighted",
                                           "best_val_nll_extubation", "best_val_nll_maintain",
-                                          "best_val_nll_path", "best_val_nll_flow") if k in hist}, ensure_ascii=False))
+                                          "best_val_nll_path", "best_val_nll_flow",
+                                          "best_epoch_path", "best_epoch_flow") if k in hist}, ensure_ascii=False))
     print(f"저장: {out / 'model.pt'}, {out / 'report.json'}")
     return 0
 

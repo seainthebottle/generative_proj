@@ -138,7 +138,8 @@ def test_evaluate_scoring_pipeline_end_to_end():
     assert ok.brier.between(0, 2).all() and ok.brier_base.between(0, 2).all()
 
 
-def test_discrete_state_model_through_filter_and_scoring():
+@pytest.mark.parametrize("arch", [{}, dict(path_arch="decoder", state_encoder=True)], ids=["ctx", "decoder"])
+def test_discrete_state_model_through_filter_and_scoring(arch):
     """이산 상태 사슬 모델도 같은 생성·채점 경로를 지난다. 상태 질의는 정확한 범주 값이고 사망은 단조다."""
     from ventflow.evaluate import score_case
     from ventflow.evaluation.events import HOURS
@@ -146,7 +147,7 @@ def test_discrete_state_model_through_filter_and_scoring():
     fs = _fs(3.0, 1.0)
     seed_everything(0)
     m = ProFITi(small_config(n_strategies=2, discrete_states=True, ss_var=SS, death_var=OUT.index("death"),
-                             ss_center=3.0, ss_scale=1.0, n_path_layers=1)).eval()
+                             ss_center=3.0, ss_scale=1.0, n_path_layers=1, **arch)).eval()
     s = ConditionalSampler(m, fs, torch.device("cpu"), FilterConfig(max_rounds=8, batch_size=4))
     pairs = [(float(h), fs.out_codes[v]) for h in range(1, HOURS + 1) for v in ("support_state", "death")]
     orig = make_examples(8, seed=5)

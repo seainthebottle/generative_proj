@@ -144,3 +144,82 @@ class PathConditioner(nn.Module):
         x = h + self.cur(p.gather(1, hour_index(time)))
         tok = self.tok(p) + self.time_enc(self.hours)
         return self.norm(self.block(x, tok, path >= 0))
+
+
+# ----------------------------------------------------------------------------- decoder 사슬(v4)
+class ChainLayer(nn.Module):
+    """pre-norm [인과 self-attention(표본 안) → 이력 cross-attention → feed-forward].
+
+    x [B, n, L, d]: 사례 B개 × 표본 n개 × 시각 L. self-attention은 표본마다 따로 하고, cross-attention은
+    사례의 memory 하나를 그 사례의 모든 표본·시각이 함께 본다(memory를 표본 수만큼 복사하지 않는다).
+    """
+
+    def __init__(self, d: int, n_heads: int, dim_ff: int, dropout: float):
+        super().__init__()
+        self.n1, self.n2, self.n3 = nn.LayerNorm(d), nn.LayerNorm(d), nn.LayerNorm(d)
+        self.self_attn = nn.MultiheadAttention(d, n_heads, dropout=dropout, batch_first=True)
+        self.cross_attn = nn.MultiheadAttention(d, n_heads, dropout=dropout, batch_first=True)
+        self.ff = nn.Sequential(nn.Linear(d, dim_ff), nn.GELU(), nn.Dropout(dropout), nn.Linear(dim_ff, d))
+        self.drop = nn.Dropout(dropout)
+
+    def forward(self, x, mem, mem_valid, causal):
+        B, n, L, d = x.shape
+        y = self.n1(x).reshape(B * n, L, d)
+        a, _ = self.self_attn(y, y, y, attn_mask=causal, need_weights=False)
+        x = x + self.drop(a).reshape(B, n, L, d)
+        z = self.n2(x).reshape(B, n * L, d)
+        c, _ = self.cross_attn(z, mem, mem, key_padding_mask=_safe_padding_mask(mem_valid), need_weights=False)
+        x = x + self.drop(c).reshape(B, n, L, d)
+        return x + self.drop(self.ff(self.n3(x)))
+
+
+class StateDecoder(nn.Module):
+    """p(S_h | S_<h, H, a)를 층마다 이력 memory를 다시 읽는 인과 decoder로 낸다(path_arch = "decoder").
+
+    StatePathModel(path_arch = "ctx")은 시각별 문맥을 cross-attention 한 층으로 한 번만 만들어, 첫 epoch 뒤
+    거의 집단 전이율만 배웠다(strategy_v3: 검증 상태 NLL 0.147 → 최저 0.1395, 범주 Brier skill 0.06–0.14,
+    흐름으로 낸 strategy_v2는 0.18–0.38). 이 decoder는 v2의 support_state 질의가 받던 것과 같은 깊이로 이력을 읽는다.
+    """
+
+    def __init__(self, cfg: ProFITiConfig):
+        super().__init__()
+        d = cfg.d_model
+        self.time_enc = TimeEncoding(d, cfg.horizon_hours)
+        self.prev_emb = nn.Embedding(N_STATES + 1, d)
+        self.layers = nn.ModuleList(ChainLayer(d, cfg.n_heads, cfg.dim_ff, cfg.dropout) for _ in range(cfg.n_path_layers))
+        self.head = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, N_STATES))
+        self.register_buffer("hours", torch.arange(1, N_HOURS + 1, dtype=torch.float32), persistent=False)
+        self.register_buffer("causal", torch.triu(torch.ones(N_HOURS, N_HOURS, dtype=torch.bool), 1), persistent=False)
+
+    def logits(self, memory, memory_valid, prev: torch.Tensor) -> torch.Tensor:
+        """prev [B, n, L] → [B, n, L, 6]."""
+        L = prev.shape[-1]
+        x = self.time_enc(self.hours[:L]) + self.prev_emb(prev)
+        for layer in self.layers:
+            x = layer(x, memory, memory_valid, self.causal[:L, :L])
+        lg = self.head(x)
+        forced = torch.full_like(lg, -1e9)
+        forced[..., DEAD] = 0.0
+        return torch.where((prev == DEAD).unsqueeze(-1), forced, lg)
+
+    def log_prob(self, memory, memory_valid, path: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        prev = StatePathModel.previous(path)
+        lp = F.log_softmax(self.logits(memory, memory_valid, prev.unsqueeze(1))[:, 0], dim=-1)
+        ll = lp.gather(-1, path.clamp(min=0).unsqueeze(-1)).squeeze(-1)
+        free = (path >= 0) & (prev != DEAD)
+        return torch.where(free, ll, torch.zeros_like(ll)).sum(-1), free.sum(-1)
+
+    @torch.no_grad()
+    def sample(self, memory, memory_valid, u: torch.Tensor) -> torch.Tensor:
+        """u [B, n, 24] 균일 난수 → 경로 [B, n, 24]."""
+        B, n, _ = u.shape
+        prev = torch.full((B, n, N_HOURS), UNKNOWN, dtype=torch.long, device=u.device)
+        prev[..., 0] = START
+        path = torch.empty((B, n, N_HOURS), dtype=torch.long, device=u.device)
+        for h in range(N_HOURS):
+            p = torch.softmax(self.logits(memory, memory_valid, prev[..., : h + 1])[..., h, :], dim=-1)
+            s = (torch.cumsum(p, -1) < u[..., h : h + 1]).sum(-1).clamp(max=N_STATES - 1)
+            path[..., h] = s
+            if h + 1 < N_HOURS:
+                prev[..., h + 1] = s
+        return path

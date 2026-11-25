@@ -85,16 +85,18 @@ def evaluate_nll_parts(model: ProFITi, examples: list[CaseExample], cfg: TrainCo
     acc = {k: [0.0, 0.0] for k in ("weighted", "unweighted", "extubation", "maintain")}
     discrete = getattr(model.cfg, "discrete_states", False)
     if discrete:
-        acc.update(path=[0.0, 0.0], flow=[0.0, 0.0])
+        acc.update(path=[0.0, 0.0], flow=[0.0, 0.0], path_weighted=[0.0, 0.0], flow_weighted=[0.0, 0.0])
     for batch in loader:
         batch = batch.to(device)
         parts = model.log_prob_parts(batch)
         logp = parts["flow"] + parts["path"] if discrete else parts["flow"]
         n = parts["flow_n"] + parts["path_n"] if discrete else parts["flow_n"]
-        if discrete:  # 상태 사슬은 시각 하나당, 흐름은 연속 질의 하나당
-            for k in ("path", "flow"):
-                acc[k][0] += -parts[k].sum().item(); acc[k][1] += parts[f"{k}_n"].sum().item()
         w = case_weights(batch, cfg.ext_weight)
+        if discrete:  # 상태 사슬은 시각 하나당, 흐름은 연속 질의 하나당. *_weighted는 학습 목적과 같은 가중
+            for k in ("path", "flow"):
+                nk = parts[f"{k}_n"].to(w.dtype)
+                acc[k][0] += -parts[k].sum().item(); acc[k][1] += nk.sum().item()
+                acc[f"{k}_weighted"][0] += -(w * parts[k]).sum().item(); acc[f"{k}_weighted"][1] += (w * nk).sum().item()
         nf = n.to(logp.dtype)
         for k, m in (("weighted", None), ("unweighted", None), ("extubation", batch.strategy == 0), ("maintain", batch.strategy == 1)):
             if k == "weighted":
@@ -121,6 +123,11 @@ def fit(
 ) -> dict:
     """학습하고 검증 NLL이 가장 낮은 epoch의 가중치를 model에 되돌려 놓는다.
 
+    상태 사슬과 흐름이 매개변수를 공유하지 않으면(model.separate_components) 성분별로 따로 고른다:
+    사슬은 검증 상태 NLL(시각당), 흐름은 검증 연속 NLL(질의당)이 가장 낮은 epoch의 매개변수를 합친다.
+    두 성분이 모두 patience epoch 동안 나아지지 않으면 멈춘다. 손실이 두 성분의 합이고 매개변수가 겹치지 않으므로
+    각 성분의 기울기는 다른 성분과 무관하다(따로 학습하는 것과 같다).
+
     train_examples가 함수이면 epoch마다 train_examples(epoch)로 새 사례 목록을 받는다
     (2.3의 epoch별 유지 사례 표집과 dequantization 잡음을 새로 뽑기 위해).
     """
@@ -135,6 +142,8 @@ def fit(
         part_keys += ["path", "flow"]
         history.update(val_nll_path=[], val_nll_flow=[])
     best_val, best_epoch, best_state, stale = float("inf"), -1, None, 0
+    split = bool(getattr(model, "separate_components", False))
+    comp = {c: {"val": float("inf"), "epoch": -1, "state": None, "stale": 0} for c in ("path", "flow")} if split else {}
 
     for epoch in range(cfg.epochs):
         t0 = time.time()
@@ -166,6 +175,19 @@ def fit(
         log(f"epoch {epoch + 1:3d}  train NLL {train_nll:.4f}  val NLL {val_nll:.4f}"
             f" (발관 {parts['extubation']:.4f}, 유지 {parts['maintain']:.4f}{extra}){_memory_note(device)}")
 
+        if split:
+            sd = model.state_dict()
+            for c, b in comp.items():
+                v = parts[f"{c}_weighted"]
+                if v < b["val"]:
+                    b.update(val=v, epoch=epoch, stale=0,
+                             state={k: t.detach().cpu().clone() for k, t in sd.items() if model.component_of(k) == c})
+                else:
+                    b["stale"] += 1
+            if all(b["stale"] >= cfg.patience for b in comp.values()):
+                log(f"early stopping: 상태 사슬·흐름 모두 {cfg.patience} epoch 동안 검증 NLL 개선 없음")
+                break
+            continue
         if val_nll < best_val:
             best_val, best_epoch, stale = val_nll, epoch, 0
             best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
@@ -175,6 +197,19 @@ def fit(
                 log(f"early stopping: {cfg.patience} epoch 동안 검증 NLL 개선 없음")
                 break
 
+    if split:
+        merged = model.state_dict()
+        for b in comp.values():
+            merged.update(b["state"] or {})
+        model.load_state_dict(merged)
+        final = evaluate_nll_parts(model, val_examples, cfg, device)  # 합친 모델의 검증 NLL
+        history.update(best_epoch=max(b["epoch"] for b in comp.values()) + 1, best_val_nll=final["weighted"],
+                       best_epoch_path=comp["path"]["epoch"] + 1, best_epoch_flow=comp["flow"]["epoch"] + 1)
+        for k in part_keys:
+            history[f"best_val_nll_{k}"] = final[k]
+        log(f"선택: 상태 사슬 epoch {comp['path']['epoch'] + 1} (상태 {final['path']:.4f}/시각), "
+            f"흐름 epoch {comp['flow']['epoch'] + 1} (연속 {final['flow']:.4f}/질의)")
+        return history
     if best_state is not None:
         model.load_state_dict(best_state)
     history.update(best_epoch=best_epoch + 1, best_val_nll=best_val)

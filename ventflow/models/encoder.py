@@ -46,6 +46,12 @@ class ProFITiConfig:
     ss_center: float = 0.0
     ss_scale: float = 1.0
     n_path_layers: int = 2
+    # 상태 사슬 구조. "ctx": 시각별 문맥을 cross-attention 한 층으로 한 번 만든다(strategy_v3).
+    # "decoder": 층마다 이력을 다시 읽는 인과 decoder(StateDecoder). 키가 없는 예전 체크포인트는 "ctx".
+    path_arch: str = "ctx"
+    # True이면 상태 사슬이 전용 이력 인코더를 쓴다. 사슬(p(S|H,a))과 흐름(p(Y_연속|S,H,a))의 매개변수가
+    # 겹치지 않아, 학습에서 성분별로 early stopping·epoch 선택을 따로 한다(training.fit).
+    state_encoder: bool = False
 
     def to_dict(self) -> dict:
         d = asdict(self)

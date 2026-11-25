@@ -33,7 +33,7 @@ from torch import nn
 
 from .batch import ForecastBatch
 from .encoder import ConditionEncoder, ProFITiConfig
-from .states import DEAD, N_HOURS, PathConditioner, StatePathModel, carry_alive, hour_index
+from .states import DEAD, N_HOURS, PathConditioner, StateDecoder, StatePathModel, carry_alive, hour_index
 
 _LOG_2PI = math.log(2 * math.pi)
 _SHIESH_THRESHOLD = 20.0
@@ -187,10 +187,33 @@ class ProFITi(nn.Module):
         if cfg.discrete_states:
             if cfg.ss_var < 0 or cfg.death_var < 0:
                 raise ValueError("discrete_states에는 ss_var·death_var(출력 변수 번호)가 필요합니다.")
-            self.states = StatePathModel(cfg)
+            if cfg.path_arch not in ("ctx", "decoder"):
+                raise ValueError(f"path_arch: {cfg.path_arch}")
+            self.states = StateDecoder(cfg) if cfg.path_arch == "decoder" else StatePathModel(cfg)
             self.path_cond = PathConditioner(cfg)
+            self.state_encoder = ConditionEncoder(cfg) if cfg.state_encoder else None
         else:
-            self.states = self.path_cond = None
+            self.states = self.path_cond = self.state_encoder = None
+
+    # ----- 성분(상태 사슬 / 흐름) -----
+    @property
+    def separate_components(self) -> bool:
+        """사슬과 흐름이 매개변수를 공유하지 않는가(전용 인코더). 그러면 성분별로 epoch를 고를 수 있다."""
+        return bool(self.cfg.discrete_states and self.cfg.state_encoder)
+
+    @staticmethod
+    def component_of(param_name: str) -> str:
+        return "path" if param_name.startswith(("states.", "state_encoder.")) else "flow"
+
+    def _state_memory(self, batch: ForecastBatch | None, c: dict):
+        if self.state_encoder is None:
+            return c["memory"], c["memory_valid"]
+        return self.state_encoder.encode_history(batch)
+
+    def _path_log_prob(self, mem, valid, path):
+        if isinstance(self.states, StateDecoder):
+            return self.states.log_prob(mem, valid, path)
+        return self.states.log_prob(self.states.context(mem, valid), path)
 
     # ----- 질의 정렬 -----
     def _sort_order(self, batch: ForecastBatch) -> torch.Tensor:
@@ -231,8 +254,7 @@ class ProFITi(nn.Module):
             path = batch.state_path
             if path.shape != (batch.batch_size, N_HOURS):
                 raise ValueError("이산 상태 사슬 모델에는 batch.state_path [B, 24]가 필요합니다.")
-            ctx = self.states.context(c["memory"], c["memory_valid"])
-            out["path"], out["path_n"] = self.states.log_prob(ctx, path)
+            out["path"], out["path_n"] = self._path_log_prob(*self._state_memory(batch, c), path)
             h = self.path_cond(h, c["time"], path)
         z, logdet = self.flow(y, h, fmask)
         out["flow"] = _masked(-0.5 * (z**2 + _LOG_2PI), fmask).sum(-1) + logdet
@@ -269,7 +291,7 @@ class ProFITi(nn.Module):
         mask = c["mask"].unsqueeze(0).expand(n_samples, B, Q).reshape(n_samples * B, Q)
         z = torch.randn(n_samples * B, Q, generator=generator).to(h.device, h.dtype)
         if self.cfg.discrete_states:
-            y_sorted = self._sample_with_states(c, z, h, mask, n_samples, generator).reshape(n_samples, B, Q)
+            y_sorted = self._sample_with_states(batch, c, z, h, mask, n_samples, generator).reshape(n_samples, B, Q)
         else:
             y_sorted = self.flow.inverse(z, h, mask).reshape(n_samples, B, Q)
 
@@ -286,13 +308,17 @@ class ProFITi(nn.Module):
                      cond: dict | None = None) -> torch.Tensor:
         """상태 경로만 [n_samples·B, 24](표본 우선 순서). 0..4 support_state, 5 사망."""
         c = cond if cond is not None else self.condition(batch)
-        ctx = self._expand(self.states.context(c["memory"], c["memory_valid"]), n_samples)
-        u = torch.rand(ctx.shape[0], N_HOURS, generator=generator).to(ctx.device, ctx.dtype)
-        return self.states.sample(ctx, u)
+        mem, valid = self._state_memory(batch, c)
+        B = mem.shape[0]
+        u = torch.rand(n_samples * B, N_HOURS, generator=generator).to(mem.device, mem.dtype)
+        if isinstance(self.states, StateDecoder):
+            p = self.states.sample(mem, valid, u.reshape(n_samples, B, N_HOURS).transpose(0, 1))  # [B, n, 24]
+            return p.transpose(0, 1).reshape(n_samples * B, N_HOURS)
+        return self.states.sample(self._expand(self.states.context(mem, valid), n_samples), u)
 
-    def _sample_with_states(self, c, z, h, mask, n, generator) -> torch.Tensor:
+    def _sample_with_states(self, batch, c, z, h, mask, n, generator) -> torch.Tensor:
         """경로를 뽑고, 그 경로를 조건으로 연속 질의를 흐름에서 뽑은 뒤 상태 질의 자리를 채운다. [n·B, Q]"""
-        path = self.sample_paths(None, n, generator, cond=c)
+        path = self.sample_paths(batch, n, generator, cond=c)
         time, var = self._expand(c["time"], n), self._expand(c["var"], n)
         fmask = self.flow_mask(var, mask)
         y = self.flow.inverse(z, self.path_cond(h, time, path), fmask)

@@ -58,9 +58,13 @@ def _examples(n, seed=0, with_state_queries=True):
     return out
 
 
-def _model(seed=0):
+def _model(seed=0, **kw):
     seed_everything(seed)
-    return ProFITi(_cfg()).eval()
+    return ProFITi(_cfg(**kw)).eval()
+
+
+V4 = dict(path_arch="decoder", state_encoder=True)
+ARCHS = pytest.mark.parametrize("arch", [{}, V4], ids=["ctx", "decoder"])
 
 
 def test_state_path_from_hourly_arrays():
@@ -88,8 +92,9 @@ def test_collate_state_path_default_and_stack():
     assert b0.state_path.shape == (2, 24) and (b0.state_path == -1).all()
 
 
-def test_log_prob_parts_counts():
-    m = _model()
+@ARCHS
+def test_log_prob_parts_counts(arch):
+    m = _model(**arch)
     exs = _examples(6)
     b = collate_examples(exs)
     p = m.log_prob_parts(b)
@@ -120,8 +125,9 @@ def test_requires_state_path():
         m.log_prob(b)
 
 
-def test_sample_state_queries_are_valid_and_monotone():
-    m = _model()
+@ARCHS
+def test_sample_state_queries_are_valid_and_monotone(arch):
+    m = _model(**arch)
     exs = _examples(4, with_state_queries=True)
     b = collate_examples(exs)
     s1 = m.sample(b, 20, generator=torch.Generator().manual_seed(3))
@@ -140,8 +146,9 @@ def test_sample_state_queries_are_valid_and_monotone():
         assert np.allclose(ss, np.round(ss), atol=1e-5) and ss.min() >= 0 and ss.max() <= 4
 
 
-def test_sample_paths_absorbing():
-    m = _model()
+@ARCHS
+def test_sample_paths_absorbing(arch):
+    m = _model(**arch)
     with torch.no_grad():
         for p_ in m.states.head.parameters():  # 사망 쪽 로짓을 키워 사망 경로가 나오게 한다
             p_.zero_()
@@ -156,8 +163,9 @@ def test_sample_paths_absorbing():
     assert (paths[after] == DEAD).all()
 
 
-def test_checkpoint_roundtrip(tmp_path):
-    m = _model()
+@ARCHS
+def test_checkpoint_roundtrip(tmp_path, arch):
+    m = _model(**arch)
     b = collate_examples(_examples(3))
     lp, _ = m.log_prob(b)
     save_checkpoint(tmp_path / "m.pt", m)
@@ -167,11 +175,12 @@ def test_checkpoint_roundtrip(tmp_path):
     assert m2.cfg.discrete_states and m2.cfg.ss_var == SS
 
 
-def test_training_learns_strategy_dependent_paths():
+@ARCHS
+def test_training_learns_strategy_dependent_paths(arch):
     """발관 → 저유량 산소, 유지 → 침습 환기를 배우고, 사슬 NLL이 크게 줄어든다."""
     seed_everything(0)
     train, val = _examples(256, seed=1, with_state_queries=False), _examples(64, seed=2, with_state_queries=False)
-    m = ProFITi(_cfg())
+    m = ProFITi(_cfg(**arch))
     cfg = TrainConfig(epochs=8, batch_size=32, lr=3e-3, patience=8, max_queries=32)
     dev = select_device("cpu")
     before = evaluate_nll_parts(m, val, cfg, dev)
@@ -185,3 +194,50 @@ def test_training_learns_strategy_dependent_paths():
         b = collate_examples([replace(e, strategy=a) for e in exs])
         first = m.sample_paths(b, 20, generator=torch.Generator().manual_seed(0))[:, 0]
         assert (first == want).float().mean() > 0.9
+
+
+def test_decoder_cases_do_not_leak_across_batch():
+    """decoder 사슬의 cross-attention은 사례별 memory만 본다: 묶어서 계산해도 따로 계산한 것과 같다."""
+    m = _model(**V4)
+    exs = _examples(4)
+    p_all = m.log_prob_parts(collate_examples(exs))["path"]
+    for i, e in enumerate(exs):
+        p_one = m.log_prob_parts(collate_examples([e]))["path"]
+        assert torch.allclose(p_all[i], p_one[0], atol=1e-4)
+
+
+def test_separate_components_have_disjoint_gradients():
+    m = _model(**V4)
+    assert m.separate_components and not _model().separate_components
+    m.train()
+    p = m.log_prob_parts(collate_examples(_examples(4)))
+    for loss, own in ((-p["path"].sum(), "path"), (-p["flow"].sum(), "flow")):
+        m.zero_grad()
+        loss.backward(retain_graph=True)
+        for name, w in m.named_parameters():
+            if m.component_of(name) != own and w.grad is not None:
+                assert w.grad.abs().max() == 0, name
+    assert m.component_of("state_encoder.encoder.layers.0.linear1.weight") == "path"
+    assert m.component_of("encoder.encoder.layers.0.linear1.weight") == "flow"
+
+
+def test_fit_selects_epoch_per_component():
+    seed_everything(0)
+    m = ProFITi(_cfg(**V4))
+    cfg = TrainConfig(epochs=4, batch_size=32, lr=3e-3, patience=4, max_queries=32)
+    val = _examples(32, seed=2, with_state_queries=False)
+    hist = fit(m, _examples(64, seed=1, with_state_queries=False), val, cfg, select_device("cpu"), log=lambda s: None)
+    assert 1 <= hist["best_epoch_path"] <= 4 and 1 <= hist["best_epoch_flow"] <= 4
+    # 선택한 각 성분의 검증 NLL은 그 성분의 epoch별 최솟값과 같다(합친 모델을 다시 평가한 값)
+    assert hist["best_val_nll_path"] == pytest.approx(min(hist["val_nll_path"]), abs=1e-5)
+    assert hist["best_val_nll_flow"] == pytest.approx(min(hist["val_nll_flow"]), abs=1e-5)
+
+
+def test_old_discrete_config_defaults_to_ctx_shared():
+    from ventflow.models import ProFITiConfig
+
+    d = _cfg().to_dict()
+    d.pop("path_arch")
+    d.pop("state_encoder")
+    c = ProFITiConfig.from_dict(d)
+    assert c.path_arch == "ctx" and not c.state_encoder
