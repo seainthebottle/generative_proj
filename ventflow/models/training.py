@@ -83,9 +83,17 @@ def evaluate_nll_parts(model: ProFITi, examples: list[CaseExample], cfg: TrainCo
     model.eval()
     loader = make_loader(examples, cfg, shuffle=False, seed=cfg.seed + 1)
     acc = {k: [0.0, 0.0] for k in ("weighted", "unweighted", "extubation", "maintain")}
+    discrete = getattr(model.cfg, "discrete_states", False)
+    if discrete:
+        acc.update(path=[0.0, 0.0], flow=[0.0, 0.0])
     for batch in loader:
         batch = batch.to(device)
-        logp, n = model.log_prob(batch)
+        parts = model.log_prob_parts(batch)
+        logp = parts["flow"] + parts["path"] if discrete else parts["flow"]
+        n = parts["flow_n"] + parts["path_n"] if discrete else parts["flow_n"]
+        if discrete:  # 상태 사슬은 시각 하나당, 흐름은 연속 질의 하나당
+            for k in ("path", "flow"):
+                acc[k][0] += -parts[k].sum().item(); acc[k][1] += parts[f"{k}_n"].sum().item()
         w = case_weights(batch, cfg.ext_weight)
         nf = n.to(logp.dtype)
         for k, m in (("weighted", None), ("unweighted", None), ("extubation", batch.strategy == 0), ("maintain", batch.strategy == 1)):
@@ -122,6 +130,10 @@ def fit(
 
     history = {"train_nll": [], "val_nll": [], "val_nll_unweighted": [], "val_nll_extubation": [],
                "val_nll_maintain": [], "epoch_seconds": []}
+    part_keys = ["unweighted", "extubation", "maintain"]
+    if getattr(model.cfg, "discrete_states", False):
+        part_keys += ["path", "flow"]
+        history.update(val_nll_path=[], val_nll_flow=[])
     best_val, best_epoch, best_state, stale = float("inf"), -1, None, 0
 
     for epoch in range(cfg.epochs):
@@ -147,11 +159,12 @@ def fit(
         val_nll = parts["weighted"]
         history["train_nll"].append(train_nll)
         history["val_nll"].append(val_nll)
-        for k in ("unweighted", "extubation", "maintain"):
+        for k in part_keys:
             history[f"val_nll_{k}"].append(parts[k])
         history["epoch_seconds"].append(time.time() - t0)
+        extra = f", 상태 사슬 {parts['path']:.4f}/시각, 연속 {parts['flow']:.4f}/질의" if "path" in parts else ""
         log(f"epoch {epoch + 1:3d}  train NLL {train_nll:.4f}  val NLL {val_nll:.4f}"
-            f" (발관 {parts['extubation']:.4f}, 유지 {parts['maintain']:.4f}){_memory_note(device)}")
+            f" (발관 {parts['extubation']:.4f}, 유지 {parts['maintain']:.4f}{extra}){_memory_note(device)}")
 
         if val_nll < best_val:
             best_val, best_epoch, stale = val_nll, epoch, 0
@@ -166,7 +179,7 @@ def fit(
         model.load_state_dict(best_state)
     history.update(best_epoch=best_epoch + 1, best_val_nll=best_val)
     if best_epoch >= 0:
-        for k in ("unweighted", "extubation", "maintain"):
+        for k in part_keys:
             history[f"best_val_nll_{k}"] = history[f"val_nll_{k}"][best_epoch]
     return history
 

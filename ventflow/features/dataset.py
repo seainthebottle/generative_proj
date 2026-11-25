@@ -7,6 +7,8 @@
 - anchor: 출력 변수별 [마지막 정규화 값, log1p(경과 h), 관측 여부] (4.2). support_state는 t₀ 직전 상태
   (모든 사례에서 침습 환기 4), death는 [0, 0, 1](t₀에 생존). 전략이 H에 드러나지 않게 한다.
 - 질의: (t₀, t₀ + 24h] 안, ICU 퇴실·사망 전 실제 관측. support_state·death는 1..24시간의 시간별 상태.
+- state_path: 1..24시간 상태 경로(0..4 support_state, 5 사망, -1 모름). 이산 상태 사슬 모델의 학습 목표.
+  그 모델을 학습할 때는 state_queries = False로 support_state·death 질의를 만들지 않는다(질의 상한 Q를 아낀다).
 - 정적: 나이, log1p(환기 경과 h), log1p(ICU 경과 h) / 성별, ICU 종류, 입원 유형(범주).
 """
 
@@ -219,6 +221,7 @@ class CaseAssembler:
         self.hist_norm = hv.astype(np.float32)
 
         self.cases = cases
+        self.state_queries = True  # False: support_state·death 질의를 만들지 않는다(이산 상태 사슬 학습)
         self.t0h = hours(cases.t0)
         end = cases.outtime.copy()
         died = cases.death_time.notna() & (cases.death_time < end)
@@ -277,6 +280,8 @@ class CaseAssembler:
                 vals[mm] = self._out_value(v, raw[mm], rng)
         q_val.append(vals)
         for name, arr in (("support_state", self.hourly_ss[i]), ("death", self.hourly_death[i])):
+            if not self.state_queries:
+                break
             hrs = np.arange(1, len(arr))
             ok = arr[1:] >= 0
             q_time.append(hrs[ok].astype(float))
@@ -295,7 +300,14 @@ class CaseAssembler:
             query_value=np.concatenate(q_val).astype(np.float32),
             strategy=int(c.action),
             group_id=int(c.subject_id),
+            state_path=state_path(self.hourly_ss[i], self.hourly_death[i]),
         )
+
+
+def state_path(ss: np.ndarray, death: np.ndarray) -> np.ndarray:
+    """시간별 배열(0..24시) → 1..24시 경로. 사망 5, support_state 0..4, 그 밖(퇴실 뒤 등) -1."""
+    ss, death = np.asarray(ss)[1:25], np.asarray(death)[1:25]
+    return np.where(death == 1, 5, np.where(ss >= 0, ss, -1)).astype(np.int64)
 
 
 def sample_cases(cases: pd.DataFrame, split: str, k: int, rng: np.random.Generator) -> np.ndarray:

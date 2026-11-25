@@ -38,6 +38,14 @@ class ProFITiConfig:
     sita_norm: str = "row"
     sita_rho: float = 0.9
     horizon_hours: float = 24.0
+    # 이산 상태 사슬(models/states.py). True이면 support_state·death를 흐름에서 빼고 시간별 범주 사슬로 낸다.
+    # 흐름은 그 경로를 조건으로 연속 변수를 낸다. 생성값을 정규화 단위로 돌려주려고 support_state의 중심/척도를 둔다.
+    discrete_states: bool = False
+    ss_var: int = -1
+    death_var: int = -1
+    ss_center: float = 0.0
+    ss_scale: float = 1.0
+    n_path_layers: int = 2
 
     def to_dict(self) -> dict:
         d = asdict(self)

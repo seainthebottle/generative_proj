@@ -128,3 +128,35 @@ def test_evaluate_scoring_pipeline_end_to_end():
 
     t = summarize_hourly_states(hss, min_cell=1)
     assert set(t.action) <= {"extubation", "maintain"} and t.hour.between(1, 24).all()
+
+
+def test_discrete_state_model_through_filter_and_scoring():
+    """이산 상태 사슬 모델도 같은 생성·채점 경로를 지난다. 상태 질의는 정확한 범주 값이고 사망은 단조다."""
+    from ventflow.evaluate import score_case
+    from ventflow.evaluation.events import HOURS
+
+    fs = _fs(3.0, 1.0)
+    seed_everything(0)
+    m = ProFITi(small_config(n_strategies=2, discrete_states=True, ss_var=SS, death_var=OUT.index("death"),
+                             ss_center=3.0, ss_scale=1.0, n_path_layers=1)).eval()
+    s = ConditionalSampler(m, fs, torch.device("cpu"), FilterConfig(max_rounds=8, batch_size=4))
+    pairs = [(float(h), fs.out_codes[v]) for h in range(1, HOURS + 1) for v in ("support_state", "death")]
+    orig = make_examples(8, seed=5)
+    ext = [ensure_queries(e, pairs)[0] for e in orig]
+    per_ex, diag = s.sample(ext, [e.strategy for e in orig], n=10, seed=0)
+    scored = 0
+    for e, x, smp, d in zip(orig, ext, per_ex, diag):
+        ok = np.isfinite(smp).all(axis=1)
+        assert ok.sum() == d["n_kept"]
+        raw_ss = fs.to_raw("support_state", smp[ok][:, x.query_var == SS])
+        assert np.isin(raw_ss, [0, 1, 2, 3, 4]).all()
+        first = smp[ok][:, (x.query_var == SS) & (x.query_time == 1.0)][:, 0] + 3.0
+        assert consistent_first_hour(first, e.strategy).all()
+        dq = x.query_var == OUT.index("death")
+        dd = smp[ok][:, dq][:, np.argsort(x.query_time[dq])]
+        assert (np.diff(dd, axis=1) >= 0).all()
+        met, evr, hs = score_case(e, x, smp, fs)
+        if met is not None:
+            scored += 1
+            assert np.allclose(hs["death_raw"], hs["death_mono"])  # 사슬이 이미 단조
+    assert scored > 0

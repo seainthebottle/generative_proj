@@ -2,6 +2,7 @@
 
     python -m ventflow.train --run profiti_base                 # p(Y | H)
     python -m ventflow.train --run profiti_strategy --strategy  # 전략 조건 기준선 p(Y | H, a) (5.5)
+    python -m ventflow.train --run strategy_v3 --strategy --discrete-states  # support_state·death를 이산 상태 사슬로
     python -m ventflow.train --run smoke --limit-patients 300 --epochs 2   # 빠른 점검
 
 입력: data/m1/(cases.parquet, raw/), data/m2/(obs_*.parquet, hourly_states.parquet, fio2_effective.parquet).
@@ -97,6 +98,8 @@ def main(argv=None) -> int:
     ap.add_argument("--seed", type=int, default=7)
     ap.add_argument("--ext-weight", type=float, default=1.0,
                     help="발관 사례 손실 가중치(전략 조건 모델 전용). p(Y|H)에 쓰면 관찰 분포가 바뀌어 guidance 전제가 깨진다")
+    ap.add_argument("--discrete-states", action="store_true",
+                    help="support_state·death를 흐름 대신 시간별 6상태 범주 사슬로 낸다(models/states.py)")
     ap.add_argument("--m1", default=str(PROJECT_ROOT / "data" / "m1"))
     ap.add_argument("--m2", default=str(PROJECT_ROOT / "data" / "m2"))
     args = ap.parse_args(argv)
@@ -117,6 +120,7 @@ def main(argv=None) -> int:
     train_stays = set(cases.loc[cases.split == "train", "stay_id"].tolist())
     fs = fit_feature_space(obs, target_obs, hourly, cases, stays, train_stays)
     asm = CaseAssembler(fs, obs, target_obs, hourly, cases, stays)
+    asm.state_queries = not args.discrete_states  # 이산 사슬은 state_path로 배우므로 상태 질의가 필요 없다
     print(f"입력 준비 {time.time() - t:.0f}s")
 
     val_pos = sample_cases(cases, "val", args.k, np.random.default_rng(args.seed + 1))
@@ -145,6 +149,11 @@ def main(argv=None) -> int:
         d_model=args.d_model,
         n_flow_blocks=args.flow_blocks,
     )
+    if args.discrete_states:
+        ss = fs.out_scalers["support_state"]
+        cfg_model.discrete_states = True
+        cfg_model.ss_var, cfg_model.death_var = fs.out_codes["support_state"], fs.out_codes["death"]
+        cfg_model.ss_center, cfg_model.ss_scale = float(ss.center), float(ss.scale)
     model = ProFITi(cfg_model)
     cfg = TrainConfig(
         epochs=args.epochs, batch_size=args.batch_size, lr=args.lr, patience=args.patience,
@@ -157,6 +166,7 @@ def main(argv=None) -> int:
     extra = {
         "feature_space": fs.to_dict(),
         "strategy_conditioned": args.strategy,
+        "discrete_states": args.discrete_states,
         "cases": {sp: int((cases.split == sp).sum()) for sp in ("train", "val", "test")},
         "val_sample": {"cases": len(val_examples), "extubation": int((cases.action.to_numpy()[val_pos] == 0).sum())},
         "train_epoch_ratio": ratios,
@@ -167,7 +177,8 @@ def main(argv=None) -> int:
     save_checkpoint(out / "model.pt", model, extra=extra)
     write_report(out / "report.json", hist, cfg, device, extra={k: v for k, v in extra.items() if k != "feature_space"})
     print(json.dumps({k: hist[k] for k in ("best_epoch", "best_val_nll", "best_val_nll_unweighted",
-                                          "best_val_nll_extubation", "best_val_nll_maintain") if k in hist}, ensure_ascii=False))
+                                          "best_val_nll_extubation", "best_val_nll_maintain",
+                                          "best_val_nll_path", "best_val_nll_flow") if k in hist}, ensure_ascii=False))
     print(f"저장: {out / 'model.pt'}, {out / 'report.json'}")
     return 0
 

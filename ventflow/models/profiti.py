@@ -16,6 +16,11 @@ p(Y | H)를, 질의별 조건 h_k로 매개한 가역 변환 z = f(y; h)와 표�
   값의 범위를 제한하지 않는다. b = 1로 고정한다.
 
 padding 질의는 모든 층에서 항등으로 두고, 기저 로그밀도와 log|det|에서 뺀다.
+
+discrete_states(models/states.py): support_state·death 질의를 흐름에서 빼고 시간별 6상태 사슬로 낸다.
+    log p(Y | H, a) = log p(S | H, a) + log p(Y_연속 | S, H, a)
+흐름 조건 h에는 경로가 들어간다(학습은 관측 경로, 생성은 사슬에서 뽑은 경로). 생성할 때 support_state·death
+질의 자리에는 뽑은 경로의 ⌈t⌉시 값(정규화 단위)을 넣으므로, 출력 형식은 흐름만 쓰는 모델과 같다.
 """
 
 from __future__ import annotations
@@ -28,6 +33,7 @@ from torch import nn
 
 from .batch import ForecastBatch
 from .encoder import ConditionEncoder, ProFITiConfig
+from .states import DEAD, N_HOURS, PathConditioner, StatePathModel, carry_alive, hour_index
 
 _LOG_2PI = math.log(2 * math.pi)
 _SHIESH_THRESHOLD = 20.0
@@ -178,6 +184,13 @@ class ProFITi(nn.Module):
         self.cfg = cfg
         self.encoder = ConditionEncoder(cfg)
         self.flow = ConditionalTriangularFlow(cfg)
+        if cfg.discrete_states:
+            if cfg.ss_var < 0 or cfg.death_var < 0:
+                raise ValueError("discrete_states에는 ss_var·death_var(출력 변수 번호)가 필요합니다.")
+            self.states = StatePathModel(cfg)
+            self.path_cond = PathConditioner(cfg)
+        else:
+            self.states = self.path_cond = None
 
     # ----- 질의 정렬 -----
     def _sort_order(self, batch: ForecastBatch) -> torch.Tensor:
@@ -196,16 +209,42 @@ class ProFITi(nn.Module):
         mask = torch.gather(batch.query_mask, 1, perm)
         memory, memory_valid = self.encoder.encode_history(batch)
         h = self.encoder.condition_queries(memory, memory_valid, time, var, mask)
-        return {"perm": perm, "time": time, "var": var, "mask": mask, "h": h}
+        return {"perm": perm, "time": time, "var": var, "mask": mask, "h": h,
+                "memory": memory, "memory_valid": memory_valid}
+
+    def _state_query(self, var: torch.Tensor) -> torch.Tensor:
+        return (var == self.cfg.ss_var) | (var == self.cfg.death_var)
+
+    def flow_mask(self, var: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        """흐름이 맡는 질의. 이산 상태 사슬이 있으면 support_state·death는 뺀다."""
+        return mask & ~self._state_query(var) if self.cfg.discrete_states else mask
 
     # ----- 밀도 -----
-    def log_prob(self, batch: ForecastBatch) -> tuple[torch.Tensor, torch.Tensor]:
-        """사례별 log p(Y | H) [B]와 실제 질의 수 [B]."""
+    def log_prob_parts(self, batch: ForecastBatch) -> dict[str, torch.Tensor]:
+        """사례별 로그우도 성분: flow(연속 질의, 이산 사슬이 없으면 전부)와 path(상태 사슬), 각 개수."""
         c = self.condition(batch)
         y = torch.gather(batch.query_value, 1, c["perm"])
-        z, logdet = self.flow(y, c["h"], c["mask"])
-        base = _masked(-0.5 * (z**2 + _LOG_2PI), c["mask"]).sum(-1)
-        return base + logdet, c["mask"].sum(-1)
+        fmask = self.flow_mask(c["var"], c["mask"])
+        h = c["h"]
+        out = {}
+        if self.cfg.discrete_states:
+            path = batch.state_path
+            if path.shape != (batch.batch_size, N_HOURS):
+                raise ValueError("이산 상태 사슬 모델에는 batch.state_path [B, 24]가 필요합니다.")
+            ctx = self.states.context(c["memory"], c["memory_valid"])
+            out["path"], out["path_n"] = self.states.log_prob(ctx, path)
+            h = self.path_cond(h, c["time"], path)
+        z, logdet = self.flow(y, h, fmask)
+        out["flow"] = _masked(-0.5 * (z**2 + _LOG_2PI), fmask).sum(-1) + logdet
+        out["flow_n"] = fmask.sum(-1)
+        return out
+
+    def log_prob(self, batch: ForecastBatch) -> tuple[torch.Tensor, torch.Tensor]:
+        """사례별 log p(Y | H) [B]와 로그우도에 들어간 항 수 [B](흐름 질의 + 상태 사슬 시각)."""
+        p = self.log_prob_parts(batch)
+        if "path" in p:
+            return p["flow"] + p["path"], p["flow_n"] + p["path_n"]
+        return p["flow"], p["flow_n"]
 
     def nll(self, batch: ForecastBatch) -> torch.Tensor:
         """실제 질의 하나당 평균 음의 로그우도."""
@@ -229,9 +268,36 @@ class ProFITi(nn.Module):
         h = c["h"].unsqueeze(0).expand(n_samples, B, Q, d).reshape(n_samples * B, Q, d)
         mask = c["mask"].unsqueeze(0).expand(n_samples, B, Q).reshape(n_samples * B, Q)
         z = torch.randn(n_samples * B, Q, generator=generator).to(h.device, h.dtype)
-        y_sorted = self.flow.inverse(z, h, mask).reshape(n_samples, B, Q)
+        if self.cfg.discrete_states:
+            y_sorted = self._sample_with_states(c, z, h, mask, n_samples, generator).reshape(n_samples, B, Q)
+        else:
+            y_sorted = self.flow.inverse(z, h, mask).reshape(n_samples, B, Q)
 
         perm = c["perm"].unsqueeze(0).expand(n_samples, B, Q)
         y = torch.empty_like(y_sorted).scatter_(-1, perm, y_sorted)
         valid = batch.query_mask.unsqueeze(0).expand(n_samples, B, Q)
         return torch.where(valid, y, torch.full_like(y, float("nan")))
+
+    def _expand(self, x: torch.Tensor, n: int) -> torch.Tensor:
+        return x.unsqueeze(0).expand(n, *x.shape).reshape(n * x.shape[0], *x.shape[1:])
+
+    @torch.no_grad()
+    def sample_paths(self, batch: ForecastBatch, n_samples: int, generator: torch.Generator | None = None,
+                     cond: dict | None = None) -> torch.Tensor:
+        """상태 경로만 [n_samples·B, 24](표본 우선 순서). 0..4 support_state, 5 사망."""
+        c = cond if cond is not None else self.condition(batch)
+        ctx = self._expand(self.states.context(c["memory"], c["memory_valid"]), n_samples)
+        u = torch.rand(ctx.shape[0], N_HOURS, generator=generator).to(ctx.device, ctx.dtype)
+        return self.states.sample(ctx, u)
+
+    def _sample_with_states(self, c, z, h, mask, n, generator) -> torch.Tensor:
+        """경로를 뽑고, 그 경로를 조건으로 연속 질의를 흐름에서 뽑은 뒤 상태 질의 자리를 채운다. [n·B, Q]"""
+        path = self.sample_paths(None, n, generator, cond=c)
+        time, var = self._expand(c["time"], n), self._expand(c["var"], n)
+        fmask = self.flow_mask(var, mask)
+        y = self.flow.inverse(z, self.path_cond(h, time, path), fmask)
+        idx = hour_index(time)
+        dead = (path.gather(1, idx) == DEAD).to(y.dtype)
+        ss = carry_alive(path).gather(1, idx).to(y.dtype)
+        y = torch.where(var == self.cfg.ss_var, (ss - self.cfg.ss_center) / self.cfg.ss_scale, y)
+        return torch.where(var == self.cfg.death_var, dead, y)

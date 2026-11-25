@@ -1,0 +1,146 @@
+"""support_state·death의 시간별 이산 상태 사슬(project_plan.md 4.4, 5.2).
+
+흐름으로 범주를 내면(연속값 + dequantization 뒤 반올림) 두 가지가 함께 생긴다.
+- 폭이 넓으면 이웃 범주로 질량이 샌다(폭 1에서 death가 매시간 4%).
+- 폭이 좁으면 먼 범주로의 드문 전이(저유량 산소 1 → 침습 환기 4, 생존 → 사망)를 거의 내지 않고,
+  4에서 1로 가는 경로의 중간값이 3(NIV)으로 반올림된다(strategy_v2: 재삽관 0.5% 대 관측 10.5%,
+  유지 24h NIV 17% 대 관측 0.15%).
+그래서 두 변수를 합친 6상태(0..4 support_state, 5 사망)를 시간별 범주 분포로 직접 낸다.
+
+    p(S_1..S_24 | H, a) = Π_h p(S_h | S_<h, H, a)
+
+- 사망(5)은 흡수 상태다. 직전이 사망이면 다음도 사망으로 고정한다(4.4의 사망 단조가 구조로 성립).
+- S_0은 침습 환기(4)다(코호트 정의, anchor와 같다).
+- 모르는 시각(퇴실 뒤 등, -1)은 손실에서 빼고, 다음 시각의 입력으로는 "모름" 토큰을 넣는다.
+- 연속 변수 흐름은 PathConditioner로 경로를 조건으로 받는다: p(Y_연속 | S, H, a).
+  학습은 관측 경로(teacher forcing), 생성은 사슬에서 뽑은 경로다.
+"""
+
+from __future__ import annotations
+
+import torch
+import torch.nn.functional as F
+from torch import nn
+
+from .encoder import ProFITiConfig, TimeEncoding, _safe_padding_mask
+
+N_HOURS = 24
+N_STATES = 6  # 0..4 support_state, 5 사망
+DEAD = 5
+UNKNOWN = 6  # 입력 전용
+START = 4  # t₀ 직전 상태
+
+
+def hour_index(t: torch.Tensor) -> torch.Tensor:
+    """질의 시각 t(h) → 경로 위치(0..23). (h−1, h]의 상태는 h시 상태로 본다(4.4의 ⌈t⌉ 규칙)."""
+    return (torch.ceil(t).clamp(1, N_HOURS) - 1).long()
+
+
+def carry_alive(path: torch.Tensor) -> torch.Tensor:
+    """사망 뒤 시각의 support_state 자리에 마지막 생존 상태를 채운다(사후 처리에서 어차피 지운다)."""
+    out = path.clone()
+    carry = torch.full_like(path[:, 0], START)
+    for h in range(path.shape[1]):
+        alive = (path[:, h] >= 0) & (path[:, h] != DEAD)
+        carry = torch.where(alive, path[:, h], carry)
+        out[:, h] = carry
+    return out
+
+
+class CrossBlock(nn.Module):
+    """pre-norm cross-attention + feed-forward. 질의끼리의 self-attention은 없다(긴 질의 집합의 메모리)."""
+
+    def __init__(self, d: int, n_heads: int, dim_ff: int, dropout: float):
+        super().__init__()
+        self.n1 = nn.LayerNorm(d)
+        self.attn = nn.MultiheadAttention(d, n_heads, dropout=dropout, batch_first=True)
+        self.n2 = nn.LayerNorm(d)
+        self.ff = nn.Sequential(nn.Linear(d, dim_ff), nn.GELU(), nn.Dropout(dropout), nn.Linear(dim_ff, d))
+        self.drop = nn.Dropout(dropout)
+
+    def forward(self, x, mem, mem_valid):
+        a, _ = self.attn(self.n1(x), mem, mem, key_padding_mask=_safe_padding_mask(mem_valid), need_weights=False)
+        x = x + self.drop(a)
+        return x + self.drop(self.ff(self.n2(x)))
+
+
+class StatePathModel(nn.Module):
+    def __init__(self, cfg: ProFITiConfig):
+        super().__init__()
+        d = cfg.d_model
+        self.time_enc = TimeEncoding(d, cfg.horizon_hours)
+        self.ctx = CrossBlock(d, cfg.n_heads, cfg.dim_ff, cfg.dropout)
+        self.prev_emb = nn.Embedding(N_STATES + 1, d)
+        layer = nn.TransformerEncoderLayer(d, cfg.n_heads, cfg.dim_ff, cfg.dropout, batch_first=True, norm_first=True)
+        self.chain = nn.TransformerEncoder(layer, cfg.n_path_layers, enable_nested_tensor=False)
+        self.head = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, N_STATES))
+        self.register_buffer("hours", torch.arange(1, N_HOURS + 1, dtype=torch.float32), persistent=False)
+        self.register_buffer("causal", torch.triu(torch.ones(N_HOURS, N_HOURS, dtype=torch.bool), 1), persistent=False)
+
+    def context(self, memory: torch.Tensor, memory_valid: torch.Tensor) -> torch.Tensor:
+        """시각별 문맥 [B, 24, d]. 경로와 무관하므로 사례당 한 번 계산한다."""
+        q = self.time_enc(self.hours).unsqueeze(0).expand(memory.shape[0], -1, -1)
+        return self.ctx(q, memory, memory_valid)
+
+    @staticmethod
+    def previous(path: torch.Tensor) -> torch.Tensor:
+        """시각 h의 입력 = S_{h−1}. 첫 시각은 START, 모르는 칸은 UNKNOWN."""
+        prev = torch.cat([torch.full_like(path[:, :1], START), path[:, :-1]], dim=1)
+        return torch.where(prev < 0, torch.full_like(prev, UNKNOWN), prev)
+
+    def logits(self, ctx: torch.Tensor, prev: torch.Tensor) -> torch.Tensor:
+        """[N, L, 6]. ctx [N, L, d], prev [N, L]. L ≤ 24(앞에서부터)."""
+        L = prev.shape[1]
+        x = self.chain(ctx[:, :L] + self.prev_emb(prev), mask=self.causal[:L, :L])
+        lg = self.head(x)
+        forced = torch.full_like(lg, -1e9)
+        forced[..., DEAD] = 0.0
+        return torch.where((prev == DEAD).unsqueeze(-1), forced, lg)  # 사망은 흡수 상태
+
+    def log_prob(self, ctx: torch.Tensor, path: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """사례별 Σ log p(S_h | S_<h) [B]와 손실에 들어간 시각 수 [B](모르는 칸, 사망 뒤 고정 칸 제외)."""
+        prev = self.previous(path)
+        lp = F.log_softmax(self.logits(ctx, prev), dim=-1)
+        ll = lp.gather(-1, path.clamp(min=0).unsqueeze(-1)).squeeze(-1)
+        free = (path >= 0) & (prev != DEAD)
+        return torch.where(free, ll, torch.zeros_like(ll)).sum(-1), free.sum(-1)
+
+    @torch.no_grad()
+    def sample(self, ctx: torch.Tensor, u: torch.Tensor) -> torch.Tensor:
+        """경로 [N, 24]. u [N, 24]는 균일 난수(역CDF 추출, 장치와 무관하게 재현된다)."""
+        N = ctx.shape[0]
+        prev = torch.full((N, N_HOURS), UNKNOWN, dtype=torch.long, device=ctx.device)
+        prev[:, 0] = START
+        path = torch.empty((N, N_HOURS), dtype=torch.long, device=ctx.device)
+        for h in range(N_HOURS):
+            p = torch.softmax(self.logits(ctx, prev[:, : h + 1])[:, h], dim=-1)
+            s = (torch.cumsum(p, -1) < u[:, h : h + 1]).sum(-1).clamp(max=N_STATES - 1)
+            path[:, h] = s
+            if h + 1 < N_HOURS:
+                prev[:, h + 1] = s
+        return path
+
+    def probs(self, ctx: torch.Tensor, path: torch.Tensor) -> torch.Tensor:
+        """주어진 경로에서 시각별 다음 상태 분포 [N, 24, 6](점검용)."""
+        return torch.softmax(self.logits(ctx, self.previous(path)), dim=-1)
+
+
+class PathConditioner(nn.Module):
+    """흐름 조건 h에 상태 경로를 넣는다. 질의 시각의 상태 임베딩 + 경로 토큰(24개)에 cross-attention."""
+
+    def __init__(self, cfg: ProFITiConfig):
+        super().__init__()
+        d = cfg.d_model
+        self.cur = nn.Embedding(N_STATES + 1, d)
+        self.tok = nn.Embedding(N_STATES + 1, d)
+        self.time_enc = TimeEncoding(d, cfg.horizon_hours)
+        self.block = CrossBlock(d, cfg.n_heads, cfg.dim_ff, cfg.dropout)
+        self.norm = nn.LayerNorm(d)
+        self.register_buffer("hours", torch.arange(1, N_HOURS + 1, dtype=torch.float32), persistent=False)
+
+    def forward(self, h: torch.Tensor, time: torch.Tensor, path: torch.Tensor) -> torch.Tensor:
+        """h [N, Q, d], time [N, Q], path [N, 24](-1 = 모름) → [N, Q, d]."""
+        p = torch.where(path < 0, torch.full_like(path, UNKNOWN), path)
+        x = h + self.cur(p.gather(1, hour_index(time)))
+        tok = self.tok(p) + self.time_enc(self.hours)
+        return self.norm(self.block(x, tok, path >= 0))

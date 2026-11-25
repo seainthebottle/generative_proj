@@ -23,6 +23,8 @@ class CaseExample:
       학습·평가에서는 query_value에 실제 관측값이 들어 있고, 생성에서는 무시된다.
     - strategy: 관찰된 전략(0 발관, 1 유지). 전략 조건 모델에서만 쓴다. 모르면 -1.
     - group_id: 환자 단위 분할·집계용 ID. 모델 입력에는 쓰지 않는다.
+    - state_path: 1..24시간의 상태 경로 [24](0..4 support_state, 5 사망, -1 모름). 이산 상태 사슬
+      (ProFITiConfig.discrete_states)의 학습 목표이며, 생성에서는 무시된다. 없으면 None.
     """
 
     hist_var: np.ndarray
@@ -36,6 +38,7 @@ class CaseExample:
     query_value: np.ndarray
     strategy: int = -1
     group_id: int = -1
+    state_path: np.ndarray | None = None
 
 
 @dataclass
@@ -53,6 +56,7 @@ class ForecastBatch:
     query_mask: torch.Tensor  # [B, Q] bool, True = 실제 질의
     strategy: torch.Tensor  # [B] long, -1 = 미지정
     group_id: torch.Tensor = field(default_factory=lambda: torch.empty(0, dtype=torch.long))
+    state_path: torch.Tensor = field(default_factory=lambda: torch.empty(0, 24, dtype=torch.long))  # [B, 24], -1 = 모름
 
     def to(self, device: torch.device | str) -> "ForecastBatch":
         return ForecastBatch(**{f.name: getattr(self, f.name).to(device) for f in fields(self)})
@@ -116,6 +120,12 @@ def collate_examples(
     for i, f in enumerate(h_feat):
         hist_feat[i, : len(f)] = f
 
+    paths = [ex.state_path for ex in examples]
+    if any(p is not None for p in paths):
+        state_path = np.stack([np.full(24, -1) if p is None else np.asarray(p) for p in paths]).astype(np.int64)
+    else:
+        state_path = np.full((len(examples), 24), -1, dtype=np.int64)
+
     q_len = np.array([len(t) for t in q_time])
     h_len = np.array([len(v) for v in h_var])
 
@@ -133,4 +143,5 @@ def collate_examples(
         query_mask=torch.from_numpy(np.arange(Q)[None, :] < q_len[:, None]),
         strategy=torch.tensor([ex.strategy for ex in examples], dtype=torch.long),
         group_id=torch.tensor([ex.group_id for ex in examples], dtype=torch.long),
+        state_path=torch.from_numpy(state_path),
     )
