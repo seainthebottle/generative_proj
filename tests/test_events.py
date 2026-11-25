@@ -84,6 +84,10 @@ def test_respiratory_failure_criteria():
     # 둘 이상(민감도 분석): 두 번째 기준의 시각
     both = ev(ss=ss, extra=[(8.2, "ph", 7.30), (8.2, "paco2", 50), (3.5, "rr", 40), (4.5, "rr", 38)])
     assert both["respiratory_failure"] == 5 and both["respiratory_failure_2plus"] == pytest.approx(8.2)
+    # 기준별 분해
+    assert both["rf_tachypnea"] == 5 and both["rf_hypercapnic"] == pytest.approx(8.2)
+    assert np.isinf(both["rf_hypoxemic_spo2"]) and np.isinf(both["rf_hypoxemic_pao2"])
+    assert ev(ss=ss, extra=[(6.5, "pao2", 55), (6.4, "fio2", 0.6)])["rf_hypoxemic_pao2"] == 6.5
 
 
 def test_death_event_and_observed_outcome_censoring():

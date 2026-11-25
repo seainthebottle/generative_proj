@@ -116,7 +116,7 @@ def test_evaluate_scoring_pipeline_end_to_end():
             rows.append(met)
             ev_rows += evr
             hss.append(hs)
-    assert rows and len(ev_rows) == len(rows) * len(EVENTS)
+    assert rows and len(ev_rows) == len(rows) * (len(EVENTS) + 4)  # + respiratory_failure 기준별 분해
     for r in ev_rows:
         assert np.isnan(r["p"]) or 0 <= r["p"] <= 1
         if r["event"] in ("reintubation", "rescue_ventilation") and r["action"] == 1:
@@ -193,10 +193,11 @@ def test_grid_only_scoring(discrete):
     per_ex, _ = s.sample(grids, [e.strategy for e in orig], n=10, seed=0)
     items = []
     for e, x, smp in zip(orig, grids, per_ex):
-        ev_rows, hs = score_grid_case(e, x, smp, fs)
+        met, ev_rows, hs = score_grid_case(e, x, smp, fs)
         if hs is None:
             continue
-        assert len(ev_rows) == len(EVENTS)
+        assert len(ev_rows) == len(EVENTS) + 4
+        assert len(met) == len(e.query_time) and np.isfinite(met.crps).all()
         assert hs["st_pred"].shape == (24, 6) and np.allclose(hs["st_pred"].sum(1), 1)
         items.append(hs)
     assert items

@@ -30,6 +30,8 @@ import pandas as pd
 
 HOURS = 24
 EVENTS = ("death", "reintubation", "rescue_ventilation", "respiratory_failure", "respiratory_failure_2plus")
+# respiratory_failure의 기준별 분해(진단용). 어느 기준이 판정을 만드는지 본다.
+RF_CRITERIA = ("rf_hypercapnic", "rf_hypoxemic_spo2", "rf_hypoxemic_pao2", "rf_tachypnea")
 EXTUBATION_ONLY = ("reintubation", "rescue_ventilation")
 MIN_CELL = 10
 
@@ -130,6 +132,7 @@ def detect_events(times, names, values, strategy: int) -> dict[str, np.ndarray]:
         hit = (v[:, j] < 7.35) & (v[:, same[0]] > 45)
         t_hyper = np.where(hit & np.isinf(t_hyper), times[j], t_hyper)
 
+    out.update(rf_hypercapnic=t_hyper, rf_hypoxemic_spo2=t_hypox_spo2, rf_hypoxemic_pao2=t_pao2, rf_tachypnea=t_tachy)
     crit = np.stack([t_hyper, np.minimum(t_hypox_spo2, t_pao2), t_tachy], axis=1)  # [n, 3]
     out["respiratory_failure"] = crit.min(axis=1)
     srt = np.sort(crit, axis=1)
@@ -153,7 +156,7 @@ def follow_up_hours(times, names) -> dict[str, float]:
     last = lambda var: float(times[names == var].max()) if (names == var).any() else 0.0  # noqa: E731
     ss_f = last("support_state")
     return {"death": last("death"), "reintubation": ss_f, "rescue_ventilation": ss_f,
-            "respiratory_failure": ss_f, "respiratory_failure_2plus": ss_f}
+            "respiratory_failure": ss_f, "respiratory_failure_2plus": ss_f, **{c: ss_f for c in RF_CRITERIA}}
 
 
 def summarize_events(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:

@@ -38,7 +38,7 @@ import pandas as pd
 from ventflow.config import seed_everything, select_device
 from ventflow.config.settings import PROJECT_ROOT
 from ventflow.evaluation.events import (
-    EVENTS, HOURS, detect_events, follow_up_hours, hourly, observed_outcome, postprocess, summarize_events,
+    EVENTS, HOURS, RF_CRITERIA, detect_events, follow_up_hours, hourly, observed_outcome, postprocess, summarize_events,
 )
 
 N_STATES = 5
@@ -98,7 +98,7 @@ def _events_states(ex, g: dict, o: dict) -> tuple[list[dict], dict]:
     ev_obs = detect_events(o["t"], o["names"], obs_pp, ex.strategy)
     follow = follow_up_hours(o["t"], o["names"])
     ev_rows = []
-    for e in EVENTS:
+    for e in EVENTS + RF_CRITERIA:
         gt = ev_gen[e]
         p_e = float(np.mean(gt <= HOURS)) if not np.isnan(gt).all() else np.nan
         ev_rows.append({"subject_id": ex.group_id, "action": ex.strategy, "event": e, "p": p_e,
@@ -141,12 +141,28 @@ def score_case(ex, ext, samples: np.ndarray, fs) -> tuple[pd.DataFrame | None, l
     return met_df, ev_rows, hs
 
 
-def score_grid_case(ex, grid, samples: np.ndarray, fs) -> tuple[list[dict], dict | None]:
-    """격자 전용 채점: grid_example(ex)로 생성한 표본으로 event와 시간별 상태만 채점한다(연속 지표 없음)."""
+def grid_index(ex, n_out_vars: int) -> np.ndarray:
+    """실제 질의 (t, 변수) → grid_example 안의 위치. (h−1, h]의 측정은 h시 격자 값과 비교한다(⌈t⌉)."""
+    h = np.clip(np.ceil(ex.query_time.astype(float) - 1e-6), 1, HOURS).astype(int)
+    return (h - 1) * n_out_vars + ex.query_var
+
+
+def score_grid_case(ex, grid, samples: np.ndarray, fs) -> tuple[pd.DataFrame | None, list[dict], dict | None]:
+    """격자 전용 채점: grid_example(ex)로 생성한 표본으로 채점한다.
+
+    event·상태는 score_case와 같다. 1차 지표는 실제 측정값을 그 시각이 속한 시간(⌈t⌉시)의 격자 생성값과
+    비교한다. 실제 질의로 생성한 점수와 차이가 크면, 흐름이 질의 패턴에 기대고 있다는 뜻이다(격자로 생성하는
+    검토 화면의 연속 경로도 같은 영향을 받는다). 측정 시각과 격자 시각이 최대 1시간 다르다.
+    """
     g = _generated(grid, samples, fs)
     if g is None:
-        return [], None
-    return _events_states(ex, g, _observed(ex, fs))
+        return None, [], None
+    o = _observed(ex, fs)
+    ev_rows, hs = _events_states(ex, g, o)
+    met = query_metrics(g["keep"][:, grid_index(ex, len(fs.out_vars))], o["raw"], o["last"])
+    met_df = pd.DataFrame({"subject_id": ex.group_id, "action": ex.strategy, "var": o["names"],
+                           "time": ex.query_time, **met})
+    return met_df, ev_rows, hs
 
 
 def state_brier(pred: np.ndarray, obs: np.ndarray) -> np.ndarray:
@@ -328,8 +344,7 @@ def main(argv=None) -> int:
             if not in_scope[s + b]:
                 continue
             if args.grid:
-                ev_rows, hs = score_grid_case(ex, chunk[b], per_ex[b], fs)
-                met_df = None
+                met_df, ev_rows, hs = score_grid_case(ex, chunk[b], per_ex[b], fs)
             else:
                 met_df, ev_rows, hs = score_case(ex, chunk[b], per_ex[b], fs)
             if hs is not None:  # 표본이 하나도 없으면 실패 사례(진단에 기록)
@@ -342,15 +357,15 @@ def main(argv=None) -> int:
     suffix += f"_pos{args.positivity_min:g}" if args.positivity_min is not None else ""
     suffix += "_grid" if args.grid else ""
     if args.grid:
-        print("격자 전용 채점: 실제 관측 질의 없이 1시간 격자 × 모든 출력 변수로 생성(event·상태만, 연속 지표 없음)")
-    else:
-        df = pd.concat(rows, ignore_index=True)
-        # 관찰된 전략별(7장: 실제 관측된 전략에서 채점)과 전체
-        parts = [summarize(df).assign(action="all")]
-        for a, name in ((0, "extubation"), (1, "maintain")):
-            parts.append(summarize(df[df.action == a]).assign(action=name))
-        table = pd.concat(parts, ignore_index=True)
-        table.to_csv(run / f"heldout_forecast_{args.split}{suffix}.csv", index=False)
+        print("격자 전용 채점: 실제 관측 질의 없이 1시간 격자 × 모든 출력 변수로 생성. "
+              "1차 지표는 실제 측정값 대 ⌈t⌉시 격자 생성값")
+    df = pd.concat(rows, ignore_index=True)
+    # 관찰된 전략별(7장: 실제 관측된 전략에서 채점)과 전체
+    parts = [summarize(df).assign(action="all")]
+    for a, name in ((0, "extubation"), (1, "maintain")):
+        parts.append(summarize(df[df.action == a]).assign(action=name))
+    table = pd.concat(parts, ignore_index=True)
+    table.to_csv(run / f"heldout_forecast_{args.split}{suffix}.csv", index=False)
     hs_df = summarize_hourly_states(hourly_items)
     hs_df.to_csv(run / f"heldout_hourly_states_{args.split}{suffix}.csv", index=False)
     with pd.option_context("display.width", 220):
@@ -372,6 +387,7 @@ def main(argv=None) -> int:
     with pd.option_context("display.width", 200):
         print("24시간 event(관찰된 전략별, 환자 평균): 예측 확률, 관측 발생률, Brier(발생률 기준선), censoring 비율")
         print("  유지 경로의 respiratory_failure는 '환기 보조 아래 악화'라 발관 경로와 의미가 다르다(4.4)")
+        print("  rf_*는 respiratory_failure의 기준별 분해(고탄산성, 저산소성 SpO₂·PaO₂, 빈호흡): 어느 기준이 판정을 만드는지")
         cols = [c for c in ("action", "event", "patients", "predicted", "observed_rate", "brier", "brier_base", "censored_frac")
                 if c in ev_sum]
         print(ev_sum[cols].to_string(index=False))
@@ -409,11 +425,10 @@ def main(argv=None) -> int:
         agg.index = agg.index.map({0: "발관", 1: "유지"})
         print("guidance 진단(관찰된 전략별): 버린 비율 평균, ESS/M 중앙값, 신뢰 낮음·positivity 표시 비율, 실패 사례 수")
         print(agg.round(3).to_string())
-    if not args.grid:
-        with pd.option_context("display.max_rows", 200, "display.width", 200):
-            piv = table.pivot_table(index="var", columns=["action", "band"], values="crps_vs_lv", aggfunc="first")
-            print("CRPS / 마지막 값 유지 MAE (1보다 작으면 기준선보다 좋음)")
-            print(piv.round(3).to_string())
+    with pd.option_context("display.max_rows", 200, "display.width", 200):
+        piv = table.pivot_table(index="var", columns=["action", "band"], values="crps_vs_lv", aggfunc="first")
+        print("CRPS / 마지막 값 유지 MAE (1보다 작으면 기준선보다 좋음)")
+        print(piv.round(3).to_string())
     print(f"저장: {run} (파일 이름 접미사 '{args.split}{suffix}')")
     return 0
 
