@@ -11,7 +11,8 @@
 
 산출: outputs/<run>/heldout_forecast_<split>.csv (변수 × 시간대 환자 평균 지표),
 heldout_events_<split>.csv·heldout_events_calibration_<split>.csv (24시간 event 확률, 관측 발생률, Brier, 보정 구간),
-heldout_hourly_states_<split>.csv (시간별 support_state 상태 비율과 death 비율: 예측 대 관측, 7장 상태 지표).
+heldout_hourly_states_<split>.csv (시간별 support_state 상태 비율과 death 비율: 예측 대 관측, 7장 상태 지표),
+heldout_state_brier_<split>.csv (시간별 6상태 범주 Brier와 관측 비율 기준선, 시간대별 환자 평균).
 생성 질의에는 support_state·death의 1시간 격자(+1…+24h)를 더해 4.4의 사후 제약(사망 단조, 실내 공기 FiO₂ 0.21)과
 event 판정에 쓴다. 1차 지표는 원래 질의에서만 채점하며, 사망 뒤 값 지우기는 event 판정에만 적용한다.
 guidance면 outputs/<classifier>/에 같은 표와 guidance_diagnostics_<split>.csv(사례별 p(발관|H), 버린 비율, ESS,
@@ -22,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -34,6 +36,8 @@ from ventflow.evaluation.events import (
 )
 
 N_STATES = 5
+N_STATES6 = 6  # 0..4 support_state, 5 사망
+STATE_BANDS = [("0-1h", 0, 1), ("0-6h", 0, 6), ("6-12h", 6, 12), ("12-24h", 12, 24)]  # 시각 h ∈ (lo, hi]
 from ventflow.evaluation.forecast import query_metrics, summarize
 from ventflow.guidance.grid import ensure_queries
 from ventflow.features.dataset import CaseAssembler, FeatureSpace, build_target_obs, sample_cases
@@ -84,8 +88,16 @@ def score_case(ex, ext, samples: np.ndarray, fs) -> tuple[pd.DataFrame | None, l
                            "time": ex.query_time, **met})
     # 시간별 상태: 예측(표본 비율) 대 관측. death는 단조 적용 전(모델이 낸 그대로)·후를 함께 본다
     ss = np.rint(hourly(t_ext, names_ext, pp_keep, "support_state")[:, 1:])  # [n, 24]
+    dead = hourly(t_ext, names_ext, pp_keep, "death")[:, 1:] == 1  # [n, 24], 단조 적용 후
+    st = np.where(dead, 5, ss)  # 6상태: 사망이면 5
+    ss_obs = hourly(obs_t, obs_n, raw_y[None, :], "support_state")[0, 1:]
+    d_obs = hourly(obs_t, obs_n, raw_y[None, :], "death")[0, 1:]
     hourly_states = {
+        "subject_id": int(ex.group_id),
         "action": int(ex.strategy),
+        "st_pred": np.stack([(st == k).mean(0) for k in range(N_STATES6)], axis=1),  # [24, 6]
+        # 관측 6상태: 사망이면 5, 아니면 support_state. 둘 다 모르면(퇴실 뒤 등) NaN
+        "st_obs": np.where(d_obs == 1, 5.0, ss_obs),
         "ss_pred": np.stack([(ss == k).mean(0) for k in range(N_STATES)], axis=1),  # [24, K]
         "ss_obs": hourly(obs_t, obs_n, raw_y[None, :], "support_state")[0, 1:],  # [24], 모르면 NaN
         "death_raw": np.clip(np.rint(hourly(t_ext, names_ext, raw_all, "death")[:, 1:]), 0, 1).mean(0),
@@ -93,6 +105,56 @@ def score_case(ex, ext, samples: np.ndarray, fs) -> tuple[pd.DataFrame | None, l
         "death_obs": hourly(obs_t, obs_n, raw_y[None, :], "death")[0, 1:],
     }
     return met_df, ev_rows, hourly_states
+
+
+def state_brier(pred: np.ndarray, obs: np.ndarray) -> np.ndarray:
+    """범주 Brier Σ_k (p_k − 1{obs = k})². pred [..., K], obs [...](NaN이면 NaN). 0(완벽) ~ 2."""
+    k = np.arange(pred.shape[-1])
+    onehot = (obs[..., None] == k).astype(float)
+    b = np.square(pred - onehot).sum(-1)
+    return np.where(np.isfinite(obs), b, np.nan)
+
+
+def summarize_state_brier(items: list[dict], min_cell: int = 10) -> pd.DataFrame:
+    """관찰된 전략 × 시간대별 6상태 범주 Brier(환자 평균)와 기준선.
+
+    상태 번호 사이 거리를 쓰지 않는다(CRPS는 0과 4 사이 중간값(2·3)을 내면 손해가 작아, 실제로 드문 NIV를
+    섞어 낸 예측이 점수에서 유리하다). 기준선은 같은 분할·전략·시각의 관측 상태 비율을 모든 사례에 똑같이
+    내는 예측이다(그 분할 자체에서 구하므로 기준선에 약간 유리하다). skill = 1 − brier / brier_base.
+    """
+    rows = []
+    for a, name in ((0, "extubation"), (1, "maintain")):
+        it = [x for x in items if x["action"] == a]
+        if not it:
+            continue
+        pred = np.stack([x["st_pred"] for x in it])  # [N, 24, 6]
+        obs = np.stack([x["st_obs"] for x in it])  # [N, 24]
+        subj = np.array([x["subject_id"] for x in it])
+        known = np.isfinite(obs)
+        clim = np.stack([[(obs[known[:, h], h] == k).mean() if known[:, h].any() else np.nan
+                          for k in range(N_STATES6)] for h in range(HOURS)])  # [24, 6]
+        b_model = state_brier(pred, obs)
+        b_base = state_brier(np.broadcast_to(clim, pred.shape), obs)
+        hours = np.arange(1, HOURS + 1)
+        for band, lo, hi in STATE_BANDS:
+            hm = (hours > lo) & (hours <= hi)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)  # 관측을 모르는 시간대만 있는 사례(아래에서 뺀다)
+                per_case = pd.DataFrame({"subject_id": subj,
+                                         "brier": np.nanmean(b_model[:, hm], axis=1),
+                                         "brier_base": np.nanmean(b_base[:, hm], axis=1),
+                                         "n": known[:, hm].sum(1)})
+            per_case = per_case[per_case.n > 0]
+            n_pt = per_case.subject_id.nunique()
+            if n_pt < min_cell:
+                rows.append({"action": name, "band": band, "patients": f"<{min_cell}", "case_hours": None,
+                             "brier": None, "brier_base": None, "skill": None})
+                continue
+            pm = per_case.groupby("subject_id")[["brier", "brier_base"]].mean().mean()
+            rows.append({"action": name, "band": band, "patients": int(n_pt), "case_hours": int(per_case.n.sum()),
+                         "brier": round(float(pm.brier), 4), "brier_base": round(float(pm.brier_base), 4),
+                         "skill": round(float(1 - pm.brier / pm.brier_base), 4) if pm.brier_base > 0 else None})
+    return pd.DataFrame(rows)
 
 
 def summarize_hourly_states(items: list[dict], min_cell: int = 10) -> pd.DataFrame:
@@ -242,6 +304,12 @@ def main(argv=None) -> int:
         show = [c for c in ["action", "hour"] + [f"ss{k}_{w}" for k in range(N_STATES) for w in ("pred", "obs")]
                 + ["death_pred_raw", "death_pred", "death_obs"] if c in hs_df]
         print(hs_df[hs_df.hour.isin([1, 3, 6, 12, 24])][show].to_string(index=False))
+    sb_df = summarize_state_brier(hourly_items)
+    sb_df.to_csv(run / f"heldout_state_brier_{args.split}{suffix}.csv", index=False)
+    with pd.option_context("display.width", 200):
+        print("6상태(0..4 support_state, 5 사망) 범주 Brier, 환자 평균: 낮을수록 좋음(0~2). "
+              "brier_base = 관측 상태 비율 예측, skill = 1 − brier/brier_base")
+        print(sb_df.to_string(index=False))
     ev_df = pd.DataFrame(event_rows)
     ev_sum, ev_cal = summarize_events(ev_df.assign(action=ev_df.action.map({0: "extubation", 1: "maintain"})))
     ev_sum.to_csv(run / f"heldout_events_{args.split}{suffix}.csv", index=False)

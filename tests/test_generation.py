@@ -128,6 +128,14 @@ def test_evaluate_scoring_pipeline_end_to_end():
 
     t = summarize_hourly_states(hss, min_cell=1)
     assert set(t.action) <= {"extubation", "maintain"} and t.hour.between(1, 24).all()
+    from ventflow.evaluate import summarize_state_brier
+
+    for hs in hss:
+        assert hs["st_pred"].shape == (24, 6) and np.allclose(hs["st_pred"].sum(1), 1)
+    sb = summarize_state_brier(hss, min_cell=1)
+    assert len(sb) == 8  # 전략 2 × 시간대 4(합성 사례는 관측 상태가 없어 값은 숨겨진다)
+    ok = sb[sb.brier.notna()]
+    assert ok.brier.between(0, 2).all() and ok.brier_base.between(0, 2).all()
 
 
 def test_discrete_state_model_through_filter_and_scoring():
