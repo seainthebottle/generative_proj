@@ -3,8 +3,13 @@
     python -m ventflow.review.export --runs profiti_row profiti_strategy
     python -m ventflow.review.export --runs profiti_row --split val --n-cases 80 --samples 200
     python -m ventflow.review.export --runs profiti_strategy --propensity propensity   # 사례별 p(발관|H)와 positivity 표시
+    python -m ventflow.review.export --runs strategy_v2 strategy_v4 --subjects 10001234 10005678   # 지정한 환자
 
-- 사례: 분할 안에서 환자당 하나, 발관·유지 반반(seed 고정).
+- 사례: 분할 안에서 환자당 하나, 발관·유지 반반(seed 고정). --subjects를 주면 그 환자들의 사례(발관 사례 전부 +
+  유지 사례 seed로 하나, 환자당 최대 --max-per-subject개)를 분할과 무관하게 쓴다. 화면에는 subject_id 대신
+  지정한 순서의 번호(P1, P2, …)만 넣는다. 학습 분할 환자는 모델이 본 자료이므로 화면에 표시한다.
+- 사례·조건마다 24시간 event 확률(사망, 재삽관, 구조 환기, 호흡부전; 격자 채점과 같은 판정, ABG 기준은
+  --abg-every 간격)과 그 사례의 실제 결과(관찰된 전략에서)를 함께 넣는다.
 - 모델·조건마다 1시간 격자(1..24h) × 출력 변수 질의를 생성해 10·50·90% 분위수, 예시 경로,
   support_state 상태 분포, 시간별 사망 확률로 요약한다.
 - 결과는 자료를 내장한 단일 HTML 파일이다. 외부 라이브러리·네트워크 요청이 없다.
@@ -100,6 +105,24 @@ def postprocess_grid(samples: np.ndarray, times: np.ndarray, variables: Sequence
     return np.transpose(out.reshape(n, V, T), (0, 2, 1))
 
 
+def select_subjects(cases, subjects: Sequence[int], max_per: int, rng: np.random.Generator) -> tuple[np.ndarray, list[str]]:
+    """지정한 환자들의 사례 위치와 화면 이름(P{환자 순서}-{사례 번호}). 발관 사례 전부 + 유지 사례 하나, 환자당 최대 max_per개."""
+    pos, names = [], []
+    subj = cases.subject_id.to_numpy()
+    act = cases.action.to_numpy()
+    for j, s in enumerate(subjects, start=1):
+        mine = np.flatnonzero(subj == s)
+        if not len(mine):
+            continue
+        ext = mine[act[mine] == 0]
+        mnt = mine[act[mine] == 1]
+        pick = list(ext) + ([int(rng.choice(mnt))] if len(mnt) else [])
+        for k, p in enumerate(pick[:max_per], start=1):
+            pos.append(int(p))
+            names.append(f"P{j}-{k}")
+    return np.asarray(pos, dtype=int), names
+
+
 def select_cases(cases, split: str, n_cases: int, rng: np.random.Generator) -> np.ndarray:
     """분할 안에서 환자당 사례 하나, 발관·유지 반반. cases의 위치 배열(표시 순서)."""
     pos = np.flatnonzero((cases.split == split).to_numpy())
@@ -115,10 +138,64 @@ def select_cases(cases, split: str, n_cases: int, rng: np.random.Generator) -> n
     return allp[rng.permutation(len(allp))]
 
 
+REVIEW_EVENTS = ("death", "reintubation", "rescue_ventilation", "respiratory_failure")
+
+
+def _flat(samples: np.ndarray, times: np.ndarray, variables: Sequence[str]):
+    n, T, V = samples.shape
+    names = np.repeat(np.asarray(variables), T)
+    tt = np.tile(np.asarray(times, float), V)
+    return tt, names, np.transpose(samples, (0, 2, 1)).reshape(n, V * T)
+
+
+def grid_events(samples: np.ndarray, times: np.ndarray, variables: Sequence[str], strategy: int,
+                abg_every: float | None) -> dict:
+    """사후 처리한 격자 표본 [n, T, V](원래 단위) → event별 24시간 발생 확률(정의되지 않으면 None)."""
+    from ventflow.evaluation.events import HOURS, abg_schedule, detect_events
+
+    tt, names, flat = _flat(samples, times, variables)
+    flat = flat[np.isfinite(flat).any(axis=1)]
+    if not len(flat):
+        return {}
+    ev = detect_events(tt, names, flat, strategy, abg_schedule(abg_every) if abg_every else None)
+    out = {}
+    for e in REVIEW_EVENTS:
+        g = ev[e]
+        out[e] = None if np.isnan(g).all() else round(float(np.mean(g <= HOURS)), 3)
+    return out
+
+
+def observed_events(d: dict, variables: Sequence[str]) -> dict:
+    """사례의 실제 관측(표시 자료)으로 같은 판정. 1 발생, 0 없음, None 모름(24시간 전 추적 종료) 또는 해당 없음."""
+    from ventflow.evaluation.events import detect_events, follow_up_hours, observed_outcome, postprocess
+
+    t, n, v = [], [], []
+    for var, (ts, vs) in d["actual"].items():
+        if var in ("support_state", "death"):
+            continue
+        t += list(ts); n += [var] * len(ts); v += list(vs)
+    for var, arr in (("support_state", d["actual_support"]), ("death", d["actual_death"])):
+        for h in range(1, len(arr)):
+            if arr[h] is not None:
+                t.append(float(h)); n.append(var); v.append(float(arr[h]))
+    t, n = np.asarray(t, float), np.asarray(n)
+    pp, _ = postprocess(t, n, np.asarray(v, float)[None, :], clear_after_death=True)
+    ev = detect_events(t, n, pp, d["observed"])
+    follow = follow_up_hours(t, n)
+    out = {}
+    for e in REVIEW_EVENTS:
+        o = observed_outcome(float(ev[e][0]), follow[e])
+        out[e] = None if np.isnan(o) else int(o)
+    return out
+
+
 def build_payload(forecasters: Sequence[Forecaster], displays: list[dict], sample_fn, grid: QueryGrid,
-                  n_samples: int, n_paths: int, meta: dict) -> dict:
+                  n_samples: int, n_paths: int, meta: dict, abg_every: float | None = 6.0) -> dict:
     """sample_fn(forecaster, condition) → [B, n, T, V]. 실제 자료 없이도 시험할 수 있게 분리한다."""
-    series, per_case = [], [dict(d, id=f"C{i + 1:03d}", forecasts={}) for i, d in enumerate(displays)]
+    series, per_case = [], [dict(d, id=d.get("id") or f"C{i + 1:03d}", forecasts={}, events={})
+                            for i, d in enumerate(displays)]
+    for case in per_case:
+        case["observed_events"] = observed_events(case, grid.variables)
     for f in forecasters:
         for cond in f.conditions:
             sid = f"{f.name}:{cond.key}"
@@ -130,8 +207,10 @@ def build_payload(forecasters: Sequence[Forecaster], displays: list[dict], sampl
             samp = sample_fn(f, cond)
             diags = (diag_store or {}).get(cond.key) or []
             for b, case in enumerate(per_case):
-                case["forecasts"][sid] = summarize(postprocess_grid(samp[b], grid.times, grid.variables),
-                                                   grid.variables, n_paths)
+                pp = postprocess_grid(samp[b], grid.times, grid.variables)
+                case["forecasts"][sid] = summarize(pp, grid.variables, n_paths)
+                strat = cond.strategy if cond.strategy is not None else case["observed"]
+                case["events"][sid] = grid_events(pp, grid.times, grid.variables, strat, abg_every)
                 if b < len(diags):
                     keep = ("discard_frac", "n_kept", "failed", "ess_frac", "low_ess")
                     # 전략 없는 모델의 discard_frac처럼 해당 없는 값(NaN)은 null로 둔다(JSON은 NaN을 못 담는다)
@@ -145,7 +224,7 @@ def build_payload(forecasters: Sequence[Forecaster], displays: list[dict], sampl
                   for v in grid.variables if v not in known]
     return {
         "meta": {**meta, "grid_times": [float(t) for t in grid.times], "n_samples": n_samples, "n_paths": n_paths,
-                 "support_states": SUPPORT_STATES, "variables": variables},
+                 "support_states": SUPPORT_STATES, "variables": variables, "events": list(REVIEW_EVENTS)},
         "series": series,
         "cases": per_case,
     }
@@ -171,7 +250,11 @@ def main(argv=None) -> int:
     ap.add_argument("--seed", type=int, default=7)
     ap.add_argument("--propensity", default=None, help="positivity 분류기 실행 이름. 주면 사례별 p(발관|H)를 표시")
     ap.add_argument("--positivity-min", type=float, default=0.05, help="p(발관|H)가 [x, 1-x] 밖이면 경고로 표시(제외하지 않음)")
-    ap.add_argument("--out", default=None, help="기본: outputs/review/review_<split>.html")
+    ap.add_argument("--subjects", type=int, nargs="+", default=None,
+                    help="지정한 환자(subject_id)의 사례만. 분할과 무관. 화면에는 P1, P2, …로만 표시")
+    ap.add_argument("--max-per-subject", type=int, default=3, help="--subjects에서 환자당 최대 사례 수")
+    ap.add_argument("--abg-every", type=float, default=6.0, help="event 확률의 ABG 기준 판정 간격(h). 0이면 매시간")
+    ap.add_argument("--out", default=None, help="기본: outputs/review/review_<split>.html (--subjects면 review_subjects.html)")
     ap.add_argument("--m1", default=str(PROJECT_ROOT / "data" / "m1"))
     ap.add_argument("--m2", default=str(PROJECT_ROOT / "data" / "m2"))
     args = ap.parse_args(argv)
@@ -185,8 +268,21 @@ def main(argv=None) -> int:
     forecasters = [load_forecaster(PROJECT_ROOT / "outputs" / r, device) for r in args.runs]
     t1 = time.time()
     ctx = ReviewContext(Path(args.m1), Path(args.m2), args.seed)
-    pos = select_cases(ctx.cases, args.split, args.n_cases, np.random.default_rng(args.seed))
-    displays = [ctx.display(int(p)) for p in pos]
+    rng = np.random.default_rng(args.seed)
+    if args.subjects:
+        pos, labels = select_subjects(ctx.cases, args.subjects, args.max_per_subject, rng)
+        found = len({lab.split("-")[0] for lab in labels})
+        print(f"지정 환자 {len(args.subjects)}명 중 {found}명의 사례 {len(pos)}개")
+        if not len(pos):
+            raise SystemExit("지정한 환자의 사례가 없습니다.")
+        split_of = ctx.cases.split.to_numpy()[pos]
+        displays = [dict(ctx.display(int(p)), id=lab, split=str(sp)) for p, lab, sp in zip(pos, labels, split_of)]
+        n_train = int((split_of == "train").sum())
+        if n_train:
+            print(f"  주의: {n_train}개 사례가 학습 분할입니다(모델이 학습에 본 환자). 화면에 표시됩니다.")
+    else:
+        pos = select_cases(ctx.cases, args.split, args.n_cases, rng)
+        displays = [dict(ctx.display(int(p)), split=args.split) for p in pos]
     if args.propensity:
         from ventflow.features.dataset import FeatureSpace
         from ventflow.guidance.classifier import load_classifier, propensity_extubation
@@ -212,11 +308,14 @@ def main(argv=None) -> int:
         print(f"  {f.name} · {cond.label}: {time.time() - t:.0f}s, 변수 {int(made.sum())}개, 유한하지 않은 값 비율 {bad:.4f}")
         return s
 
-    meta = {"split": args.split, "seed": args.seed, "runs": list(args.runs), "propensity": args.propensity,
+    meta = {"split": "지정 환자" if args.subjects else args.split, "seed": args.seed, "runs": list(args.runs),
+            "propensity": args.propensity, "abg_every": args.abg_every,
             "positivity_min": args.positivity_min,
             "created": time.strftime("%Y-%m-%d %H:%M")}
-    payload = build_payload(forecasters, displays, sample_fn, grid, args.samples, args.paths, meta)
-    out = Path(args.out) if args.out else PROJECT_ROOT / "outputs" / "review" / f"review_{args.split}.html"
+    payload = build_payload(forecasters, displays, sample_fn, grid, args.samples, args.paths, meta,
+                            abg_every=args.abg_every or None)
+    default = "review_subjects.html" if args.subjects else f"review_{args.split}.html"
+    out = Path(args.out) if args.out else PROJECT_ROOT / "outputs" / "review" / default
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(render_html(payload), encoding="utf-8")
     print(f"저장: {out} ({out.stat().st_size / 1e6:.1f} MB). 로컬에서만 여세요(2.5).")

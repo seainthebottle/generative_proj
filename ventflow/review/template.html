@@ -91,8 +91,15 @@ svg text { fill: var(--muted); font-size: 11px; font-variant-numeric: tabular-nu
 table { border-collapse: collapse; width: 100%; font-size: 12px; background: var(--surface); }
 th, td { border-bottom: 1px solid var(--grid); padding: 4px 8px; text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
 th:first-child, td:first-child, th:nth-child(2), td:nth-child(2) { text-align: left; }
-thead th { color: var(--ink-2); font-weight: 600; position: sticky; top: 49px; background: var(--surface); }
+thead th { color: var(--ink-2); font-weight: 600; position: sticky; top: 0; background: var(--surface); }
 .tablewrap { overflow: auto; border: 1px solid var(--border); border-radius: 10px; }
+.ctl-select { padding: 3px 6px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface); }
+.evt td, .evt th { text-align: left; }
+.evt .pbar { display: inline-block; height: 8px; border-radius: 2px; vertical-align: middle; margin-right: 6px; min-width: 1px; }
+.evt .num { font-variant-numeric: tabular-nums; }
+.evt .obs1 { color: var(--crit); font-weight: 600; }
+.evt .obs0 { color: var(--ink-2); }
+.evt .obsu { color: var(--muted); }
 @media (max-width: 760px) { .layout { grid-template-columns: 1fr; } aside { position: static; max-height: 240px; } }
 </style>
 </head>
@@ -125,13 +132,41 @@ const META = D.meta, SERIES = D.series, CASES = D.cases;
 const VARS = META.variables, GRID = META.grid_times;
 const STRAT = ["발관", "유지"];
 const ORD_RANGE = { rass: [-5, 4], gcs_motor: [1, 6] };
+const MODELS = [...new Set(SERIES.map(s => s.model))];
+const HAS_COND = SERIES.some(s => s.condition === "extubation" || s.condition === "maintain");
 const S = {
   idx: 0, filter: "all", hist: 12, paths: false, lv: true, table: false,
   on: new Set(SERIES.map(s => s.id)),
+  // 보기 방식: strategy = 한 모델의 발관 대 유지, model = 한 조건에서 모델끼리, free = 시리즈 직접 선택
+  mode: HAS_COND ? "strategy" : "model",
+  model: (SERIES.find(s => s.condition === "extubation") || SERIES[0] || {}).model,
+  cond: "extubation",
+  models: new Set(MODELS),
 };
+const EV_LABEL = { death: "사망", reintubation: "재삽관", rescue_ventilation: "구조 환기(NIV·재삽관)", respiratory_failure: "호흡부전" };
+function isOn(s) {
+  if (S.mode === "strategy") return s.model === S.model;
+  if (S.mode === "model") return S.models.has(s.model) && (s.condition === S.cond || (s.condition !== "extubation" && s.condition !== "maintain"));
+  return S.on.has(s.id);
+}
+const active = () => SERIES.filter(isOn);
+// 주소의 #mode=model&cond=maintain&model=… 로 보기 방식을 정할 수 있다(북마크용)
+(() => {
+  const q = new URLSearchParams(location.hash.slice(1));
+  if (["strategy", "model", "free"].includes(q.get("mode")) && (q.get("mode") !== "strategy" || HAS_COND)) S.mode = q.get("mode");
+  if (["extubation", "maintain"].includes(q.get("cond"))) S.cond = q.get("cond");
+  if (MODELS.includes(q.get("model"))) S.model = q.get("model");
+})();
 const NS = "http://www.w3.org/2000/svg";
-const color = i => `var(--s${(i % 8) + 1})`;
 const sIndex = Object.fromEntries(SERIES.map((s, i) => [s.id, i]));
+const CCOL = { extubation: "var(--s1)", maintain: "var(--s2)" };
+// 색은 보기 방식에 따라 하나의 기준으로만 정한다(전략 비교: 조건, 모델 비교: 모델, 직접 선택: 시리즈)
+const color = i => {
+  const s = SERIES[i];
+  if (S.mode === "strategy") return CCOL[s.condition] || "var(--s3)";
+  if (S.mode === "model") return `var(--s${(MODELS.indexOf(s.model) % 8) + 1})`;
+  return `var(--s${(i % 8) + 1})`;
+};
 
 function el(tag, attrs = {}, parent) {
   const e = tag.startsWith("svg:") ? document.createElementNS(NS, tag.slice(4)) : document.createElement(tag);
@@ -154,12 +189,51 @@ document.getElementById("meta").textContent =
 function buildControls() {
   const c = document.getElementById("controls");
   c.textContent = "";
-  SERIES.forEach((s, i) => {
-    const b = el("button", { class: "chip", "aria-pressed": S.on.has(s.id), title: infoText(s) }, c);
-    el("span", { class: "sw", style: `background:${color(i)}` }, b);
-    el("span", { text: s.label }, b);
-    b.onclick = () => { S.on.has(s.id) ? S.on.delete(s.id) : S.on.add(s.id); buildControls(); render(); };
-  });
+  el("span", { class: "note", text: "보기" }, c);
+  const ms = el("span", { class: "seg", role: "group", "aria-label": "보기 방식" }, c);
+  for (const [k, lab] of [["strategy", "발관 대 유지"], ["model", "모델 비교"], ["free", "직접 선택"]]) {
+    if (k === "strategy" && !HAS_COND) continue;
+    const b = el("button", { "aria-pressed": S.mode === k, text: lab }, ms);
+    b.onclick = () => { S.mode = k; buildControls(); render(); };
+  }
+  el("span", { class: "sep" }, c);
+  if (S.mode === "strategy") {
+    el("span", { class: "note", text: "모델" }, c);
+    const sel = el("select", { class: "ctl-select", "aria-label": "모델 선택" }, c);
+    for (const m of MODELS.filter(m => SERIES.some(s => s.model === m && s.condition === "extubation"))) {
+      const o = el("option", { value: m, text: m }, sel);
+      if (m === S.model) o.selected = true;
+    }
+    sel.onchange = () => { S.model = sel.value; buildControls(); render(); };
+    for (const s of SERIES.filter(isOn)) {
+      const k = el("span", { class: "chip", title: infoText(s), style: "cursor:default" }, c);
+      el("span", { class: "sw", style: `background:${color(sIndex[s.id])}` }, k);
+      el("span", { text: s.condition_label }, k);
+    }
+  } else if (S.mode === "model") {
+    if (HAS_COND) {
+      el("span", { class: "note", text: "조건" }, c);
+      const cs = el("span", { class: "seg", role: "group", "aria-label": "조건" }, c);
+      for (const [k, lab] of [["extubation", "발관"], ["maintain", "유지"]]) {
+        const b = el("button", { "aria-pressed": S.cond === k, text: lab }, cs);
+        b.onclick = () => { S.cond = k; buildControls(); render(); };
+      }
+    }
+    MODELS.forEach((m, i) => {
+      const s0 = SERIES.find(s => s.model === m);
+      const b = el("button", { class: "chip", "aria-pressed": S.models.has(m), title: infoText(s0) }, c);
+      el("span", { class: "sw", style: `background:var(--s${(i % 8) + 1})` }, b);
+      el("span", { text: m }, b);
+      b.onclick = () => { S.models.has(m) ? S.models.delete(m) : S.models.add(m); buildControls(); render(); };
+    });
+  } else {
+    SERIES.forEach((s, i) => {
+      const b = el("button", { class: "chip", "aria-pressed": S.on.has(s.id), title: infoText(s) }, c);
+      el("span", { class: "sw", style: `background:${color(i)}` }, b);
+      el("span", { text: s.label }, b);
+      b.onclick = () => { S.on.has(s.id) ? S.on.delete(s.id) : S.on.add(s.id); buildControls(); render(); };
+    });
+  }
   el("span", { class: "sep" }, c);
   toggle(c, "예시 경로", "paths");
   toggle(c, "마지막 값 유지", "lv");
@@ -176,7 +250,7 @@ function buildControls() {
     const r = document.documentElement, dark = getComputedStyle(r).colorScheme === "dark";
     r.setAttribute("data-theme", dark ? "light" : "dark"); render();
   };
-  if (S.on.size > 3) el("span", { class: "note", text: "4개 이상 겹치면 색 구분이 어렵습니다. 비교할 것만 켜세요." }, c);
+  if (active().length > 3) el("span", { class: "note", text: "4개 이상 겹치면 색 구분이 어렵습니다. 비교할 것만 켜세요." }, c);
 }
 function toggle(parent, label, key) {
   const l = el("label", { class: "tog" }, parent);
@@ -211,7 +285,8 @@ function buildList() {
     el("span", { text: c.id + " " }, left);
     el("small", { text: readyCount(c) ? `준비 ${readyCount(c)}` : "" }, left);
     if (c.p_extubation !== undefined) el("small", { text: ` · p ${c.p_extubation < 0.01 ? "<0.01" : c.p_extubation.toFixed(2)}${lowPos(c) ? " ⚠" : ""}` }, left);
-    el("span", { class: "badge", text: STRAT[c.observed] + " 관찰" }, b);
+    el("span", { class: "badge" + (c.split === "train" ? " warn" : ""), text: STRAT[c.observed] + " 관찰" + (c.split && c.split !== META.split ? ` · ${c.split}` : ""),
+      title: c.split === "train" ? "학습 분할: 모델이 학습에 본 환자" : "" }, b);
     b.onclick = () => { S.idx = i; buildList(); render(); };
   }
 }
@@ -269,7 +344,7 @@ function lineChart(card, c, v) {
   const xd = [-S.hist, 24];
   const hist = c.history[key] ? c.history[key][0].map((t, i) => [t, c.history[key][1][i]]).filter(p => p[0] >= xd[0]) : [];
   const act = c.actual[key] ? c.actual[key][0].map((t, i) => [t, c.actual[key][1][i]]) : [];
-  const fc = SERIES.filter(s => S.on.has(s.id) && c.forecasts[s.id] && c.forecasts[s.id][key]).map(s => [s, c.forecasts[s.id][key]]);
+  const fc = SERIES.filter(s => isOn(s) && c.forecasts[s.id] && c.forecasts[s.id][key]).map(s => [s, c.forecasts[s.id][key]]);
   const lv = S.lv ? lastValue(c, key) : null;
   const vals = [...hist.map(p => p[1]), ...act.map(p => p[1])];
   for (const [, f] of fc) { vals.push(...f.q10, ...f.q90); if (S.paths) f.paths.forEach(p => vals.push(...p)); }
@@ -333,7 +408,7 @@ function lineChart(card, c, v) {
 
 // ------------------------------------------------------------------ 호흡 지원 상태
 function stateChart(card, c) {
-  const st = META.support_states, fc = SERIES.filter(s => S.on.has(s.id) && c.forecasts[s.id] && c.forecasts[s.id].support_state);
+  const st = META.support_states, fc = SERIES.filter(s => isOn(s) && c.forecasts[s.id] && c.forecasts[s.id].support_state);
   const lg = el("div", { class: "legend" }, card);
   st.forEach((name, k) => { const s = el("span", {}, lg); el("span", { class: "sw", style: `background:var(--o${k})` }, s); el("span", { text: `${k} ${name}` }, s); });
   const W = Math.max(300, card.clientWidth - 24), rowH = 46, lab = 150, M = { t: 6, r: 10 };
@@ -369,7 +444,7 @@ function stateChart(card, c) {
 
 // ------------------------------------------------------------------ 사망
 function deathChart(card, c) {
-  const fc = SERIES.filter(s => S.on.has(s.id) && c.forecasts[s.id] && c.forecasts[s.id].death);
+  const fc = SERIES.filter(s => isOn(s) && c.forecasts[s.id] && c.forecasts[s.id].death);
   if (!fc.length) { el("div", { class: "empty", text: "표시할 값 없음" }, card); return; }
   const W = Math.max(300, card.clientWidth - 24), H = 150, M = { l: 40, r: 10, t: 10, b: 22 };
   const mx = Math.max(0.05, ...fc.flatMap(s => c.forecasts[s.id].death.p.filter(Number.isFinite))) * 1.15;
@@ -424,7 +499,7 @@ function tableView(main, c) {
   ["변수", "모델 · 조건", ...hours.map(h => `+${h}h 중앙값 (10–90%)`), "실제 관측 수"].forEach(s => el("th", { text: s }, hr));
   const tb = el("tbody", {}, t);
   for (const v of VARS) {
-    for (const s of SERIES.filter(s => S.on.has(s.id) && c.forecasts[s.id] && c.forecasts[s.id][v.key])) {
+    for (const s of SERIES.filter(s => isOn(s) && c.forecasts[s.id] && c.forecasts[s.id][v.key])) {
       const f = c.forecasts[s.id][v.key], tr = el("tr", {}, tb);
       el("td", { text: v.label }, tr); el("td", { text: s.label }, tr);
       for (const h of hours) {
@@ -439,6 +514,37 @@ function tableView(main, c) {
   }
 }
 
+// ------------------------------------------------------------------ event 확률
+function eventTable(main, c) {
+  const ss = active().filter(s => c.events && c.events[s.id] && Object.keys(c.events[s.id]).length);
+  if (!ss.length) return;
+  el("h3", { text: `24시간 event 확률 (ABG 기준은 ${META.abg_every ? META.abg_every + "시간마다" : "매시간"} 판정)` }, main);
+  const wrap = el("div", { class: "tablewrap" }, main), t = el("table", { class: "evt" }, wrap);
+  const hr = el("tr", {}, el("thead", {}, t));
+  el("th", { text: "event" }, hr);
+  for (const s of ss) {
+    const th = el("th", {}, hr);
+    el("span", { class: "sw line", style: `background:${color(sIndex[s.id])};display:inline-block;width:12px;margin-right:6px;vertical-align:middle` }, th);
+    el("span", { text: S.mode === "strategy" ? s.condition_label : s.label }, th);
+  }
+  el("th", { text: `실제 (${STRAT[c.observed]} 관찰)` }, hr);
+  const tb = el("tbody", {}, t);
+  for (const e of META.events || []) {
+    const tr = el("tr", {}, tb);
+    el("td", { text: EV_LABEL[e] || e }, tr);
+    for (const s of ss) {
+      const p = c.events[s.id][e], td = el("td", {}, tr);
+      if (p === null || p === undefined) { el("span", { class: "obsu", text: "해당 없음", title: "재삽관·구조 환기는 발관 경로에서만 정의" }, td); continue; }
+      el("span", { class: "pbar", style: `width:${Math.max(1, Math.round(p * 90))}px;background:${color(sIndex[s.id])}` }, td);
+      el("span", { class: "num", text: (p * 100).toFixed(1) + "%" }, td);
+    }
+    const o = (c.observed_events || {})[e], td = el("td", {}, tr);
+    if (o === 1) el("span", { class: "obs1", text: "발생" }, td);
+    else if (o === 0) el("span", { class: "obs0", text: "없음" }, td);
+    else el("span", { class: "obsu", text: c.observed === 1 && (e === "reintubation" || e === "rescue_ventilation") ? "해당 없음" : "모름(24시간 전 추적 종료)" }, td);
+  }
+}
+
 // ------------------------------------------------------------------ 본문
 function render() {
   hideTip();
@@ -448,12 +554,17 @@ function render() {
   const head = el("div", { class: "casehead" }, main);
   el("h2", { text: c.id }, head);
   el("span", { class: "badge", text: `관찰된 전략: ${STRAT[c.observed]}` }, head);
+  if (c.split === "train") el("span", { class: "badge warn", text: "⚠ 학습 분할 환자: 모델이 학습에 본 자료" }, head);
+  else if (c.split && c.split !== META.split) el("span", { class: "badge", text: `${c.split} 분할` }, head);
+  const leaky = active().filter(s => s.info && s.info.query_self_attn === true);
+  if (leaky.length) el("span", { class: "badge warn", title: "질의끼리 self-attention하는 모델은 모든 변수를 매시간 질의하는 화면 생성에서 연속 값이 중증 쪽으로 치우친다(격자 채점: lactate↑, pH↓, GCS↓, FiO₂↑). 상태·사망은 이산 상태 사슬 모델이면 영향 없음.",
+    text: `⚠ ${[...new Set(leaky.map(s => s.model))].join(", ")}: 연속 경로가 중증 쪽으로 치우침(측정 패턴 의존)` }, head);
   if (c.obs_end_h !== null && c.obs_end_h !== undefined) el("span", { class: "badge", text: `관측 종료 +${c.obs_end_h}h (${c.obs_end_reason})` }, head);
   if (c.p_extubation !== undefined) {
     el("span", { class: "badge", text: `p(발관|H) ${c.p_extubation.toFixed(3)}`, title: "positivity 분류기. 학습 표집 분포(환자별 유지 최대 K개)에서의 확률" }, head);
     if (lowPos(c)) el("span", { class: "badge warn", text: `⚠ positivity: 비슷한 환자에서 ${c.p_extubation < 0.5 ? "발관" : "유지"}이 드묾 — 반사실 경로는 외삽` }, head);
   }
-  const dg = SERIES.filter(s => S.on.has(s.id) && c.diag && c.diag[s.id]);
+  const dg = SERIES.filter(s => isOn(s) && c.diag && c.diag[s.id]);
   if (dg.length) {
     const box = el("div", { class: "ready", "aria-label": "생성 진단" }, main);
     el("span", { text: "생성 진단", style: "border:0;padding-left:0" }, box);
@@ -471,11 +582,12 @@ function render() {
   for (const [k, v] of Object.entries(c.ready || {})) el("span", { class: v === true ? "y" : v === false ? "n" : "u", text: RL[k] || k }, rd);
 
   const lg = el("div", { class: "legend" }, main);
-  for (const s of SERIES.filter(s => S.on.has(s.id))) { const e = el("span", {}, lg); el("span", { class: "sw line", style: `background:${color(sIndex[s.id])}` }, e); el("span", { text: `${s.label} 중앙값 · 음영 10–90%` }, e); }
+  for (const s of active()) { const e = el("span", {}, lg); el("span", { class: "sw line", style: `background:${color(sIndex[s.id])}` }, e); el("span", { text: `${s.label} 중앙값 · 음영 10–90%` }, e); }
   const a = el("span", {}, lg); el("span", { class: "sw dot", style: "background:var(--muted)" }, a); el("span", { text: "이력 관측" }, a);
-  const b = el("span", {}, lg); el("span", { class: "sw dot", style: "background:var(--ink)" }, b); el("span", { text: "실제 관측(t₀ 이후)" }, b);
+  const b = el("span", {}, lg); el("span", { class: "sw dot", style: "background:var(--ink)" }, b); el("span", { text: `실제 관측(t₀ 이후, ${STRAT[c.observed]} 관찰)` }, b);
   if (S.lv) { const d = el("span", {}, lg); el("span", { class: "sw dash" }, d); el("span", { text: "마지막 값 유지" }, d); }
 
+  eventTable(main, c);
   if (S.table) { el("h3", { text: "요약 표" }, main); tableView(main, c); }
   const groups = [...new Set(VARS.map(v => v.group))];
   for (const gname of groups) {

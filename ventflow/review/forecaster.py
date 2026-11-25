@@ -125,6 +125,8 @@ class ProFITiForecaster:
         cfg = model.cfg
         self.conditions = (UNCONDITIONAL,) if cfg.n_strategies == 0 else (EXTUBATION, MAINTAIN)
         self.info = {"sita_norm": cfg.sita_norm, "n_flow_blocks": cfg.n_flow_blocks, "d_model": cfg.d_model,
+                     "discrete_states": bool(getattr(cfg, "discrete_states", False)),
+                     "query_self_attn": bool(getattr(cfg, "query_self_attn", True)),
                      **(info or {})}
         from ventflow.generation import ConditionalSampler, FilterConfig
 

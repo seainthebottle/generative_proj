@@ -70,11 +70,12 @@ python -m ventflow.train --run profiti_base
 python -m ventflow.evaluate --run profiti_base
 ```
 
-**이산 상태 사슬(`--discrete-states`).** support_state와 death를 흐름 대신 시간별 6상태 범주 사슬(0..4, 5 사망)로 냅니다. 연속 변수 흐름은 그 경로를 조건으로 받습니다(계획서 5.2). 학습 로그에 상태 사슬 NLL(시각당)과 연속 NLL(질의당)이 따로 나옵니다. 사슬은 층마다 이력을 읽는 인과 decoder이고 전용 이력 인코더를 써서, 두 성분의 epoch를 따로 고릅니다(마지막에 `선택: 상태 사슬 epoch …, 흐름 epoch …`). `--path-arch ctx --shared-state-encoder`는 strategy_v3의 예전 구조입니다. 평가·화면 명령은 같습니다.
+**이산 상태 사슬(`--discrete-states`).** support_state와 death를 흐름 대신 시간별 6상태 범주 사슬(0..4, 5 사망)로 냅니다. 연속 변수 흐름은 그 경로를 조건으로 받습니다(계획서 5.2). 학습 로그에 상태 사슬 NLL(시각당)과 연속 NLL(질의당)이 따로 나옵니다. 사슬은 층마다 이력을 읽는 인과 decoder이고 전용 이력 인코더를 써서, 두 성분의 epoch를 따로 고릅니다(마지막에 `선택: 상태 사슬 epoch …, 흐름 epoch …`). `--path-arch ctx --shared-state-encoder`는 strategy_v3의 예전 구조입니다. 질의 decoder는 기본으로 질의끼리 self-attention하지 않습니다(조건이 측정 패턴을 보지 않게, 계획서 5.2). `--query-self-attn`은 예전 방식입니다. 평가·화면 명령은 같습니다.
 
 ```bash
-python -m ventflow.train --run strategy_v4 --strategy --discrete-states
-python -m ventflow.evaluate --run strategy_v4 --propensity propensity_v2 --batch-size 8
+python -m ventflow.train --run strategy_v5 --strategy --discrete-states --epochs 80
+python -m ventflow.evaluate --run strategy_v5 --grid --batch-size 8          # 주 지표(상태·event, 연속 격자 지표)
+python -m ventflow.evaluate --run strategy_v5 --batch-size 8                 # 실제 질의 채점(연속 지표, 격자와의 차이)
 ```
 
 전략 조건 모델을 채점할 때는 관찰된 전략으로 생성하고, **정합성 필터**로 첫 1시간 support_state가 전략과 모순되는 표본(발관인데 침습 환기, 유지인데 침습 환기가 아님)을 버린 뒤 모자란 만큼 다시 뽑습니다(최대 `--max-rounds 4`번). 사례별 버린 비율은 `generation_diagnostics_val.csv`에 남고 화면에 전략별 요약이 나옵니다. `--no-filter`로 끌 수 있습니다.
@@ -99,7 +100,7 @@ python -m ventflow.evaluate --run profiti_strategy --propensity propensity --pos
 | `heldout_events_val.csv` | 24시간 event(death, reintubation, rescue_ventilation, respiratory_failure, respiratory_failure_2plus)의 예측 확률, 관측 발생률, Brier(발생률 기준선과 함께), censoring 비율. 관찰된 전략별 환자 평균 |
 | `heldout_events_calibration_val.csv` | event 예측 확률 구간별 관측 발생률(10명 미만 구간은 감춤) |
 | `heldout_hourly_states_val.csv` | 시각(+1…+24h)별 support_state 상태 비율과 death 비율, 예측 대 관측(관측을 아는 사례끼리). death는 단조 적용 전(`death_pred_raw`)·후(`death_pred`)를 함께 보여 이산 출력이 이웃 범주로 넘치는지 확인합니다 |
-| `*_grid.csv` (`--grid`) | 격자 전용 채점: 실제 관측 질의 없이 1시간 격자 × 모든 출력 변수로 생성해 event·시간별 상태·범주 Brier를 채점합니다. `heldout_forecast_val_grid.csv`는 실제 측정값을 그 시각이 속한 시간(⌈t⌉시)의 격자 생성값과 비교한 연속 지표로, 실제 질의로 생성한 점수와 차이가 크면 흐름이 질의 패턴에 기대고 있다는 뜻입니다(검토 화면도 격자로 생성합니다). 실제 사용 조건과 같고, 실제 질의로 생성할 때 생기는 질의 패턴 누출(FiO₂ 기록 = 산소 사용, 퇴실·사망 뒤 질의 없음 등)이 없어 상태·event의 주 지표로 씁니다. ABG 기준 respiratory_failure는 매시간 생성값으로 판정하므로 실제보다 판정 기회가 많습니다 |
+| `*_grid.csv` (`--grid`) | 격자 전용 채점: 실제 관측 질의 없이 1시간 격자 × 모든 출력 변수로 생성해 event·시간별 상태·범주 Brier를 채점합니다. `heldout_forecast_val_grid.csv`는 실제 측정값을 그 시각이 속한 시간(⌈t⌉시)의 격자 생성값과 비교한 연속 지표로, 실제 질의로 생성한 점수와 차이가 크면 흐름이 질의 패턴에 기대고 있다는 뜻입니다(검토 화면도 격자로 생성합니다). 실제 사용 조건과 같고, 실제 질의로 생성할 때 생기는 질의 패턴 누출(FiO₂ 기록 = 산소 사용, 퇴실·사망 뒤 질의 없음 등)이 없어 상태·event의 주 지표로 씁니다. ABG 기준 respiratory_failure(PaO₂, 고탄산성)는 실제 측정 빈도에 맞춰 `--abg-every`(기본 6h) 간격의 생성값에서만 판정하고, 판정 간격의 근거로 실제 ABG 측정 수/24h 분포를 출력합니다 |
 | event 표의 `rf_*` 행 | respiratory_failure의 기준별 분해: `rf_hypercapnic`(pH < 7.35 & PaCO₂ > 45), `rf_hypoxemic_spo2`(FiO₂ ≥ 0.4에서 SpO₂ < 90, 2시간), `rf_hypoxemic_pao2`(FiO₂ ≥ 0.4에서 PaO₂ < 60), `rf_tachypnea`(RR > 35, 2시간) |
 | `heldout_state_brier_val.csv` | 6상태(0..4 support_state, 5 사망) 범주 Brier, 전략 × 시간대별 환자 평균. `brier_base`는 그 시각의 관측 상태 비율을 모든 사례에 내는 기준선, `skill = 1 − brier/brier_base`. 상태 번호 사이 거리를 쓰지 않으므로 support_state의 주 지표로 씁니다(CRPS는 0과 4 사이 중간값(NIV)을 섞어 낸 예측을 유리하게 봅니다) |
 | `generation_diagnostics_val.csv` | 사례별 정합성 필터로 버린 비율, 남은 표본 수, 실패 여부, p(발관\|H), 대상 범위 여부 |
@@ -142,6 +143,10 @@ python -m ventflow.review.export --runs profiti_row profiti_strategy
 ```
 
 - 사례: 분할 안에서 환자당 하나, 발관·유지 관찰 반반(`--n-cases 60`, `--seed 7`).
+- **지정한 환자:** `--subjects 10001234 10005678`을 주면 그 환자들의 사례(발관 사례 전부 + 유지 사례 하나, 환자당 최대 `--max-per-subject 3`)만 분할과 무관하게 넣습니다(→ `review_subjects.html`). 화면에는 subject_id 대신 지정 순서의 번호(P1-1, P1-2, P2-1, …)만 나옵니다. 학습 분할 환자는 "모델이 학습에 본 자료"로 표시됩니다.
+- **보기 방식:** "발관 대 유지"(모델 하나를 골라 같은 이력에서 두 전략의 경과를 겹침), "모델 비교"(조건 하나를 골라 모델끼리 겹침), "직접 선택". 주소 끝에 `#mode=model&cond=maintain` 또는 `#mode=strategy&model=strategy_v4`를 붙여 열 수도 있습니다.
+- **24시간 event 확률:** 사례·조건마다 사망, 재삽관, 구조 환기, 호흡부전 확률(격자 채점과 같은 판정, ABG 기준은 `--abg-every 6`시간마다)과 그 사례의 실제 결과(관찰된 전략에서)를 표로 보여 줍니다. 실제 관측은 관찰된 전략 쪽에만 있습니다.
+- 질의끼리 self-attention하는 모델(strategy_v4까지)은 연속 경로가 중증 쪽으로 치우친다는 경고가 붙습니다(계획서 5.2).
 - 모델·조건마다 1시간 격자(+1…+24h)를 `--samples 200`번 생성해 중앙값, 10–90% 범위, 예시 경로(`--paths 5`), 호흡 지원 상태 분포, 시간별 사망 확률을 보여 줍니다. p(Y|H) 모델은 조건 없이 한 번, 전략 조건 모델은 발관·유지 각각 생성합니다.
 - 이력 관측(t₀ 이전, 모델 입력과 같은 규칙), 실제 관측(t₀ 이후), 마지막 값 유지 기준선, 이탈 준비 표시, 관측 종료(퇴실·사망)를 함께 표시합니다.
 - **환자 단위 자료가 들어 있으므로 로컬에서만 엽니다. 외부에 공유·업로드하지 않습니다(계획서 2.5).** 파일은 외부 요청 없이 혼자 동작합니다.

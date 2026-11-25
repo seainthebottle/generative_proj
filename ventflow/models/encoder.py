@@ -2,8 +2,14 @@
 
 - 이력 인코더: [정적 공변량 토큰, 출력 변수별 anchor 토큰, 48시간 이력 토큰]을 Transformer
   encoder로 요약해 memory를 만든다. 2단계 분류기는 이 encode_history를 고정해서 같이 쓴다.
-- 질의 decoder: 질의(시각, 출력 변수)마다 memory에 cross-attention하고, 질의끼리 self-attention해서
-  정규화 흐름의 조건 h_k를 만든다. 질의 값 y는 보지 않는다(조건은 y와 무관해야 흐름이 가역이다).
+- 질의 decoder: 질의(시각, 출력 변수)마다 memory에 cross-attention해서 정규화 흐름의 조건 h_k를 만든다.
+  질의 값 y는 보지 않는다(조건은 y와 무관해야 흐름이 가역이다).
+  - query_self_attn = True(예전 체크포인트): 질의끼리도 self-attention한다. 그러면 h_k가 같은 사례의 다른 질의,
+    곧 "무엇이 언제 측정되는가"를 본다. 학습 자료에서 잦은 측정은 중증의 표시라, 모든 변수를 매시간 질의하는
+    격자 생성에서 연속 값이 중증 쪽으로 치우쳤다(strategy_v4 격자 채점, 12–24h: lactate +1.2~1.8 mmol/L,
+    pH −0.04~−0.06, GCS 운동 −0.3~−0.7, CRPS 최대 1.9배). 실제 사용에서는 미래 측정 시각을 모른다.
+  - query_self_attn = False: 질의마다 독립으로 cross-attention + feed-forward만 한다. h_k는 자기 (시각, 변수)와
+    이력만 본다. 질의 사이의 결합은 흐름의 SITA가 맡는다(ProFITi의 핵심 요소는 그대로).
 """
 
 from __future__ import annotations
@@ -38,6 +44,8 @@ class ProFITiConfig:
     sita_norm: str = "row"
     sita_rho: float = 0.9
     horizon_hours: float = 24.0
+    # 질의 decoder의 질의 간 self-attention. 키가 없는 예전 체크포인트는 True(위 모듈 설명).
+    query_self_attn: bool = True
     # 이산 상태 사슬(models/states.py). True이면 support_state·death를 흐름에서 빼고 시간별 범주 사슬로 낸다.
     # 흐름은 그 경로를 조건으로 연속 변수를 낸다. 생성값을 정규화 단위로 돌려주려고 support_state의 중심/척도를 둔다.
     discrete_states: bool = False
@@ -91,6 +99,22 @@ def _safe_padding_mask(valid: torch.Tensor) -> torch.Tensor:
     return pad & ~(all_pad & first)
 
 
+class QueryCrossLayer(nn.Module):
+    """pre-norm [memory cross-attention → feed-forward]. 질의끼리는 보지 않는다(query_self_attn = False)."""
+
+    def __init__(self, d: int, n_heads: int, dim_ff: int, dropout: float):
+        super().__init__()
+        self.n1, self.n2 = nn.LayerNorm(d), nn.LayerNorm(d)
+        self.attn = nn.MultiheadAttention(d, n_heads, dropout=dropout, batch_first=True)
+        self.ff = nn.Sequential(nn.Linear(d, dim_ff), nn.GELU(), nn.Dropout(dropout), nn.Linear(dim_ff, d))
+        self.drop = nn.Dropout(dropout)
+
+    def forward(self, x, memory, memory_pad):
+        a, _ = self.attn(self.n1(x), memory, memory, key_padding_mask=memory_pad, need_weights=False)
+        x = x + self.drop(a)
+        return x + self.drop(self.ff(self.n2(x)))
+
+
 class ConditionEncoder(nn.Module):
     TYPE_STATIC, TYPE_ANCHOR, TYPE_HIST = 0, 1, 2
 
@@ -122,10 +146,15 @@ class ConditionEncoder(nn.Module):
 
         self.query_var_emb = nn.Embedding(cfg.n_out_vars, d)
         self.time_enc = TimeEncoding(d, cfg.horizon_hours)
-        dec_layer = nn.TransformerDecoderLayer(
-            d, cfg.n_heads, cfg.dim_ff, cfg.dropout, batch_first=True, norm_first=True
-        )
-        self.decoder = nn.TransformerDecoder(dec_layer, cfg.n_dec_layers)
+        if cfg.query_self_attn:
+            dec_layer = nn.TransformerDecoderLayer(
+                d, cfg.n_heads, cfg.dim_ff, cfg.dropout, batch_first=True, norm_first=True
+            )
+            self.decoder = nn.TransformerDecoder(dec_layer, cfg.n_dec_layers)
+        else:
+            self.decoder = nn.ModuleList(
+                QueryCrossLayer(d, cfg.n_heads, cfg.dim_ff, cfg.dropout) for _ in range(cfg.n_dec_layers)
+            )
         self.out_norm = nn.LayerNorm(d)
 
     def encode_history(self, batch: ForecastBatch) -> tuple[torch.Tensor, torch.Tensor]:
@@ -175,6 +204,10 @@ class ConditionEncoder(nn.Module):
     ) -> torch.Tensor:
         """질의별 조건 h [B, Q, d]."""
         q = self.query_var_emb(query_var) + self.time_enc(query_time)
+        if not self.cfg.query_self_attn:
+            for layer in self.decoder:
+                q = layer(q, memory, ~memory_valid)
+            return self.out_norm(q)
         h = self.decoder(
             q,
             memory,

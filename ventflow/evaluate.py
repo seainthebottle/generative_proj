@@ -38,7 +38,7 @@ import pandas as pd
 from ventflow.config import seed_everything, select_device
 from ventflow.config.settings import PROJECT_ROOT
 from ventflow.evaluation.events import (
-    EVENTS, HOURS, RF_CRITERIA, detect_events, follow_up_hours, hourly, observed_outcome, postprocess, summarize_events,
+    EVENTS, HOURS, RF_CRITERIA, abg_schedule, detect_events, follow_up_hours, hourly, observed_outcome, postprocess, summarize_events,
 )
 
 N_STATES = 5
@@ -91,9 +91,9 @@ def _observed(ex, fs):
     return {"t": ex.query_time.astype(float), "names": names[ex.query_var], "raw": raw_y, "last": last}
 
 
-def _events_states(ex, g: dict, o: dict) -> tuple[list[dict], dict]:
+def _events_states(ex, g: dict, o: dict, abg_times=None) -> tuple[list[dict], dict]:
     """event 행(생성 대 관측, 같은 판정 함수)과 시간별 상태(예측 대 관측)."""
-    ev_gen = detect_events(g["t"], g["names"], g["ev"], ex.strategy)  # 관찰된 전략으로 생성했으므로 그 전략의 정의
+    ev_gen = detect_events(g["t"], g["names"], g["ev"], ex.strategy, abg_times)  # 관찰된 전략으로 생성했으므로 그 전략의 정의
     obs_pp, _ = postprocess(o["t"], o["names"], o["raw"][None, :], clear_after_death=True)
     ev_obs = detect_events(o["t"], o["names"], obs_pp, ex.strategy)
     follow = follow_up_hours(o["t"], o["names"])
@@ -147,7 +147,8 @@ def grid_index(ex, n_out_vars: int) -> np.ndarray:
     return (h - 1) * n_out_vars + ex.query_var
 
 
-def score_grid_case(ex, grid, samples: np.ndarray, fs) -> tuple[pd.DataFrame | None, list[dict], dict | None]:
+def score_grid_case(ex, grid, samples: np.ndarray, fs, abg_every: float | None = 6.0
+                    ) -> tuple[pd.DataFrame | None, list[dict], dict | None]:
     """격자 전용 채점: grid_example(ex)로 생성한 표본으로 채점한다.
 
     event·상태는 score_case와 같다. 1차 지표는 실제 측정값을 그 시각이 속한 시간(⌈t⌉시)의 격자 생성값과
@@ -158,7 +159,8 @@ def score_grid_case(ex, grid, samples: np.ndarray, fs) -> tuple[pd.DataFrame | N
     if g is None:
         return None, [], None
     o = _observed(ex, fs)
-    ev_rows, hs = _events_states(ex, g, o)
+    # ABG 기준은 실제 측정 빈도에 맞춘 시각에서만 판정한다(abg_every; None이면 매시간 전부)
+    ev_rows, hs = _events_states(ex, g, o, abg_schedule(abg_every) if abg_every else None)
     met = query_metrics(g["keep"][:, grid_index(ex, len(fs.out_vars))], o["raw"], o["last"])
     met_df = pd.DataFrame({"subject_id": ex.group_id, "action": ex.strategy, "var": o["names"],
                            "time": ex.query_time, **met})
@@ -255,6 +257,8 @@ def main(argv=None) -> int:
     ap.add_argument("--propensity", default=None, help="positivity 분류기 실행 이름(train_classifier --propensity)")
     ap.add_argument("--positivity-min", type=float, default=None,
                     help="주면 p(발관|H)가 [x, 1-x] 안인 사례만 채점(대상 범위). 기본은 제외 없음")
+    ap.add_argument("--abg-every", type=float, default=6.0,
+                    help="격자 채점에서 ABG 기준(PaO₂, 고탄산성)을 판정하는 간격(h). 0이면 매시간 전부(예전 동작)")
     ap.add_argument("--grid", action="store_true",
                     help="격자 전용 채점: 실제 질의 없이 1시간 격자로 생성해 event·상태만 채점(파일 이름 _grid)")
     ap.add_argument("--split", default="val", choices=["val", "test"])
@@ -344,7 +348,7 @@ def main(argv=None) -> int:
             if not in_scope[s + b]:
                 continue
             if args.grid:
-                met_df, ev_rows, hs = score_grid_case(ex, chunk[b], per_ex[b], fs)
+                met_df, ev_rows, hs = score_grid_case(ex, chunk[b], per_ex[b], fs, args.abg_every or None)
             else:
                 met_df, ev_rows, hs = score_case(ex, chunk[b], per_ex[b], fs)
             if hs is not None:  # 표본이 하나도 없으면 실패 사례(진단에 기록)
@@ -359,6 +363,16 @@ def main(argv=None) -> int:
     if args.grid:
         print("격자 전용 채점: 실제 관측 질의 없이 1시간 격자 × 모든 출력 변수로 생성. "
               "1차 지표는 실제 측정값 대 ⌈t⌉시 격자 생성값")
+        sched = abg_schedule(args.abg_every) if args.abg_every else np.arange(1, HOURS + 1)
+        print(f"  ABG 기준 판정 시각(--abg-every {args.abg_every:g}): {', '.join(f'{t:g}' for t in sched)}h")
+        # 판정 간격을 정하는 근거: 실제 ABG(pH) 측정 수(24h, 관측된 전략별). 집계만 출력한다
+        ph_code = fs.out_codes["ph"]
+        n_abg = pd.DataFrame({"action": [ex.strategy for ex in examples],
+                              "n": [int(np.sum(ex.query_var == ph_code)) for ex in examples]})
+        q = n_abg.groupby("action").n.describe(percentiles=[0.25, 0.5, 0.75, 0.9])
+        q.index = q.index.map({0: "발관 관찰", 1: "유지 관찰"})
+        print("  실제 ABG(pH) 측정 수 / 24h (관찰된 전략별):")
+        print(q.round(2).to_string())
     df = pd.concat(rows, ignore_index=True)
     # 관찰된 전략별(7장: 실제 관측된 전략에서 채점)과 전체
     parts = [summarize(df).assign(action="all")]

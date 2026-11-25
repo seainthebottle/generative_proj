@@ -147,3 +147,27 @@ def test_postprocess_grid_death_and_room_air():
     summ = summarize(out, vars_, n_paths=2)
     dist = np.array(summ["support_state"]["dist"], dtype=float)
     assert np.allclose(dist[:10].sum(1), 1) and dist[15, 0] == 1  # 15h에 살아 있는 표본은 표본 1(실내 공기)뿐
+
+
+def test_payload_events_and_observed_outcomes():
+    p = _payload()
+    assert p["meta"]["events"] == ["death", "reintubation", "rescue_ventilation", "respiratory_failure"]
+    c0 = p["cases"][0]
+    ev = c0["events"]["fake:extubation"]
+    assert 0 <= ev["reintubation"] <= 1 and ev["death"] == 0.0
+    assert c0["events"]["fake:maintain"]["reintubation"] is None  # 유지 경로에서는 정의하지 않는다
+    # 실제: 24시간 내내 침습 환기(4), 사망 없음 → 발관 관찰이면 재삽관 발생, 유지 관찰이면 해당 없음
+    assert c0["observed"] == 0 and c0["observed_events"]["reintubation"] == 1 and c0["observed_events"]["death"] == 0
+    assert p["cases"][1]["observed_events"]["reintubation"] is None
+
+
+def test_select_subjects_labels_and_cap():
+    import pandas as pd
+
+    from ventflow.review.export import select_subjects
+
+    cases = pd.DataFrame({"subject_id": [1, 1, 1, 1, 2, 2, 3], "action": [0, 0, 1, 1, 1, 1, 0]})
+    pos, names = select_subjects(cases, [2, 9, 1], max_per=2, rng=np.random.default_rng(0))
+    assert names == ["P1-1", "P3-1", "P3-2"]  # 없는 환자(9)는 건너뛰되 번호는 지정 순서
+    assert cases.subject_id.to_numpy()[pos].tolist() == [2, 1, 1]
+    assert cases.action.to_numpy()[pos].tolist() == [1, 0, 0]  # 발관 사례 먼저, 상한 2

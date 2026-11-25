@@ -216,3 +216,42 @@ def test_fit_records_strategy_parts():
     for k in ("val_nll_unweighted", "val_nll_extubation", "val_nll_maintain"):
         assert len(hist[k]) == 2
     assert "best_val_nll_extubation" in hist
+
+
+def test_query_isolation_without_self_attention():
+    """query_self_attn = False면 h_k가 다른 질의(측정 패턴)를 보지 않는다. 켜면 본다."""
+    from dataclasses import replace
+
+    ex = make_examples(1, seed=5)[0]
+    more = replace(ex, query_time=np.r_[ex.query_time, np.arange(1, 25, dtype=np.float32)],
+                   query_var=np.r_[ex.query_var, np.zeros(24, dtype=np.int64)],
+                   query_value=np.r_[ex.query_value, np.zeros(24, dtype=np.float32)])
+    q = len(ex.query_time)
+    for self_attn, same in ((False, True), (True, False)):
+        m = _model(query_self_attn=self_attn)
+        h = []
+        for e in (ex, more):
+            b = collate_examples([e])
+            mem, valid = m.encoder.encode_history(b)
+            h.append(m.encoder.condition_queries(mem, valid, b.query_time, b.query_var, b.query_mask)[0, :q])
+        assert torch.allclose(h[0], h[1], atol=1e-5) == same
+
+
+def test_query_isolated_model_trains_and_samples():
+    seed_everything(0)
+    m = ProFITi(small_config(query_self_attn=False))
+    cfg = TrainConfig(epochs=4, batch_size=32, lr=3e-3, patience=4, max_queries=32)
+    val = make_examples(32, seed=2)
+    before = evaluate_nll(m, val, cfg, select_device("cpu"))
+    fit(m, make_examples(128, seed=1), val, cfg, select_device("cpu"), log=lambda s: None)
+    assert evaluate_nll(m, val, cfg, select_device("cpu")) < before
+    s = m.eval().sample(_batch(n=2), 4, generator=torch.Generator().manual_seed(0))
+    assert torch.isfinite(s[~torch.isnan(s)]).all()
+
+
+def test_old_config_keeps_query_self_attention():
+    from ventflow.models import ProFITiConfig
+
+    d = small_config().to_dict()
+    d.pop("query_self_attn")
+    assert ProFITiConfig.from_dict(d).query_self_attn

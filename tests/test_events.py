@@ -90,6 +90,26 @@ def test_respiratory_failure_criteria():
     assert ev(ss=ss, extra=[(6.5, "pao2", 55), (6.4, "fio2", 0.6)])["rf_hypoxemic_pao2"] == 6.5
 
 
+def test_abg_schedule_limits_abg_criteria():
+    from ventflow.evaluation.events import abg_schedule
+
+    assert abg_schedule(6).tolist() == [6, 12, 18, 24]
+    ss = np.full(24, 1.0)
+    extra = [(5.0, "pao2", 55), (5.0, "fio2", 0.6), (5.0, "ph", 7.30), (5.0, "paco2", 50),
+             (12.0, "pao2", 50), (12.0, "fio2", 0.6)]
+    t, n, v = traj(ss=ss, extra=extra)
+    pp, _ = postprocess(t, n, v)
+    full = detect_events(t, n, pp, 0)
+    sched = detect_events(t, n, pp, 0, abg_times=abg_schedule(6))
+    assert full["rf_hypoxemic_pao2"][0] == 5 and full["rf_hypercapnic"][0] == 5
+    assert sched["rf_hypoxemic_pao2"][0] == 12 and np.isinf(sched["rf_hypercapnic"][0])
+    # ABG가 아닌 기준(SpO₂·RR)은 판정 시각 제한을 받지 않는다
+    tt = [(3.5, "rr", 40), (4.5, "rr", 38)]
+    t2, n2, v2 = traj(ss=ss, extra=tt)
+    pp2, _ = postprocess(t2, n2, v2)
+    assert detect_events(t2, n2, pp2, 0, abg_times=abg_schedule(6))["rf_tachypnea"][0] == 5
+
+
 def test_death_event_and_observed_outcome_censoring():
     death = np.zeros(24)
     death[7:] = 1

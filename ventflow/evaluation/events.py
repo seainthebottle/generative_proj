@@ -94,9 +94,23 @@ def postprocess(times, names, values, clear_after_death: bool = True) -> tuple[n
     return v, death_h
 
 
-def detect_events(times, names, values, strategy: int) -> dict[str, np.ndarray]:
-    """표본별 event 처음 시각(h, 없으면 inf, 정의되지 않으면 NaN). values는 postprocess를 거친 값."""
+def abg_schedule(every: float, horizon: int = HOURS) -> np.ndarray:
+    """격자 생성의 ABG 판정 시각: every, 2·every, …(≤ horizon)."""
+    return np.arange(every, horizon + 1e-9, every, dtype=float)
+
+
+def detect_events(times, names, values, strategy: int, abg_times=None) -> dict[str, np.ndarray]:
+    """표본별 event 처음 시각(h, 없으면 inf, 정의되지 않으면 NaN). values는 postprocess를 거친 값.
+
+    abg_times: 주면 ABG 기준(PaO₂ < 60, 고탄산성)을 이 시각의 pH·PaCO₂·PaO₂에서만 판정한다. 격자 생성은 ABG를
+    매시간 내므로, 그대로 쓰면 실제(하루 몇 번 측정)보다 판정 기회가 많아 관측과 비교할 수 없다(4.4).
+    None이면 있는 ABG 값을 모두 쓴다(실제 관측, 실제 질의 생성).
+    """
     times, names = np.asarray(times, float), np.asarray(names)
+    if abg_times is None:
+        on_abg = np.ones(len(times), dtype=bool)
+    else:
+        on_abg = np.isin(np.round(times, 4), np.round(np.asarray(abg_times, float), 4))
     v = np.asarray(values, float)
     n = v.shape[0]
     out: dict[str, np.ndarray] = {}
@@ -119,12 +133,12 @@ def detect_events(times, names, values, strategy: int) -> dict[str, np.ndarray]:
         t_hypox_spo2 = two((spo2 < 90) & (fio2 >= 0.4))
 
     t_pao2 = np.full(n, np.inf)
-    p = np.flatnonzero(names == "pao2")
+    p = np.flatnonzero((names == "pao2") & on_abg)
     for j in p[np.argsort(times[p], kind="stable")]:
         hit = (v[:, j] < 60) & (fio2[:, _hour_of(times[j])] >= 0.4)
         t_pao2 = np.where(hit & np.isinf(t_pao2), times[j], t_pao2)
     t_hyper = np.full(n, np.inf)
-    ph, pc = np.flatnonzero(names == "ph"), np.flatnonzero(names == "paco2")
+    ph, pc = np.flatnonzero((names == "ph") & on_abg), np.flatnonzero((names == "paco2") & on_abg)
     for j in ph[np.argsort(times[ph], kind="stable")]:
         same = pc[np.abs(times[pc] - times[j]) < 1e-4]
         if not len(same):

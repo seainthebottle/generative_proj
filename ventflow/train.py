@@ -100,6 +100,9 @@ def main(argv=None) -> int:
                     help="발관 사례 손실 가중치(전략 조건 모델 전용). p(Y|H)에 쓰면 관찰 분포가 바뀌어 guidance 전제가 깨진다")
     ap.add_argument("--discrete-states", action="store_true",
                     help="support_state·death를 흐름 대신 시간별 6상태 범주 사슬로 낸다(models/states.py)")
+    ap.add_argument("--query-self-attn", action="store_true",
+                    help="질의 decoder에서 질의끼리 self-attention(예전 방식). 기본은 끈다: 조건 h_k가 다른 질의"
+                         "(측정 패턴)를 보지 않게(encoder.py 설명)")
     ap.add_argument("--path-arch", default="decoder", choices=["decoder", "ctx"],
                     help="상태 사슬 구조. ctx는 strategy_v3의 예전 구조(비교용)")
     ap.add_argument("--shared-state-encoder", action="store_true",
@@ -152,6 +155,7 @@ def main(argv=None) -> int:
         n_strategies=2 if args.strategy else 0,
         d_model=args.d_model,
         n_flow_blocks=args.flow_blocks,
+        query_self_attn=args.query_self_attn,
     )
     if args.discrete_states:
         ss = fs.out_scalers["support_state"]
