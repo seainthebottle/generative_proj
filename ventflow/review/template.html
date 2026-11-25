@@ -159,7 +159,7 @@ const active = () => SERIES.filter(isOn);
 })();
 const NS = "http://www.w3.org/2000/svg";
 const sIndex = Object.fromEntries(SERIES.map((s, i) => [s.id, i]));
-const CCOL = { extubation: "var(--s1)", maintain: "var(--s2)" };
+const CCOL = { extubation: "var(--s8)", maintain: "var(--s1)" };  // 발관 빨강, 유지 파랑
 // 색은 보기 방식에 따라 하나의 기준으로만 정한다(전략 비교: 조건, 모델 비교: 모델, 직접 선택: 시리즈)
 const color = i => {
   const s = SERIES[i];

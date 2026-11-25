@@ -86,17 +86,28 @@ def evaluate_nll_parts(model: ProFITi, examples: list[CaseExample], cfg: TrainCo
     discrete = getattr(model.cfg, "discrete_states", False)
     if discrete:
         acc.update(path=[0.0, 0.0], flow=[0.0, 0.0], path_weighted=[0.0, 0.0], flow_weighted=[0.0, 0.0])
+    abrupt = getattr(model.cfg, "abrupt_cond", False)
+    if abrupt:
+        acc.update(abrupt=[0.0, 0.0], pathall_weighted=[0.0, 0.0])
     for batch in loader:
         batch = batch.to(device)
         parts = model.log_prob_parts(batch)
-        logp = parts["flow"] + parts["path"] if discrete else parts["flow"]
-        n = parts["flow_n"] + parts["path_n"] if discrete else parts["flow_n"]
+        logp, n = parts["flow"], parts["flow_n"]
+        for k in ("path", "abrupt"):
+            if k in parts:
+                logp, n = logp + parts[k], n + parts[f"{k}_n"]
         w = case_weights(batch, cfg.ext_weight)
         if discrete:  # 상태 사슬은 시각 하나당, 흐름은 연속 질의 하나당. *_weighted는 학습 목적과 같은 가중
             for k in ("path", "flow"):
                 nk = parts[f"{k}_n"].to(w.dtype)
                 acc[k][0] += -parts[k].sum().item(); acc[k][1] += nk.sum().item()
                 acc[f"{k}_weighted"][0] += -(w * parts[k]).sum().item(); acc[f"{k}_weighted"][1] += (w * nk).sum().item()
+        if abrupt:  # 사슬 성분(사슬 + 급변 점수 예측기)의 epoch 선택 기준
+            na = parts["abrupt_n"].to(w.dtype)
+            acc["abrupt"][0] += -parts["abrupt"].sum().item(); acc["abrupt"][1] += na.sum().item()
+            both = parts["path"] + parts["abrupt"]
+            acc["pathall_weighted"][0] += -(w * both).sum().item()
+            acc["pathall_weighted"][1] += (w * (parts["path_n"].to(w.dtype) + na)).sum().item()
         nf = n.to(logp.dtype)
         for k, m in (("weighted", None), ("unweighted", None), ("extubation", batch.strategy == 0), ("maintain", batch.strategy == 1)):
             if k == "weighted":
@@ -141,6 +152,9 @@ def fit(
     if getattr(model.cfg, "discrete_states", False):
         part_keys += ["path", "flow"]
         history.update(val_nll_path=[], val_nll_flow=[])
+    if getattr(model.cfg, "abrupt_cond", False):
+        part_keys += ["abrupt"]
+        history.update(val_nll_abrupt=[])
     best_val, best_epoch, best_state, stale = float("inf"), -1, None, 0
     split = bool(getattr(model, "separate_components", False))
     comp = {c: {"val": float("inf"), "epoch": -1, "state": None, "stale": 0} for c in ("path", "flow")} if split else {}
@@ -172,13 +186,15 @@ def fit(
             history[f"val_nll_{k}"].append(parts[k])
         history["epoch_seconds"].append(time.time() - t0)
         extra = f", 상태 사슬 {parts['path']:.4f}/시각, 연속 {parts['flow']:.4f}/질의" if "path" in parts else ""
+        if "abrupt" in parts:
+            extra += f", 급변 점수 {parts['abrupt']:.4f}/사례"
         log(f"epoch {epoch + 1:3d}  train NLL {train_nll:.4f}  val NLL {val_nll:.4f}"
             f" (발관 {parts['extubation']:.4f}, 유지 {parts['maintain']:.4f}{extra}){_memory_note(device)}")
 
         if split:
             sd = model.state_dict()
             for c, b in comp.items():
-                v = parts[f"{c}_weighted"]
+                v = parts["pathall_weighted"] if c == "path" and "pathall_weighted" in parts else parts[f"{c}_weighted"]
                 if v < b["val"]:
                     b.update(val=v, epoch=epoch, stale=0,
                              state={k: t.detach().cpu().clone() for k, t in sd.items() if model.component_of(k) == c})

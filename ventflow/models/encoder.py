@@ -60,6 +60,9 @@ class ProFITiConfig:
     # True이면 상태 사슬이 전용 이력 인코더를 쓴다. 사슬(p(S|H,a))과 흐름(p(Y_연속|S,H,a))의 매개변수가
     # 겹치지 않아, 학습에서 성분별로 early stopping·epoch 선택을 따로 한다(training.fit).
     state_encoder: bool = False
+    # 급변 점수 s(features/abrupt.py)를 조건으로: 사슬이 이력으로 s의 분포를 예측하고(정규분포), 상태 사슬과 연속 흐름은
+    # s를 조건으로 받는다. 학습은 실제 s, 생성은 예측 분포에서 뽑은 s. discrete_states + path_arch "decoder"가 필요하다.
+    abrupt_cond: bool = False
 
     def to_dict(self) -> dict:
         d = asdict(self)

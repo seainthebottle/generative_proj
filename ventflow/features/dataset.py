@@ -105,6 +105,8 @@ class FeatureSpace:
     cat_vocab: dict[str, list[str]] = field(default_factory=dict)
     # 정적 연속 공변량. 체크포인트마다 저장해, 목록이 늘어도 예전 모델은 학습 때의 목록으로 조립한다.
     static_num: tuple[str, ...] = field(default_factory=lambda: STATIC_NUM_DEFAULT)
+    # 급변 점수 기준(features/abrupt.py의 AbruptReference.to_dict). 없으면 사례에 점수를 넣지 않는다.
+    abrupt: dict | None = None
 
     STATIC_CAT = ("gender", "first_careunit", "admission_type")
 
@@ -131,6 +133,7 @@ class FeatureSpace:
             static_scalers=sc(d["static_scalers"]),
             cat_vocab={k: list(v) for k, v in d["cat_vocab"].items()},
             static_num=tuple(d.get("static_num", STATIC_NUM_LEGACY)),  # 키가 없으면 도입 전 체크포인트
+            abrupt=d.get("abrupt"),
         )
 
     def to_raw(self, var: str, y: np.ndarray) -> np.ndarray:
@@ -148,6 +151,7 @@ class FeatureSpace:
             "static_scalers": {k: vars(s) for k, s in self.static_scalers.items()},
             "cat_vocab": self.cat_vocab,
             "static_num": list(self.static_num),
+            "abrupt": self.abrupt,
             "logit_eps": TR.LOGIT_EPS,
         }
 
@@ -220,6 +224,10 @@ class CaseAssembler:
             hv[m] = fs.hist_scalers[v](TR.hist_transform(v).forward(self.hist.value[m]))
         self.hist_norm = hv.astype(np.float32)
 
+        from .abrupt import AbruptReference
+
+        self.abrupt_ref = AbruptReference.from_dict(fs.abrupt)
+        self._abrupt_cache: dict[int, float] = {}
         self.cases = cases
         self.state_queries = True  # False: support_state·death 질의를 만들지 않는다(이산 상태 사슬 학습)
         self.t0h = hours(cases.t0)
@@ -238,6 +246,35 @@ class CaseAssembler:
             [st[c].map({v: i + 1 for i, v in enumerate(fs.cat_vocab[c])}).fillna(0).to_numpy() for c in fs.STATIC_CAT],
             axis=1,
         ).astype(np.int64)
+
+    def abrupt_parts(self, i: int, hours: int | None = None) -> tuple[np.ndarray, np.ndarray]:
+        """사례 i의 급변 점수 재료: 이전 구간 통계 [V, 2](t₀ 직전 6시간 평균·SD, t₀까지 저장된 값)와 실제 특성 [2V]."""
+        from . import abrupt as AB
+
+        hours = hours or AB.WINDOW_H
+        c = self.cases.iloc[i]
+        t0, end = self.t0h[i], self.end_h[i]
+        tv, tt, tav, tval = self.targ.slice(c.stay_id)
+        codes = self.fs.out_codes
+        hist, fut = {}, {}
+        for v in AB.VARS:
+            m = tv == codes[v]
+            h = m & (tt >= t0 - AB.WINDOW_H) & (tt <= t0) & (tav <= t0)
+            f = m & (tt > t0) & (tt <= t0 + hours) & (tt < end)
+            if h.any():
+                hist[v] = (tt[h] - t0, tval[h])
+            if f.any():
+                fut[v] = (tt[f] - t0, tval[f])
+        return AB.pre_stats(hist, hours), AB.features_real(hist, fut, hours)
+
+    def abrupt_score(self, i: int) -> float:
+        """사례 i의 실제 급변 점수 s(관찰된 전략의 기준). 기준이 없거나 잴 수 없으면 NaN."""
+        if self.abrupt_ref is None:
+            return float("nan")
+        if i not in self._abrupt_cache:
+            _, feat = self.abrupt_parts(i, self.abrupt_ref.hours)
+            self._abrupt_cache[i] = float(self.abrupt_ref.score(feat[None], int(self.cases.action.iat[i]))[0])
+        return self._abrupt_cache[i]
 
     def _out_value(self, var: str, raw: np.ndarray, rng) -> np.ndarray:
         tr = TR.OUTPUT_TRANSFORMS[var]
@@ -301,6 +338,7 @@ class CaseAssembler:
             strategy=int(c.action),
             group_id=int(c.subject_id),
             state_path=state_path(self.hourly_ss[i], self.hourly_death[i]),
+            abrupt=self.abrupt_score(i),
         )
 
 
@@ -308,6 +346,31 @@ def state_path(ss: np.ndarray, death: np.ndarray) -> np.ndarray:
     """시간별 배열(0..24시) → 1..24시 경로. 사망 5, support_state 0..4, 그 밖(퇴실 뒤 등) -1."""
     ss, death = np.asarray(ss)[1:25], np.asarray(death)[1:25]
     return np.where(death == 1, 5, np.where(ss >= 0, ss, -1)).astype(np.int64)
+
+
+def fit_abrupt_reference(asm: "CaseAssembler", positions: np.ndarray, hours: int | None = None,
+                         progress: bool = True):
+    """학습 분할 사례들(positions)의 실제 특성으로 급변 점수 기준을 맞춘다(표준화는 유지 사례, 점수 분위수는 전략별).
+    진행도는 tqdm 막대로 보인다."""
+    from tqdm import tqdm
+
+    from .abrupt import WINDOW_H, AbruptReference
+
+    hours = hours or WINDOW_H
+    act = asm.cases.action.to_numpy()
+    by = {}
+    with tqdm(total=len(positions), desc="급변 점수 기준", unit="사례", disable=not progress) as bar:
+        for a, name in ((0, "발관"), (1, "유지")):
+            pos = positions[act[positions] == a]
+            if not len(pos):
+                continue
+            bar.set_postfix_str(f"{name} 사례")
+            rows = []
+            for p in pos:
+                rows.append(asm.abrupt_parts(int(p), hours)[1])
+                bar.update(1)
+            by[a] = np.stack(rows)
+    return AbruptReference.fit(by, hours=hours)
 
 
 def sample_cases(cases: pd.DataFrame, split: str, k: int, rng: np.random.Generator) -> np.ndarray:

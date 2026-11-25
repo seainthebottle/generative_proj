@@ -78,6 +78,16 @@ python -m ventflow.evaluate --run strategy_v5 --grid --batch-size 8          # �
 python -m ventflow.evaluate --run strategy_v5 --batch-size 8                 # 실제 질의 채점(연속 지표, 격자와의 차이)
 ```
 
+**급변 점수 조건(`--abrupt`).** 사례마다 급변 점수 s(t₀ 전후 생체징후·산소화 변화의 정도, 평균 0·표준편차 1의 연속 점수, `ventflow/features/abrupt.py`)를 만들고, 모델이 이력으로 s를 예측한 뒤 그 s를 조건으로 상태 경로와 연속 경과를 생성합니다. 학습은 실제 s, 생성은 예측 분포에서 뽑은 s입니다.
+
+```bash
+python -m ventflow.train --run strategy_v6 --strategy --discrete-states --abrupt --epochs 80
+python -m ventflow.evaluate --run strategy_v6 --grid --batch-size 8                   # 급변 점수 비례도: heldout_abrupt_val_grid.csv
+python -m ventflow.evaluate --run strategy_v6 --grid --batch-size 8 --abrupt-actual   # 구조 점검: 실제 s로 생성(*_actual)
+```
+
+`--grid` 채점은 어느 모델이든 급변 점수 비례도를 냅니다: 사례마다 실제 s와 생성 경과에서 같은 함수로 잰 s의 평균을 비교한 순위 상관(spearman)과 기울기(slope, 1이면 비례)입니다.
+
 전략 조건 모델을 채점할 때는 관찰된 전략으로 생성하고, **정합성 필터**로 첫 1시간 support_state가 전략과 모순되는 표본(발관인데 침습 환기, 유지인데 침습 환기가 아님)을 버린 뒤 모자란 만큼 다시 뽑습니다(최대 `--max-rounds 4`번). 사례별 버린 비율은 `generation_diagnostics_val.csv`에 남고 화면에 전략별 요약이 나옵니다. `--no-filter`로 끌 수 있습니다.
 
 **positivity(대상 범위).** 이력만 보는 분류기 p(발관|H)를 학습해 사례별로 계산합니다. 기반은 같은 입력의 p(Y|H) 모델입니다.
@@ -144,6 +154,7 @@ python -m ventflow.review.export --runs profiti_row profiti_strategy
 
 - 사례: 분할 안에서 환자당 하나, 발관·유지 관찰 반반(`--n-cases 60`, `--seed 7`).
 - **지정한 환자:** `--subjects 10001234 10005678`을 주면 그 환자들의 사례(발관 사례 전부 + 유지 사례 하나, 환자당 최대 `--max-per-subject 3`)만 분할과 무관하게 넣습니다(→ `review_subjects.html`). 화면에는 subject_id 대신 지정 순서의 번호(P1-1, P1-2, P2-1, …)만 나옵니다. 학습 분할 환자는 "모델이 학습에 본 자료"로 표시됩니다.
+- 색: "발관 대 유지" 보기에서 발관 빨강, 유지 파랑.
 - **보기 방식:** "발관 대 유지"(모델 하나를 골라 같은 이력에서 두 전략의 경과를 겹침), "모델 비교"(조건 하나를 골라 모델끼리 겹침), "직접 선택". 주소 끝에 `#mode=model&cond=maintain` 또는 `#mode=strategy&model=strategy_v4`를 붙여 열 수도 있습니다.
 - **24시간 event 확률:** 사례·조건마다 사망, 재삽관, 구조 환기, 호흡부전 확률(격자 채점과 같은 판정, ABG 기준은 `--abg-every 6`시간마다)과 그 사례의 실제 결과(관찰된 전략에서)를 표로 보여 줍니다. 실제 관측은 관찰된 전략 쪽에만 있습니다.
 - 질의끼리 self-attention하는 모델(strategy_v4까지)은 연속 경로가 중증 쪽으로 치우친다는 경고가 붙습니다(계획서 5.2).

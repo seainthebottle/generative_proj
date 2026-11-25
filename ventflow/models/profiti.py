@@ -192,8 +192,15 @@ class ProFITi(nn.Module):
             self.states = StateDecoder(cfg) if cfg.path_arch == "decoder" else StatePathModel(cfg)
             self.path_cond = PathConditioner(cfg)
             self.state_encoder = ConditionEncoder(cfg) if cfg.state_encoder else None
+            if cfg.abrupt_cond and cfg.path_arch != "decoder":
+                raise ValueError("abrupt_cond에는 path_arch='decoder'가 필요합니다.")
         else:
             self.states = self.path_cond = self.state_encoder = None
+            if cfg.abrupt_cond:
+                raise ValueError("abrupt_cond에는 discrete_states가 필요합니다.")
+        # 생성에서 급변 점수를 어디서 가져오는가: "predict"(예측 분포에서 뽑음, 기본) | "actual"(batch.abrupt, 점검용)
+        self.abrupt_mode = "predict"
+        self.last_abrupt: torch.Tensor | None = None  # 마지막 생성에 쓴 급변 점수 [n, B]
 
     # ----- 성분(상태 사슬 / 흐름) -----
     @property
@@ -210,9 +217,9 @@ class ProFITi(nn.Module):
             return c["memory"], c["memory_valid"]
         return self.state_encoder.encode_history(batch)
 
-    def _path_log_prob(self, mem, valid, path):
+    def _path_log_prob(self, mem, valid, path, s=None):
         if isinstance(self.states, StateDecoder):
-            return self.states.log_prob(mem, valid, path)
+            return self.states.log_prob(mem, valid, path, s)
         return self.states.log_prob(self.states.context(mem, valid), path)
 
     # ----- 질의 정렬 -----
@@ -254,8 +261,18 @@ class ProFITi(nn.Module):
             path = batch.state_path
             if path.shape != (batch.batch_size, N_HOURS):
                 raise ValueError("이산 상태 사슬 모델에는 batch.state_path [B, 24]가 필요합니다.")
-            out["path"], out["path_n"] = self._path_log_prob(*self._state_memory(batch, c), path)
-            h = self.path_cond(h, c["time"], path)
+            mem, valid = self._state_memory(batch, c)
+            s = None
+            if self.cfg.abrupt_cond:
+                s = batch.abrupt
+                if s.shape != (batch.batch_size,):
+                    raise ValueError("급변 조건 모델에는 batch.abrupt [B]가 필요합니다.")
+                mu, sd = self.states.abrupt_dist(mem)
+                known = torch.isfinite(s)
+                ll = -0.5 * ((torch.nan_to_num(s) - mu) / sd) ** 2 - torch.log(sd) - 0.5 * _LOG_2PI
+                out["abrupt"], out["abrupt_n"] = torch.where(known, ll, torch.zeros_like(ll)), known.long()
+            out["path"], out["path_n"] = self._path_log_prob(mem, valid, path, s)
+            h = self.path_cond(h, c["time"], path, s)
         z, logdet = self.flow(y, h, fmask)
         out["flow"] = _masked(-0.5 * (z**2 + _LOG_2PI), fmask).sum(-1) + logdet
         out["flow_n"] = fmask.sum(-1)
@@ -264,9 +281,11 @@ class ProFITi(nn.Module):
     def log_prob(self, batch: ForecastBatch) -> tuple[torch.Tensor, torch.Tensor]:
         """사례별 log p(Y | H) [B]와 로그우도에 들어간 항 수 [B](흐름 질의 + 상태 사슬 시각)."""
         p = self.log_prob_parts(batch)
-        if "path" in p:
-            return p["flow"] + p["path"], p["flow_n"] + p["path_n"]
-        return p["flow"], p["flow_n"]
+        logp, n = p["flow"], p["flow_n"]
+        for k in ("path", "abrupt"):
+            if k in p:
+                logp, n = logp + p[k], n + p[f"{k}_n"]
+        return logp, n
 
     def nll(self, batch: ForecastBatch) -> torch.Tensor:
         """실제 질의 하나당 평균 음의 로그우도."""
@@ -304,24 +323,44 @@ class ProFITi(nn.Module):
         return x.unsqueeze(0).expand(n, *x.shape).reshape(n * x.shape[0], *x.shape[1:])
 
     @torch.no_grad()
+    def draw_abrupt(self, batch: ForecastBatch, n_samples: int, generator: torch.Generator | None = None,
+                    cond: dict | None = None) -> torch.Tensor:
+        """생성에 쓸 급변 점수 [n_samples·B](표본 우선 순서). 예측 분포 N(μ, σ²)에서 뽑고 [−3, 3]으로 자른다.
+
+        abrupt_mode = "actual"이면 batch.abrupt를 쓴다(모르는 사례는 예측 분포에서). 실제 점수를 주면 생성이
+        그만큼 급격해지는지 보는 점검용이다(실제 미래 정보를 쓰므로 예측 성능 평가에는 쓰지 않는다).
+        """
+        c = cond if cond is not None else self.condition(batch)
+        mem, _ = self._state_memory(batch, c)
+        mu, sd = self.states.abrupt_dist(mem)
+        eps = torch.randn(n_samples, mem.shape[0], generator=generator).to(mem.device, mem.dtype)
+        s = (mu.unsqueeze(0) + sd.unsqueeze(0) * eps).clamp(-3.0, 3.0)  # [n, B]
+        if self.abrupt_mode == "actual":
+            a = batch.abrupt.to(s.dtype).unsqueeze(0).expand_as(s)
+            s = torch.where(torch.isfinite(a), a, s)
+        self.last_abrupt = s.detach()
+        return s.reshape(-1)
+
     def sample_paths(self, batch: ForecastBatch, n_samples: int, generator: torch.Generator | None = None,
-                     cond: dict | None = None) -> torch.Tensor:
-        """상태 경로만 [n_samples·B, 24](표본 우선 순서). 0..4 support_state, 5 사망."""
+                     cond: dict | None = None, s: torch.Tensor | None = None) -> torch.Tensor:
+        """상태 경로만 [n_samples·B, 24](표본 우선 순서). 0..4 support_state, 5 사망. s: 급변 점수 [n·B]."""
         c = cond if cond is not None else self.condition(batch)
         mem, valid = self._state_memory(batch, c)
         B = mem.shape[0]
         u = torch.rand(n_samples * B, N_HOURS, generator=generator).to(mem.device, mem.dtype)
         if isinstance(self.states, StateDecoder):
-            p = self.states.sample(mem, valid, u.reshape(n_samples, B, N_HOURS).transpose(0, 1))  # [B, n, 24]
+            sb = None if s is None else s.reshape(n_samples, B).transpose(0, 1)  # [B, n]
+            p = self.states.sample(mem, valid, u.reshape(n_samples, B, N_HOURS).transpose(0, 1), sb)  # [B, n, 24]
             return p.transpose(0, 1).reshape(n_samples * B, N_HOURS)
         return self.states.sample(self._expand(self.states.context(mem, valid), n_samples), u)
 
     def _sample_with_states(self, batch, c, z, h, mask, n, generator) -> torch.Tensor:
         """경로를 뽑고, 그 경로를 조건으로 연속 질의를 흐름에서 뽑은 뒤 상태 질의 자리를 채운다. [n·B, Q]"""
-        path = self.sample_paths(batch, n, generator, cond=c)
+        s = self.draw_abrupt(batch, n, generator, cond=c) if self.cfg.abrupt_cond else None
+        path = self.sample_paths(batch, n, generator, cond=c, s=s)
         time, var = self._expand(c["time"], n), self._expand(c["var"], n)
         fmask = self.flow_mask(var, mask)
-        y = self.flow.inverse(z, self.path_cond(h, time, path), fmask)
+        y = self.flow.inverse(z, self.path_cond(h, time, path, s), fmask)
         idx = hour_index(time)
         dead = (path.gather(1, idx) == DEAD).to(y.dtype)
         ss = carry_alive(path).gather(1, idx).to(y.dtype)

@@ -125,6 +125,20 @@ class StatePathModel(nn.Module):
         return torch.softmax(self.logits(ctx, self.previous(path)), dim=-1)
 
 
+class AbruptEmbed(nn.Module):
+    """급변 점수 s → d차원. 모르는 값(NaN)은 학습되는 "모름" 벡터."""
+
+    def __init__(self, d: int):
+        super().__init__()
+        self.lin = nn.Linear(1, d)
+        self.unk = nn.Parameter(torch.zeros(d))
+
+    def forward(self, s: torch.Tensor) -> torch.Tensor:
+        known = torch.isfinite(s)
+        e = self.lin(torch.nan_to_num(s).unsqueeze(-1))
+        return torch.where(known.unsqueeze(-1), e, self.unk.expand_as(e))
+
+
 class PathConditioner(nn.Module):
     """흐름 조건 h에 상태 경로를 넣는다. 질의 시각의 상태 임베딩 + 경로 토큰(24개)에 cross-attention."""
 
@@ -136,12 +150,15 @@ class PathConditioner(nn.Module):
         self.time_enc = TimeEncoding(d, cfg.horizon_hours)
         self.block = CrossBlock(d, cfg.n_heads, cfg.dim_ff, cfg.dropout)
         self.norm = nn.LayerNorm(d)
+        self.s_emb = AbruptEmbed(d) if getattr(cfg, "abrupt_cond", False) else None
         self.register_buffer("hours", torch.arange(1, N_HOURS + 1, dtype=torch.float32), persistent=False)
 
-    def forward(self, h: torch.Tensor, time: torch.Tensor, path: torch.Tensor) -> torch.Tensor:
-        """h [N, Q, d], time [N, Q], path [N, 24](-1 = 모름) → [N, Q, d]."""
+    def forward(self, h: torch.Tensor, time: torch.Tensor, path: torch.Tensor, s: torch.Tensor | None = None) -> torch.Tensor:
+        """h [N, Q, d], time [N, Q], path [N, 24](-1 = 모름), s [N] 급변 점수 → [N, Q, d]."""
         p = torch.where(path < 0, torch.full_like(path, UNKNOWN), path)
         x = h + self.cur(p.gather(1, hour_index(time)))
+        if self.s_emb is not None and s is not None:
+            x = x + self.s_emb(s).unsqueeze(1)
         tok = self.tok(p) + self.time_enc(self.hours)
         return self.norm(self.block(x, tok, path >= 0))
 
@@ -188,13 +205,26 @@ class StateDecoder(nn.Module):
         self.prev_emb = nn.Embedding(N_STATES + 1, d)
         self.layers = nn.ModuleList(ChainLayer(d, cfg.n_heads, cfg.dim_ff, cfg.dropout) for _ in range(cfg.n_path_layers))
         self.head = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, N_STATES))
+        if getattr(cfg, "abrupt_cond", False):
+            self.s_emb = AbruptEmbed(d)
+            # 급변 점수 예측기 p(s | H, a): 이력 memory의 정적 토큰(전략 포함)에서 정규분포의 평균·로그 표준편차
+            self.abrupt_head = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, d), nn.GELU(), nn.Linear(d, 2))
+        else:
+            self.s_emb = self.abrupt_head = None
         self.register_buffer("hours", torch.arange(1, N_HOURS + 1, dtype=torch.float32), persistent=False)
         self.register_buffer("causal", torch.triu(torch.ones(N_HOURS, N_HOURS, dtype=torch.bool), 1), persistent=False)
 
-    def logits(self, memory, memory_valid, prev: torch.Tensor) -> torch.Tensor:
-        """prev [B, n, L] → [B, n, L, 6]."""
+    def abrupt_dist(self, memory: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """급변 점수 예측 분포: 평균 [B], 표준편차 [B]."""
+        out = self.abrupt_head(memory[:, 0])
+        return out[:, 0], torch.exp(out[:, 1].clamp(-4, 2))
+
+    def logits(self, memory, memory_valid, prev: torch.Tensor, s: torch.Tensor | None = None) -> torch.Tensor:
+        """prev [B, n, L], s [B, n] 급변 점수(없으면 무시) → [B, n, L, 6]."""
         L = prev.shape[-1]
         x = self.time_enc(self.hours[:L]) + self.prev_emb(prev)
+        if self.s_emb is not None and s is not None:
+            x = x + self.s_emb(s).unsqueeze(2)
         for layer in self.layers:
             x = layer(x, memory, memory_valid, self.causal[:L, :L])
         lg = self.head(x)
@@ -202,24 +232,26 @@ class StateDecoder(nn.Module):
         forced[..., DEAD] = 0.0
         return torch.where((prev == DEAD).unsqueeze(-1), forced, lg)
 
-    def log_prob(self, memory, memory_valid, path: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def log_prob(self, memory, memory_valid, path: torch.Tensor, s: torch.Tensor | None = None
+                 ) -> tuple[torch.Tensor, torch.Tensor]:
         prev = StatePathModel.previous(path)
-        lp = F.log_softmax(self.logits(memory, memory_valid, prev.unsqueeze(1))[:, 0], dim=-1)
+        lp = F.log_softmax(self.logits(memory, memory_valid, prev.unsqueeze(1),
+                                       None if s is None else s.unsqueeze(1))[:, 0], dim=-1)
         ll = lp.gather(-1, path.clamp(min=0).unsqueeze(-1)).squeeze(-1)
         free = (path >= 0) & (prev != DEAD)
         return torch.where(free, ll, torch.zeros_like(ll)).sum(-1), free.sum(-1)
 
     @torch.no_grad()
-    def sample(self, memory, memory_valid, u: torch.Tensor) -> torch.Tensor:
-        """u [B, n, 24] 균일 난수 → 경로 [B, n, 24]."""
+    def sample(self, memory, memory_valid, u: torch.Tensor, s: torch.Tensor | None = None) -> torch.Tensor:
+        """u [B, n, 24] 균일 난수, s [B, n] 급변 점수 → 경로 [B, n, 24]."""
         B, n, _ = u.shape
         prev = torch.full((B, n, N_HOURS), UNKNOWN, dtype=torch.long, device=u.device)
         prev[..., 0] = START
         path = torch.empty((B, n, N_HOURS), dtype=torch.long, device=u.device)
         for h in range(N_HOURS):
-            p = torch.softmax(self.logits(memory, memory_valid, prev[..., : h + 1])[..., h, :], dim=-1)
-            s = (torch.cumsum(p, -1) < u[..., h : h + 1]).sum(-1).clamp(max=N_STATES - 1)
-            path[..., h] = s
+            p = torch.softmax(self.logits(memory, memory_valid, prev[..., : h + 1], s)[..., h, :], dim=-1)
+            st = (torch.cumsum(p, -1) < u[..., h : h + 1]).sum(-1).clamp(max=N_STATES - 1)
+            path[..., h] = st
             if h + 1 < N_HOURS:
-                prev[..., h + 1] = s
+                prev[..., h + 1] = st
         return path

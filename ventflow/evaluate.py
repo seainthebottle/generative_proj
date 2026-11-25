@@ -14,6 +14,10 @@ heldout_events_<split>.csv·heldout_events_calibration_<split>.csv (24시간 eve
 heldout_hourly_states_<split>.csv (시간별 support_state 상태 비율과 death 비율: 예측 대 관측, 7장 상태 지표),
 heldout_state_brier_<split>.csv (시간별 6상태 범주 Brier와 관측 비율 기준선, 시간대별 환자 평균).
 
+--grid는 급변 점수 비례도 본다(heldout_abrupt_<split>_grid.csv): 사례마다 실제 급변 점수 s와, 생성 경과에서
+같은 함수(features/abrupt.py)로 잰 s의 평균을 비교한다. 실제로 급변한 환자일수록 생성도 급격해야 한다.
+급변 조건 모델에 --abrupt-actual을 주면 예측 대신 실제 s를 조건으로 생성한다(구조 점검용, 예측 성능 아님).
+
 --grid: 격자 전용 채점. 실제 관측 질의 없이 1시간 격자(+1…+24h) × 모든 출력 변수로 생성해 event와 상태만 채점한다
 (실제 사용과 같은 조건). 사례의 실제 질의로 생성하면 질의 패턴이 미래를 흘리므로(FiO₂ 기록 = 산소 사용, 퇴실·사망 뒤
 질의 없음, 잦은 ABG = 악화) event·상태 지표는 이것을 주 지표로 본다. 산출 파일 이름에 _grid가 붙고 연속 지표는 없다.
@@ -147,7 +151,38 @@ def grid_index(ex, n_out_vars: int) -> np.ndarray:
     return (h - 1) * n_out_vars + ex.query_var
 
 
-def score_grid_case(ex, grid, samples: np.ndarray, fs, abg_every: float | None = 6.0
+def abrupt_compare(g: dict, strategy: int, pre: np.ndarray, s_actual: float, ref) -> dict:
+    """생성 표본의 급변 점수(실제와 같은 함수, 이전 구간 통계는 실제 이력)와 실제 점수."""
+    from ventflow.features import abrupt as AB
+
+    grid = {v: hourly(g["t"], g["names"], g["keep"], v)[:, 1: ref.hours + 1] for v in AB.VARS}
+    s_gen = ref.score(AB.features_grid(pre, grid, ref.hours), strategy)
+    fin = s_gen[np.isfinite(s_gen)]
+    return {"s_actual": s_actual, "s_gen_mean": float(fin.mean()) if len(fin) else np.nan,
+            "s_gen_sd": float(fin.std()) if len(fin) else np.nan}
+
+
+def summarize_abrupt(rows: list[dict], min_cell: int = 10) -> pd.DataFrame:
+    """전략별: 실제 s와 생성 s 평균의 순위 상관(Spearman), 기울기(생성 평균을 실제에 회귀), 평균, 생성 내 퍼짐."""
+    df = pd.DataFrame(rows)
+    out = []
+    for a, name in ((0, "extubation"), (1, "maintain")):
+        d = df[(df.action == a) & np.isfinite(df.s_actual) & np.isfinite(df.s_gen_mean)] if len(df) else df
+        n = len(d)
+        if n < min_cell:
+            out.append({"action": name, "cases": f"<{min_cell}"})
+            continue
+        slope = float(np.polyfit(d.s_actual, d.s_gen_mean, 1)[0])
+        out.append({"action": name, "cases": n,
+                    "spearman": round(float(d.s_actual.rank().corr(d.s_gen_mean.rank())), 3),
+                    "slope": round(slope, 3),
+                    "mean_actual": round(float(d.s_actual.mean()), 3), "sd_actual": round(float(d.s_actual.std()), 3),
+                    "mean_gen": round(float(d.s_gen_mean.mean()), 3), "sd_gen_mean": round(float(d.s_gen_mean.std()), 3),
+                    "within_sd_gen": round(float(d.s_gen_sd.mean()), 3)})
+    return pd.DataFrame(out)
+
+
+def score_grid_case(ex, grid, samples: np.ndarray, fs, abg_every: float | None = 6.0, abrupt_info=None
                     ) -> tuple[pd.DataFrame | None, list[dict], dict | None]:
     """격자 전용 채점: grid_example(ex)로 생성한 표본으로 채점한다.
 
@@ -164,6 +199,8 @@ def score_grid_case(ex, grid, samples: np.ndarray, fs, abg_every: float | None =
     met = query_metrics(g["keep"][:, grid_index(ex, len(fs.out_vars))], o["raw"], o["last"])
     met_df = pd.DataFrame({"subject_id": ex.group_id, "action": ex.strategy, "var": o["names"],
                            "time": ex.query_time, **met})
+    if abrupt_info is not None:  # (기준, 이전 값 [V], 실제 s)
+        hs["abrupt"] = abrupt_compare(g, ex.strategy, abrupt_info[1], abrupt_info[2], abrupt_info[0])
     return met_df, ev_rows, hs
 
 
@@ -259,6 +296,8 @@ def main(argv=None) -> int:
                     help="주면 p(발관|H)가 [x, 1-x] 안인 사례만 채점(대상 범위). 기본은 제외 없음")
     ap.add_argument("--abg-every", type=float, default=6.0,
                     help="격자 채점에서 ABG 기준(PaO₂, 고탄산성)을 판정하는 간격(h). 0이면 매시간 전부(예전 동작)")
+    ap.add_argument("--abrupt-actual", action="store_true",
+                    help="급변 조건 모델을 실제 급변 점수로 생성(구조 점검용: 점수만큼 급격해지는가. 예측 성능이 아님)")
     ap.add_argument("--grid", action="store_true",
                     help="격자 전용 채점: 실제 질의 없이 1시간 격자로 생성해 event·상태만 채점(파일 이름 _grid)")
     ap.add_argument("--split", default="val", choices=["val", "test"])
@@ -297,6 +336,21 @@ def main(argv=None) -> int:
     asm = CaseAssembler(fs, obs, target_obs, hourly, cases, stays)
     # 학습 때 검증 표집과 같은 규칙·seed
     pos = sample_cases(cases, args.split, args.k, np.random.default_rng(args.seed + 1))
+    abrupt_ref = None
+    if args.grid:  # 급변 점수 비례도: 모델의 기준을 쓰고, 없으면 학습 분할에서 같은 규칙으로 맞춘다
+        from ventflow.features.abrupt import AbruptReference
+        from ventflow.features.dataset import fit_abrupt_reference
+
+        abrupt_ref = AbruptReference.from_dict(fs.abrupt)
+        if abrupt_ref is None:
+            abrupt_ref = fit_abrupt_reference(asm, sample_cases(cases, "train", args.k, np.random.default_rng(args.seed + 7)))
+            asm.abrupt_ref = abrupt_ref
+            print("급변 점수 기준: 모델에 없어 학습 분할에서 맞춤")
+    if args.abrupt_actual:
+        if not getattr(model.cfg, "abrupt_cond", False):
+            ap.error("--abrupt-actual은 급변 조건 모델(--abrupt로 학습)에만 쓴다.")
+        model.abrupt_mode = "actual"
+        print("주의: 실제 급변 점수로 생성합니다(구조 점검용, 예측 성능 아님)")
     examples = [asm.example(i, rng=None) for i in pos]
     names = np.array(fs.out_vars)
     print(f"{args.split} 사례 {len(examples):,}, 장치 {device}")
@@ -331,6 +385,9 @@ def main(argv=None) -> int:
     # event 판정·사후 제약용 support_state·death 1시간 격자(이미 있는 질의는 그대로 쓴다)
     evt_pairs = [(float(h), fs.out_codes[v]) for h in range(1, HOURS + 1) for v in ("support_state", "death")]
     rows, diags, event_rows, hourly_items = [], [], [], []
+    from tqdm import tqdm
+
+    bar = tqdm(total=len(examples), desc="생성·채점" + (" (격자)" if args.grid else ""), unit="사례")
     for s in range(0, len(examples), args.batch_size):
         orig = examples[s : s + args.batch_size]
         if args.grid:
@@ -348,7 +405,9 @@ def main(argv=None) -> int:
             if not in_scope[s + b]:
                 continue
             if args.grid:
-                met_df, ev_rows, hs = score_grid_case(ex, chunk[b], per_ex[b], fs, args.abg_every or None)
+                p_i = int(pos[s + b])
+                info = (abrupt_ref, asm.abrupt_parts(p_i, abrupt_ref.hours)[0], asm.abrupt_score(p_i))
+                met_df, ev_rows, hs = score_grid_case(ex, chunk[b], per_ex[b], fs, args.abg_every or None, info)
             else:
                 met_df, ev_rows, hs = score_case(ex, chunk[b], per_ex[b], fs)
             if hs is not None:  # 표본이 하나도 없으면 실패 사례(진단에 기록)
@@ -356,10 +415,13 @@ def main(argv=None) -> int:
                     rows.append(met_df)
                 event_rows += ev_rows
                 hourly_items.append(hs)
+        bar.update(len(orig))  # 이 묶음의 생성·채점이 끝난 뒤
+    bar.close()
     suffix = f"_w{args.w:g}" if sampler is not None and args.w != 1.0 else ""
     suffix += "_nofilter" if args.no_filter and sampler is None else ""
     suffix += f"_pos{args.positivity_min:g}" if args.positivity_min is not None else ""
     suffix += "_grid" if args.grid else ""
+    suffix += "_actual" if args.abrupt_actual else ""  # 실제 급변 점수로 생성한 점검 결과는 따로
     if args.grid:
         print("격자 전용 채점: 실제 관측 질의 없이 1시간 격자 × 모든 출력 변수로 생성. "
               "1차 지표는 실제 측정값 대 ⌈t⌉시 격자 생성값")
@@ -380,6 +442,14 @@ def main(argv=None) -> int:
         parts.append(summarize(df[df.action == a]).assign(action=name))
     table = pd.concat(parts, ignore_index=True)
     table.to_csv(run / f"heldout_forecast_{args.split}{suffix}.csv", index=False)
+    if args.grid:
+        rows_ab = [dict(h["abrupt"], action=h["action"], subject_id=h["subject_id"]) for h in hourly_items if "abrupt" in h]
+        ab = summarize_abrupt(rows_ab)
+        ab.to_csv(run / f"heldout_abrupt_{args.split}{suffix}.csv", index=False)
+        with pd.option_context("display.width", 200):
+            print("급변 점수 비례도(관찰된 전략별): 실제 s 대 생성 경과의 s 평균 — 순위 상관, 기울기(1이면 비례), 평균·퍼짐")
+            print("  within_sd_gen: 한 사례 안 생성 표본들의 s 퍼짐(평균)")
+            print(ab.to_string(index=False))
     hs_df = summarize_hourly_states(hourly_items)
     hs_df.to_csv(run / f"heldout_hourly_states_{args.split}{suffix}.csv", index=False)
     with pd.option_context("display.width", 220):

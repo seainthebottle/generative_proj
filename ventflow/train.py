@@ -107,6 +107,8 @@ def main(argv=None) -> int:
                     help="상태 사슬 구조. ctx는 strategy_v3의 예전 구조(비교용)")
     ap.add_argument("--shared-state-encoder", action="store_true",
                     help="상태 사슬이 흐름과 이력 인코더를 공유(strategy_v3 방식). 기본은 전용 인코더 + 성분별 epoch 선택")
+    ap.add_argument("--abrupt", action="store_true",
+                    help="급변 점수 s를 조건으로(이력으로 s를 예측, 상태 사슬·연속 흐름이 s를 조건으로). --discrete-states 필요")
     ap.add_argument("--m1", default=str(PROJECT_ROOT / "data" / "m1"))
     ap.add_argument("--m2", default=str(PROJECT_ROOT / "data" / "m2"))
     args = ap.parse_args(argv)
@@ -128,6 +130,17 @@ def main(argv=None) -> int:
     fs = fit_feature_space(obs, target_obs, hourly, cases, stays, train_stays)
     asm = CaseAssembler(fs, obs, target_obs, hourly, cases, stays)
     asm.state_queries = not args.discrete_states  # 이산 사슬은 state_path로 배우므로 상태 질의가 필요 없다
+    if args.abrupt:
+        if not args.discrete_states:
+            ap.error("--abrupt에는 --discrete-states가 필요하다.")
+        from ventflow.features.dataset import fit_abrupt_reference
+
+        t1 = time.time()
+        ref_pos = sample_cases(cases, "train", args.k, np.random.default_rng(args.seed + 7))
+        ref = fit_abrupt_reference(asm, ref_pos)
+        fs.abrupt = ref.to_dict()
+        asm.abrupt_ref = ref
+        print(f"급변 점수 기준: 학습 분할 사례 {len(ref_pos):,}개, {time.time() - t1:.0f}s")
     print(f"입력 준비 {time.time() - t:.0f}s")
 
     val_pos = sample_cases(cases, "val", args.k, np.random.default_rng(args.seed + 1))
@@ -164,6 +177,7 @@ def main(argv=None) -> int:
         cfg_model.ss_center, cfg_model.ss_scale = float(ss.center), float(ss.scale)
         cfg_model.path_arch = args.path_arch
         cfg_model.state_encoder = not args.shared_state_encoder
+        cfg_model.abrupt_cond = args.abrupt
     model = ProFITi(cfg_model)
     cfg = TrainConfig(
         epochs=args.epochs, batch_size=args.batch_size, lr=args.lr, patience=args.patience,
@@ -177,6 +191,7 @@ def main(argv=None) -> int:
         "feature_space": fs.to_dict(),
         "strategy_conditioned": args.strategy,
         "discrete_states": args.discrete_states,
+        "abrupt_cond": args.abrupt,
         "cases": {sp: int((cases.split == sp).sum()) for sp in ("train", "val", "test")},
         "val_sample": {"cases": len(val_examples), "extubation": int((cases.action.to_numpy()[val_pos] == 0).sum())},
         "train_epoch_ratio": ratios,
@@ -189,7 +204,8 @@ def main(argv=None) -> int:
     print(json.dumps({k: hist[k] for k in ("best_epoch", "best_val_nll", "best_val_nll_unweighted",
                                           "best_val_nll_extubation", "best_val_nll_maintain",
                                           "best_val_nll_path", "best_val_nll_flow",
-                                          "best_epoch_path", "best_epoch_flow") if k in hist}, ensure_ascii=False))
+                                          "best_epoch_path", "best_epoch_flow", "best_val_nll_abrupt") if k in hist},
+                     ensure_ascii=False))
     print(f"저장: {out / 'model.pt'}, {out / 'report.json'}")
     return 0
 
