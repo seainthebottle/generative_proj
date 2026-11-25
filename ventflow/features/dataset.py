@@ -247,32 +247,33 @@ class CaseAssembler:
             axis=1,
         ).astype(np.int64)
 
-    def abrupt_parts(self, i: int, hours: int | None = None) -> tuple[np.ndarray, np.ndarray]:
-        """사례 i의 급변 점수 재료: 이전 구간 통계 [V, 2](t₀ 직전 6시간 평균·SD, t₀까지 저장된 값)와 실제 특성 [2V]."""
+    def abrupt_parts(self, i: int, hours: int | None = None, variables=None) -> tuple[np.ndarray, np.ndarray]:
+        """사례 i의 급변 점수 재료: 이전 구간 통계 [V, 2](t₀ 직전 hours시간 평균·SD, t₀까지 저장된 값)와 실제 특성 [2V]."""
         from . import abrupt as AB
 
         hours = hours or AB.WINDOW_H
+        variables = tuple(variables or AB.VARS)
         c = self.cases.iloc[i]
         t0, end = self.t0h[i], self.end_h[i]
         tv, tt, tav, tval = self.targ.slice(c.stay_id)
         codes = self.fs.out_codes
         hist, fut = {}, {}
-        for v in AB.VARS:
+        for v in variables:
             m = tv == codes[v]
-            h = m & (tt >= t0 - AB.WINDOW_H) & (tt <= t0) & (tav <= t0)
+            h = m & (tt >= t0 - hours) & (tt <= t0) & (tav <= t0)
             f = m & (tt > t0) & (tt <= t0 + hours) & (tt < end)
             if h.any():
                 hist[v] = (tt[h] - t0, tval[h])
             if f.any():
                 fut[v] = (tt[f] - t0, tval[f])
-        return AB.pre_stats(hist, hours), AB.features_real(hist, fut, hours)
+        return AB.pre_stats(hist, hours, variables), AB.features_real(hist, fut, hours, variables)
 
     def abrupt_score(self, i: int) -> float:
         """사례 i의 실제 급변 점수 s(관찰된 전략의 기준). 기준이 없거나 잴 수 없으면 NaN."""
         if self.abrupt_ref is None:
             return float("nan")
         if i not in self._abrupt_cache:
-            _, feat = self.abrupt_parts(i, self.abrupt_ref.hours)
+            _, feat = self.abrupt_parts(i, self.abrupt_ref.hours, self.abrupt_ref.vars)
             self._abrupt_cache[i] = float(self.abrupt_ref.score(feat[None], int(self.cases.action.iat[i]))[0])
         return self._abrupt_cache[i]
 
@@ -354,7 +355,7 @@ def fit_abrupt_reference(asm: "CaseAssembler", positions: np.ndarray, hours: int
     진행도는 tqdm 막대로 보인다."""
     from tqdm import tqdm
 
-    from .abrupt import WINDOW_H, AbruptReference
+    from .abrupt import VARS, WINDOW_H, AbruptReference
 
     hours = hours or WINDOW_H
     act = asm.cases.action.to_numpy()
@@ -367,10 +368,10 @@ def fit_abrupt_reference(asm: "CaseAssembler", positions: np.ndarray, hours: int
             bar.set_postfix_str(f"{name} 사례")
             rows = []
             for p in pos:
-                rows.append(asm.abrupt_parts(int(p), hours)[1])
+                rows.append(asm.abrupt_parts(int(p), hours, VARS)[1])
                 bar.update(1)
             by[a] = np.stack(rows)
-    return AbruptReference.fit(by, hours=hours)
+    return AbruptReference.fit(by, hours=hours, variables=VARS)
 
 
 def sample_cases(cases: pd.DataFrame, split: str, k: int, rng: np.random.Generator) -> np.ndarray:

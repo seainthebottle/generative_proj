@@ -123,11 +123,12 @@ def select_subjects(cases, subjects: Sequence[int], max_per: int, rng: np.random
     return np.asarray(pos, dtype=int), names
 
 
-def select_cases(cases, split: str, n_cases: int, rng: np.random.Generator) -> np.ndarray:
-    """분할 안에서 환자당 사례 하나, 발관·유지 반반. cases의 위치 배열(표시 순서)."""
+def select_cases(cases, split: str, n_cases: int, rng: np.random.Generator, only: int | None = None) -> np.ndarray:
+    """분할 안에서 환자당 사례 하나, 발관·유지 반반(only를 주면 그 전략 관찰만). cases의 위치 배열(표시 순서)."""
     pos = np.flatnonzero((cases.split == split).to_numpy())
     picked = []
-    for action, n in ((0, n_cases // 2), (1, n_cases - n_cases // 2)):
+    plan = ((only, n_cases),) if only is not None else ((0, n_cases // 2), (1, n_cases - n_cases // 2))
+    for action, n in plan:
         cand = pos[(cases.action.to_numpy()[pos] == action)]
         cand = cand[rng.permutation(len(cand))]
         subj = cases.subject_id.to_numpy()[cand]
@@ -139,6 +140,48 @@ def select_cases(cases, split: str, n_cases: int, rng: np.random.Generator) -> n
 
 
 REVIEW_EVENTS = ("death", "reintubation", "rescue_ventilation", "respiratory_failure")
+
+
+def _num(x, nd: int):
+    return round(float(x), nd) if x is not None and np.isfinite(x) else None
+
+
+def actual_abrupt(ref, pre: np.ndarray, feat: np.ndarray, action: int) -> dict:
+    """실제 경과의 급변 지수: A(유지 사례 기준 표준화 크기), 같은 전략 학습 사례 중 백분위, 정규 점수 s,
+    유지 95백분위 초과 여부, 변수별 이전·이후 평균과 SD 비."""
+    from ventflow.features import abrupt as AB
+
+    A = float(ref.magnitude(feat[None])[0])
+    q = ref.score_q.get(int(action))
+    pct = float(AB._pct(np.array([A]), q)[0]) if q is not None else np.nan
+    mnt = ref.score_q.get(1)
+    p95 = float(np.interp(95.0, AB._P, mnt)) if mnt is not None else np.nan
+    V = len(ref.vars)
+    per = {}
+    for j, v in enumerate(ref.vars):
+        dmu, lsr = feat[j], feat[V + j]
+        if np.isfinite(dmu) or np.isfinite(lsr):
+            per[v] = {"pre": _num(pre[j, 0], 1), "post": _num(pre[j, 0] + dmu, 1), "dmu": _num(dmu, 1),
+                      "sd_ratio": _num(np.exp(lsr), 2) if np.isfinite(lsr) else None}
+    return {"hours": int(ref.hours), "A": _num(A, 2), "pct": _num(pct, 0), "s": _num(float(ref.score(feat[None], int(action))[0]), 2),
+            "mnt_p95": _num(p95, 2), "over_mnt_p95": bool(np.isfinite(A) and np.isfinite(p95) and A > p95),
+            "vars": per}
+
+
+def generated_abrupt(ref, pre: np.ndarray, pp: np.ndarray, variables: Sequence[str], strategy: int) -> dict:
+    """사후 처리한 격자 표본 [n, T, V]의 급변 지수(실제와 같은 함수, 이전 구간은 실제 이력)."""
+    from ventflow.features import abrupt as AB
+
+    grid = {v: pp[:, :, list(variables).index(v)] for v in ref.vars if v in variables}
+    if not grid:
+        return {}
+    F = AB.features_grid(pre, grid, ref.hours, ref.vars)
+    s, A = ref.score(F, strategy), ref.magnitude(F)
+    s, A = s[np.isfinite(s)], A[np.isfinite(A)]
+    if not len(s):
+        return {}
+    return {"s_mean": _num(s.mean(), 2), "s_sd": _num(s.std(), 2), "A_med": _num(np.median(A), 2),
+            "A_q90": _num(np.quantile(A, 0.9), 2)}
 
 
 def _flat(samples: np.ndarray, times: np.ndarray, variables: Sequence[str]):
@@ -190,8 +233,10 @@ def observed_events(d: dict, variables: Sequence[str]) -> dict:
 
 
 def build_payload(forecasters: Sequence[Forecaster], displays: list[dict], sample_fn, grid: QueryGrid,
-                  n_samples: int, n_paths: int, meta: dict, abg_every: float | None = 6.0) -> dict:
-    """sample_fn(forecaster, condition) → [B, n, T, V]. 실제 자료 없이도 시험할 수 있게 분리한다."""
+                  n_samples: int, n_paths: int, meta: dict, abg_every: float | None = 6.0,
+                  abrupt_pre: list | None = None) -> dict:
+    """sample_fn(forecaster, condition) → [B, n, T, V]. 실제 자료 없이도 시험할 수 있게 분리한다.
+    abrupt_pre: 사례별 t₀ 직전 구간 통계 [V, 2]. 주면 급변 기준이 있는 모델의 생성 경로 급변 지수를 넣는다."""
     series, per_case = [], [dict(d, id=d.get("id") or f"C{i + 1:03d}", forecasts={}, events={})
                             for i, d in enumerate(displays)]
     for case in per_case:
@@ -211,6 +256,9 @@ def build_payload(forecasters: Sequence[Forecaster], displays: list[dict], sampl
                 case["forecasts"][sid] = summarize(pp, grid.variables, n_paths)
                 strat = cond.strategy if cond.strategy is not None else case["observed"]
                 case["events"][sid] = grid_events(pp, grid.times, grid.variables, strat, abg_every)
+                ref = getattr(f, "abrupt_ref", None)
+                if ref is not None and abrupt_pre is not None:
+                    case.setdefault("abrupt_gen", {})[sid] = generated_abrupt(ref, abrupt_pre[b], pp, grid.variables, strat)
                 if b < len(diags):
                     keep = ("discard_frac", "n_kept", "failed", "ess_frac", "low_ess")
                     # 전략 없는 모델의 discard_frac처럼 해당 없는 값(NaN)은 null로 둔다(JSON은 NaN을 못 담는다)
@@ -254,6 +302,9 @@ def main(argv=None) -> int:
                     help="지정한 환자(subject_id)의 사례만. 분할과 무관. 화면에는 P1, P2, …로만 표시")
     ap.add_argument("--max-per-subject", type=int, default=3, help="--subjects에서 환자당 최대 사례 수")
     ap.add_argument("--abg-every", type=float, default=6.0, help="event 확률의 ABG 기준 판정 간격(h). 0이면 매시간")
+    ap.add_argument("--only", default="all", choices=["all", "extubation", "maintain"],
+                    help="이 전략을 관찰한 사례만(--n-cases개 모두). --subjects와 함께 쓰지 않는다")
+    ap.add_argument("--sort-abrupt", action="store_true", help="실제 급변 지수가 큰 사례부터 표시(급변 기준이 있는 모델이 필요)")
     ap.add_argument("--out", default=None, help="기본: outputs/review/review_<split>.html (--subjects면 review_subjects.html)")
     ap.add_argument("--m1", default=str(PROJECT_ROOT / "data" / "m1"))
     ap.add_argument("--m2", default=str(PROJECT_ROOT / "data" / "m2"))
@@ -281,8 +332,35 @@ def main(argv=None) -> int:
         if n_train:
             print(f"  주의: {n_train}개 사례가 학습 분할입니다(모델이 학습에 본 환자). 화면에 표시됩니다.")
     else:
-        pos = select_cases(ctx.cases, args.split, args.n_cases, rng)
+        only = {"all": None, "extubation": 0, "maintain": 1}[args.only]
+        pos = select_cases(ctx.cases, args.split, args.n_cases, rng, only)
         displays = [dict(ctx.display(int(p)), split=args.split) for p in pos]
+    # 급변 지수: 급변 기준이 있는 첫 모델의 기준으로 실제 경과를 재고, 급변 조건 모델은 이력만으로 낸 예측도 넣는다
+    abrupt_pre = None
+    ab = next((f for f in forecasters if getattr(f, "abrupt_ref", None) is not None), None)
+    if ab is not None:
+        ref, asm = ab.abrupt_ref, ctx.assembler(ab.fs)
+        parts = [asm.abrupt_parts(int(p), ref.hours, ref.vars) for p in pos]
+        for d, (pre, feat) in zip(displays, parts):
+            d["abrupt"] = actual_abrupt(ref, pre, feat, int(d["observed"]))
+        order = np.arange(len(pos))
+        if args.sort_abrupt:  # 실제 급변 지수가 큰 사례부터(잴 수 없는 사례는 끝)
+            A = np.array([d["abrupt"]["A"] if d["abrupt"]["A"] is not None else -np.inf for d in displays])
+            order = np.argsort(-A, kind="stable")
+        pos = pos[order]
+        displays = [displays[k] for k in order]
+        abrupt_pre = [parts[k][0] for k in order]
+        for f in forecasters:
+            if not hasattr(f, "abrupt_prediction"):
+                continue
+            fasm = ctx.assembler(f.fs)
+            exs = [fasm.example(int(p), rng=None) for p in pos]
+            for key, strat in (("extubation", 0), ("maintain", 1)):
+                pred = f.abrupt_prediction(exs, strat)
+                if pred is None:
+                    break
+                for d, (mu, sd) in zip(displays, pred):
+                    d.setdefault("abrupt_pred", {}).setdefault(f.name, {})[key] = {"mu": _num(mu, 2), "sd": _num(sd, 2)}
     if args.propensity:
         from ventflow.features.dataset import FeatureSpace
         from ventflow.guidance.classifier import load_classifier, propensity_extubation
@@ -313,7 +391,7 @@ def main(argv=None) -> int:
             "positivity_min": args.positivity_min,
             "created": time.strftime("%Y-%m-%d %H:%M")}
     payload = build_payload(forecasters, displays, sample_fn, grid, args.samples, args.paths, meta,
-                            abg_every=args.abg_every or None)
+                            abg_every=args.abg_every or None, abrupt_pre=abrupt_pre)
     default = "review_subjects.html" if args.subjects else f"review_{args.split}.html"
     out = Path(args.out) if args.out else PROJECT_ROOT / "outputs" / "review" / default
     out.parent.mkdir(parents=True, exist_ok=True)

@@ -16,9 +16,11 @@
 ③ A를 이력(t₀ 이전 정보)만으로 예측할 수 있는가: 학습 분할 발관 사례로 간단한 모델(gradient boosting)을 맞추고
    검증 분할에서 순위 상관과 AUROC(상위 20%를 급변으로 볼 때)를 본다.
 변수별 결과도 함께 낸다. RR·FiO₂·PaO₂의 이전 값은 인공호흡 중 기계 기록·설정 아래 값이라, 발관 사례의 변화에
-측정 방식 전환이 섞인다. 그래서 생리 지표만(HR, MAP, SpO₂)으로 만든 A도 따로 낸다.
+측정 방식 전환이 섞인다. 그래서 생리 지표만(HR, MAP, SpO₂)으로 만든 A_physio와, 여기에 RR을 더한 A_physio_rr
+(모델이 쓰는 현재 정의, features/abrupt.py)도 따로 낸다. 전후 구간 길이는 --window(기본 6시간).
 
-    python -m ventflow.evaluation.abrupt
+    python -m ventflow.evaluation.abrupt                 # 전후 6시간
+    python -m ventflow.evaluation.abrupt --window 12     # 12시간 구간(비교용)
 산출: outputs/abrupt_check/*.csv. 화면에는 집계만, 10 미만 셀은 숨긴다.
 """
 
@@ -33,11 +35,13 @@ import pandas as pd
 
 VARS = ("rr", "hr", "spo2", "map", "fio2", "pao2")
 PHYSIO = ("hr", "map", "spo2")  # 발관 전후 같은 방식으로 재는 지표
+PHYSIO_RR = ("hr", "map", "spo2", "rr")  # 모델이 쓰는 현재 정의
 EPS = {"rr": 1.0, "hr": 1.0, "spo2": 0.5, "map": 1.0, "fio2": 0.01, "pao2": 5.0}
-WIN = 6.0
+WIN = 6.0  # 전후 구간 길이(h). --window로 바꾼다
 MIN_SD_N = 3
 MIN_CELL = 10
 TOP_FRAC = 0.2
+SCORES = ("A", "A_physio", "A_physio_rr")
 
 
 def window_stats(times, values, lo: float, hi: float, left_closed: bool) -> tuple[float, float, int]:
@@ -71,7 +75,7 @@ def history_features(d: dict) -> dict:
             m = t >= -w
             out[f"h_{v}_mean{w}"] = float(x[m].mean()) if m.any() else np.nan
             out[f"h_{v}_sd{w}"] = float(x[m].std(ddof=1)) if m.sum() >= MIN_SD_N else np.nan
-        m = t >= -WIN
+        m = t >= -6
         out[f"h_{v}_n6"] = int(m.sum())
         out[f"h_{v}_slope6"] = float(np.polyfit(t[m], x[m], 1)[0]) if m.sum() >= MIN_SD_N and np.ptp(t[m]) > 0 else np.nan
     return out
@@ -143,8 +147,12 @@ def main(argv=None) -> int:
     ap.add_argument("--m2", default=str(PROJECT_ROOT / "data" / "m2"))
     ap.add_argument("--n-maintain", type=int, default=6000, help="분할별 유지 사례 표본 수(환자당 하나)")
     ap.add_argument("--seed", type=int, default=7)
+    ap.add_argument("--window", type=float, default=6.0, help="전후 구간 길이(h)")
     ap.add_argument("--out", default=str(PROJECT_ROOT / "outputs" / "abrupt_check"))
     args = ap.parse_args(argv)
+    global WIN
+    WIN = float(args.window)
+    print(f"전후 구간: {WIN:g}시간")
 
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -174,6 +182,7 @@ def main(argv=None) -> int:
     scale = fit_scale(df[(df.split == "train") & (df.action == 1)], chg)  # 유지 사례(평탄한 기준)
     df["A"] = composite(df, scale)
     df["A_physio"] = composite(df, scale, PHYSIO)
+    df["A_physio_rr"] = composite(df, scale, PHYSIO_RR)
 
     pd.set_option("display.width", 220)
     # 변수별: 발관 대 유지의 표준화 특성(|z|) 중앙값과 90백분위
@@ -197,7 +206,7 @@ def main(argv=None) -> int:
 
     # ① ② 급변 정도 A의 분포
     res = []
-    for col in ("A", "A_physio"):
+    for col in SCORES:
         for sp in ("train", "val"):
             a = df.loc[(df.split == sp) & (df.action == 0), col].to_numpy()
             b = df.loc[(df.split == sp) & (df.action == 1), col].to_numpy()
@@ -205,9 +214,9 @@ def main(argv=None) -> int:
     res = pd.DataFrame(res)
     res.to_csv(out / "distribution.csv", index=False)
     print("\n① ② 급변 정도 A 분포: 발관(ext) 대 유지(mnt) 분위수, 발관 중 유지 95백분위를 넘는 비율(유지는 정의상 5%)")
-    print("  A = 모든 지표, A_physio = HR·MAP·SpO₂만")
+    print("  A = 모든 지표, A_physio = HR·MAP·SpO₂, A_physio_rr = HR·MAP·SpO₂·RR(현재 정의)")
     print(res.to_string(index=False))
-    for col in ("A", "A_physio"):  # 발관 사례 분포 모양(구간별 사례 수)
+    for col in SCORES:  # 발관 사례 분포 모양(구간별 사례 수)
         a = df.loc[(df.split == "train") & (df.action == 0), col].dropna()
         cnt = pd.cut(a, [0, 0.5, 1, 1.5, 2, 3, 4, 6, np.inf], right=False).value_counts(sort=False)
         print(f"  [train 발관] {col} 구간별 사례 수: " + ", ".join(
@@ -216,7 +225,7 @@ def main(argv=None) -> int:
     # ③ 이력만으로 A를 예측할 수 있는가(발관 사례)
     feats = [c for c in df.columns if c.startswith(("h_", "s_"))]
     pred = []
-    for col in ("A", "A_physio"):
+    for col in SCORES:
         tr = df[(df.split == "train") & (df.action == 0) & np.isfinite(df[col])]
         va = df[(df.split == "val") & (df.action == 0) & np.isfinite(df[col])]
         if len(tr) < 50 or len(va) < MIN_CELL:

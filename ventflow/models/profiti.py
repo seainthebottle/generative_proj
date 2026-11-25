@@ -194,6 +194,8 @@ class ProFITi(nn.Module):
             self.state_encoder = ConditionEncoder(cfg) if cfg.state_encoder else None
             if cfg.abrupt_cond and cfg.path_arch != "decoder":
                 raise ValueError("abrupt_cond에는 path_arch='decoder'가 필요합니다.")
+            if getattr(cfg, "abrupt_film", False) and not cfg.abrupt_cond:
+                raise ValueError("abrupt_film에는 abrupt_cond가 필요합니다.")
         else:
             self.states = self.path_cond = self.state_encoder = None
             if cfg.abrupt_cond:

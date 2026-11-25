@@ -285,6 +285,8 @@ function buildList() {
     el("span", { text: c.id + " " }, left);
     el("small", { text: readyCount(c) ? `준비 ${readyCount(c)}` : "" }, left);
     if (c.p_extubation !== undefined) el("small", { text: ` · p ${c.p_extubation < 0.01 ? "<0.01" : c.p_extubation.toFixed(2)}${lowPos(c) ? " ⚠" : ""}` }, left);
+    if (c.abrupt && c.abrupt.A !== null) el("small", { text: ` · 급변 ${c.abrupt.A.toFixed(1)}${c.abrupt.pct !== null ? ` (${c.abrupt.pct}%)` : ""}${c.abrupt.over_mnt_p95 ? " ▲" : ""}`,
+      title: "실제 급변 지수 A (같은 전략 학습 사례 중 백분위). ▲ 유지 사례 95백분위 초과" }, left);
     el("span", { class: "badge" + (c.split === "train" ? " warn" : ""), text: STRAT[c.observed] + " 관찰" + (c.split && c.split !== META.split ? ` · ${c.split}` : ""),
       title: c.split === "train" ? "학습 분할: 모델이 학습에 본 환자" : "" }, b);
     b.onclick = () => { S.idx = i; buildList(); render(); };
@@ -545,6 +547,50 @@ function eventTable(main, c) {
   }
 }
 
+// ------------------------------------------------------------------ 급변 지수
+const AB_LABEL = { hr: "심박수", map: "평균 동맥압", spo2: "SpO₂", rr: "호흡수" };
+function fmtA(x, nd = 2) { return x === null || x === undefined ? "–" : Number(x).toFixed(nd); }
+function abruptPanel(main, c) {
+  const a = c.abrupt;
+  if (!a) return;
+  const hh = a.hours || 6;
+  el("h3", { text: `급변 지수 (t₀ 전 ${hh}시간 대비 후 ${hh}시간, ${Object.keys(a.vars || {}).map(v => AB_LABEL[v] || v).join("·")}의 평균과 변동)` }, main);
+  const box = el("div", { class: "ready", "aria-label": "실제 급변 지수" }, main);
+  el("span", { text: "실제", style: "border:0;padding-left:0" }, box);
+  el("span", { text: `A ${fmtA(a.A)}`, title: "유지 사례 분포로 표준화한 변화 크기 √(평균 z²). 0에 가까울수록 평탄" }, box);
+  el("span", { text: `${STRAT[c.observed]} 학습 사례 중 ${a.pct === null ? "–" : a.pct + "백분위"} (s ${fmtA(a.s)})` }, box);
+  el("span", { class: a.over_mnt_p95 ? "n" : "y", text: a.over_mnt_p95 ? `유지 95백분위(${fmtA(a.mnt_p95)}) 초과` : `유지 95백분위(${fmtA(a.mnt_p95)}) 이하` }, box);
+  const wrap = el("div", { class: "tablewrap" }, main), t = el("table", { class: "evt" }, wrap);
+  const hr = el("tr", {}, el("thead", {}, t));
+  for (const h of ["변수", "이전 평균", "이후 평균", "평균 변화", "변동(SD) 비"]) el("th", { text: h }, hr);
+  const tb = el("tbody", {}, t);
+  for (const [v, r] of Object.entries(a.vars || {})) {
+    const tr = el("tr", {}, tb);
+    el("td", { text: AB_LABEL[v] || v }, tr);
+    el("td", { class: "num", text: fmtA(r.pre, 1) }, tr);
+    el("td", { class: "num", text: fmtA(r.post, 1) }, tr);
+    el("td", { class: "num", text: r.dmu === null ? "–" : (r.dmu > 0 ? "+" : "") + r.dmu.toFixed(1) }, tr);
+    el("td", { class: "num", text: r.sd_ratio === null ? "– (측정 3개 미만)" : "×" + r.sd_ratio.toFixed(2) }, tr);
+  }
+  const ss = active().filter(s => (c.abrupt_gen || {})[s.id] && Object.keys(c.abrupt_gen[s.id]).length);
+  if (!ss.length) return;
+  const w2 = el("div", { class: "tablewrap" }, main), t2 = el("table", { class: "evt" }, w2);
+  const h2 = el("tr", {}, el("thead", {}, t2));
+  for (const h of ["생성", "예측 s (이력만)", "생성 경로 s 평균 ± SD", "생성 경로 A 중앙값", "생성 경로 A 90%"]) el("th", { text: h }, h2);
+  const tb2 = el("tbody", {}, t2);
+  for (const s of ss) {
+    const g = c.abrupt_gen[s.id], p = ((c.abrupt_pred || {})[s.model] || {})[s.condition];
+    const tr = el("tr", {}, tb2), td = el("td", {}, tr);
+    el("span", { class: "sw line", style: `background:${color(sIndex[s.id])};display:inline-block;width:12px;margin-right:6px;vertical-align:middle` }, td);
+    el("span", { text: s.label }, td);
+    el("td", { class: "num", text: p ? `${fmtA(p.mu)} ± ${fmtA(p.sd)}` : "–", title: "급변 조건 모델이 이력만으로 예측한 급변 점수 분포. 생성은 여기서 뽑은 s로 한다" }, tr);
+    el("td", { class: "num", text: `${fmtA(g.s_mean)} ± ${fmtA(g.s_sd)}` }, tr);
+    el("td", { class: "num", text: fmtA(g.A_med) }, tr);
+    el("td", { class: "num", text: fmtA(g.A_q90) }, tr);
+  }
+  el("p", { class: "note", text: `s는 같은 전략 학습 사례 중 순위를 정규 점수로 바꾼 값(0 = 중앙, +1.64 ≈ 95백분위). 실제 s ${fmtA(a.s)}와 비교.` }, main);
+}
+
 // ------------------------------------------------------------------ 본문
 function render() {
   hideTip();
@@ -587,6 +633,7 @@ function render() {
   const b = el("span", {}, lg); el("span", { class: "sw dot", style: "background:var(--ink)" }, b); el("span", { text: `실제 관측(t₀ 이후, ${STRAT[c.observed]} 관찰)` }, b);
   if (S.lv) { const d = el("span", {}, lg); el("span", { class: "sw dash" }, d); el("span", { text: "마지막 값 유지" }, d); }
 
+  abruptPanel(main, c);
   eventTable(main, c);
   if (S.table) { el("h3", { text: "요약 표" }, main); tableView(main, c); }
   const groups = [...new Set(VARS.map(v => v.group))];

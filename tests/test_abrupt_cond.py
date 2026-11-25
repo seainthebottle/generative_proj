@@ -154,3 +154,103 @@ def test_summarize_abrupt_and_compare():
     lo = abrupt_compare({"t": times, "names": names, "keep": calm}, 0, pre, 0.1, ref)
     hi = abrupt_compare({"t": times, "names": names, "keep": wild}, 0, pre, 0.1, ref)
     assert hi["s_gen_mean"] > 2.5 > lo["s_gen_mean"] and hi["s_actual"] == 0.1
+
+
+def test_review_abrupt_prediction():
+    from types import SimpleNamespace
+
+    from ventflow.review.forecaster import ProFITiForecaster
+
+    seed_everything(0)
+    m = ProFITi(_cfg()).eval()
+    fake = SimpleNamespace(model=m, batch_size=4, max_history=1024, device=torch.device("cpu"))
+    exs = _with_abrupt(_examples(6))
+    p0 = ProFITiForecaster.abrupt_prediction(fake, exs, 0)
+    p1 = ProFITiForecaster.abrupt_prediction(fake, exs, 1)
+    assert p0.shape == (6, 2) and np.isfinite(p0).all() and (p0[:, 1] > 0).all()
+    assert not np.allclose(p0, p1)  # 전략이 조건으로 들어간다
+    fake.model = ProFITi(small_config())
+    assert ProFITiForecaster.abrupt_prediction(fake, exs, 0) is None
+
+
+def test_definition_rr_12h_and_legacy_reference():
+    from ventflow.features.abrupt import LEGACY_VARS, WINDOW_H
+
+    assert "rr" in VARS and WINDOW_H == 6
+    hist = {"rr": ([-11.0, -5.0, -3.0, -1.0], [99.0, 15.0, 14.0, 13.0])}  # -11h는 구간 밖
+    fut = {"rr": ([1.0, 3.0, 5.0, 7.0], [30.0, 32.0, 34.0, 99.0])}  # 7h는 구간 밖
+    f = features_real(hist, fut)
+    assert f[VARS.index("rr")] == pytest.approx(32.0 - 14.0)
+    # 예전(v6) 기준: 변수 목록이 없으면 HR·MAP·SpO₂, 자기 구간(6h)을 그대로 쓴다
+    rng = np.random.default_rng(0)
+    old = AbruptReference.fit({0: _feats(rng, 200)[:, :6], 1: _feats(rng, 200)[:, :6]}, hours=6, variables=LEGACY_VARS)
+    d = old.to_dict()
+    del d["vars"]
+    back = AbruptReference.from_dict(d)
+    assert back.vars == LEGACY_VARS and back.hours == 6
+    F = features_grid(np.tile([80.0, 1.0], (3, 1)), {"hr": rng.normal(80, 1, (4, 24))}, back.hours, back.vars)
+    assert F.shape == (4, 6) and np.isfinite(back.score(F, 0)).all()
+
+
+def test_film_identity_at_init_and_component():
+    seed_everything(0)
+    m = ProFITi(_cfg(abrupt_film=True)).eval()
+    assert m.path_cond.film is not None and m.component_of("path_cond.film.net.2.weight") == "flow"
+    h = torch.randn(3, 5, m.cfg.d_model)
+    t = torch.rand(3, 5) * 24
+    assert torch.equal(m.path_cond.film(h, t, torch.tensor([0.0, 2.0, float("nan")])), h)  # 0으로 시작
+    b = collate_examples(_with_abrupt(_examples(4)))
+    p = m.log_prob_parts(b)
+    assert torch.isfinite(p["flow"]).all()
+    with pytest.raises(ValueError):
+        ProFITi(small_config(n_strategies=2, discrete_states=True, ss_var=SS, death_var=DEATH, ss_center=CENTER,
+                             ss_scale=SCALE, path_arch="decoder", state_encoder=True, abrupt_film=True))
+
+
+def test_film_learns_abrupt_effect():
+    seed_everything(0)
+    train = _with_abrupt(_examples(256, seed=1, with_state_queries=False), seed=1)
+    val = _with_abrupt(_examples(64, seed=2, with_state_queries=False), seed=2)
+    m = ProFITi(_cfg(abrupt_film=True))
+    fit(m, train, val, TrainConfig(epochs=6, batch_size=32, lr=3e-3, patience=6, max_queries=32),
+        select_device("cpu"), log=lambda s: None)
+    m.eval()
+    m.abrupt_mode = "actual"
+    base = _examples(8, seed=3)
+    hi = collate_examples([replace(e, abrupt=2.5, strategy=0) for e in base])
+    lo = collate_examples([replace(e, abrupt=-2.5, strategy=0) for e in base])
+    s_hi = m.sample(hi, 30, generator=torch.Generator().manual_seed(0))
+    s_lo = m.sample(lo, 30, generator=torch.Generator().manual_seed(0))
+    late = (hi.query_var < 2) & (hi.query_time > 12)
+    assert (torch.nanmean(s_hi[:, late]) - torch.nanmean(s_lo[:, late])).item() > 1.0
+
+
+def test_abrupt_diagnostics():
+    from ventflow.evaluate import abrupt_compare, summarize_abrupt_features, summarize_abrupt_tail
+
+    rng = np.random.default_rng(1)
+    ref = AbruptReference.fit({0: _feats(rng, 400), 1: _feats(rng, 400)})
+    T = np.arange(1, 25, dtype=float)
+    names = np.repeat(np.array(list(VARS)), 24)
+    times = np.tile(T, len(VARS))
+    pre = np.tile([80.0, 1.0], (len(VARS), 1))
+    rows = []
+    for i in range(60):
+        wild = i % 3 == 0
+        keep = rng.normal(80, 1, (20, len(names)))
+        if wild:
+            keep[:, (names == "hr") & (times <= 6)] = rng.normal(130, 15, (20, 6))
+        feat = np.zeros(2 * len(VARS))
+        feat[0] = 50.0 if wild else 0.0
+        obs = {"t": times, "names": names, "raw": keep[0]}
+        r = abrupt_compare({"t": times, "names": names, "keep": keep}, 0, pre, 2.0 if wild else -0.5, ref, feat, obs)
+        rows.append(dict(r, action=0, subject_id=i))
+    assert {"frac_gen_over", "over_actual", "s_obsgrid", "a_hr_dmu", "g_hr_lsr"} <= set(rows[0])
+    t = summarize_abrupt_tail(rows).set_index("action")
+    e = t.loc["extubation"]
+    assert e.cases == 60 and abs(e.actual_over_rate - 1 / 3) < 0.01 and e.auroc_gen_over > 0.9
+    assert e.gen_over_rate_if_over > e.gen_over_rate_if_not_over
+    assert t.loc["maintain"].cases == "<10"
+    f = summarize_abrupt_features(rows)
+    hr = f[(f.action == "extubation") & (f.feature == "hr_dmu")].iloc[0]
+    assert hr.cases == 60 and hr.slope > 0.5

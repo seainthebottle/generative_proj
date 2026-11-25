@@ -109,6 +109,8 @@ def main(argv=None) -> int:
                     help="상태 사슬이 흐름과 이력 인코더를 공유(strategy_v3 방식). 기본은 전용 인코더 + 성분별 epoch 선택")
     ap.add_argument("--abrupt", action="store_true",
                     help="급변 점수 s를 조건으로(이력으로 s를 예측, 상태 사슬·연속 흐름이 s를 조건으로). --discrete-states 필요")
+    ap.add_argument("--no-abrupt-film", action="store_true",
+                    help="급변 점수를 흐름 조건에 시각별 FiLM으로 직접 넣지 않는다(strategy_v6 방식). 기본은 넣는다")
     ap.add_argument("--m1", default=str(PROJECT_ROOT / "data" / "m1"))
     ap.add_argument("--m2", default=str(PROJECT_ROOT / "data" / "m2"))
     args = ap.parse_args(argv)
@@ -178,6 +180,7 @@ def main(argv=None) -> int:
         cfg_model.path_arch = args.path_arch
         cfg_model.state_encoder = not args.shared_state_encoder
         cfg_model.abrupt_cond = args.abrupt
+        cfg_model.abrupt_film = args.abrupt and not args.no_abrupt_film
     model = ProFITi(cfg_model)
     cfg = TrainConfig(
         epochs=args.epochs, batch_size=args.batch_size, lr=args.lr, patience=args.patience,
@@ -192,6 +195,7 @@ def main(argv=None) -> int:
         "strategy_conditioned": args.strategy,
         "discrete_states": args.discrete_states,
         "abrupt_cond": args.abrupt,
+        "abrupt_film": bool(args.abrupt and not args.no_abrupt_film),
         "cases": {sp: int((cases.split == sp).sum()) for sp in ("train", "val", "test")},
         "val_sample": {"cases": len(val_examples), "extubation": int((cases.action.to_numpy()[val_pos] == 0).sum())},
         "train_epoch_ratio": ratios,

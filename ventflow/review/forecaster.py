@@ -133,6 +133,27 @@ class ProFITiForecaster:
         # 전략 조건 모델은 정합성 필터(첫 1시간 support_state)를 거친다. 조건별·사례별 진단을 모아 둔다.
         self.cond = ConditionalSampler(model, fs, device, FilterConfig(batch_size=batch_size, max_history=max_history))
         self.diagnostics: dict[str, list[dict]] = {}
+        from ventflow.features.abrupt import AbruptReference
+
+        # 급변 점수 기준(급변 조건 모델만 체크포인트에 있다)
+        self.abrupt_ref = AbruptReference.from_dict(getattr(fs, "abrupt", None))
+
+    @torch.no_grad()
+    def abrupt_prediction(self, examples: list["CaseExample"], strategy: int) -> np.ndarray | None:
+        """급변 조건 모델이 이력만으로 예측한 급변 점수 분포 [B, 2](평균, SD). 그런 모델이 아니면 None."""
+        if not getattr(self.model.cfg, "abrupt_cond", False):
+            return None
+        from ventflow.models import collate_examples
+
+        out = []
+        for s in range(0, len(examples), self.batch_size):
+            chunk = [replace(ex, strategy=strategy) for ex in examples[s : s + self.batch_size]]
+            batch = collate_examples(chunk, max_queries=None, max_history=self.max_history, pad_multiple=64).to(self.device)
+            c = self.model.condition(batch)
+            mem, _ = self.model._state_memory(batch, c)
+            mu, sd = self.model.states.abrupt_dist(mem)
+            out.append(np.stack([mu.float().cpu().numpy(), sd.float().cpu().numpy()], axis=1))
+        return np.concatenate(out, axis=0)
 
     # 실제 자료 → 사례 → 생성
     def sample(self, ctx, positions, grid, condition, n_samples, seed):

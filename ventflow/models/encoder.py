@@ -63,6 +63,10 @@ class ProFITiConfig:
     # 급변 점수 s(features/abrupt.py)를 조건으로: 사슬이 이력으로 s의 분포를 예측하고(정규분포), 상태 사슬과 연속 흐름은
     # s를 조건으로 받는다. 학습은 실제 s, 생성은 예측 분포에서 뽑은 s. discrete_states + path_arch "decoder"가 필요하다.
     abrupt_cond: bool = False
+    # True이면 s를 흐름 조건 h에 시각별 FiLM(h·(1+γ(s,t)) + β(s,t))으로도 직접 넣는다(v7). abrupt_cond가 필요하다.
+    # v6는 s를 h에 더한 뒤 경로 cross-attention·LayerNorm을 거쳐 흐름에 닿아, 실제 s를 줘도 생성 급변 점수의
+    # 기울기가 0.58에 그쳤다.
+    abrupt_film: bool = False
 
     def to_dict(self) -> dict:
         d = asdict(self)

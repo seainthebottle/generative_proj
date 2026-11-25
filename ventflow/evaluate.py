@@ -151,15 +151,114 @@ def grid_index(ex, n_out_vars: int) -> np.ndarray:
     return (h - 1) * n_out_vars + ex.query_var
 
 
-def abrupt_compare(g: dict, strategy: int, pre: np.ndarray, s_actual: float, ref) -> dict:
-    """생성 표본의 급변 점수(실제와 같은 함수, 이전 구간 통계는 실제 이력)와 실제 점수."""
+def _mnt_p95(ref) -> float:
+    """유지 사례 A의 95백분위(급변 경로의 문턱)."""
     from ventflow.features import abrupt as AB
 
-    grid = {v: hourly(g["t"], g["names"], g["keep"], v)[:, 1: ref.hours + 1] for v in AB.VARS}
-    s_gen = ref.score(AB.features_grid(pre, grid, ref.hours), strategy)
+    q = ref.score_q.get(1)
+    return float(np.interp(95.0, AB._P, q)) if q is not None else np.nan
+
+
+def abrupt_compare(g: dict, strategy: int, pre: np.ndarray, s_actual: float, ref,
+                   feat_actual: np.ndarray | None = None, obs: dict | None = None) -> dict:
+    """생성 표본의 급변 점수(실제와 같은 함수, 이전 구간 통계는 실제 이력)와 실제 점수.
+
+    진단(feat_actual·obs를 주면):
+    - 특성별 실제 값(a_<특성>)과 생성 표본 평균(g_<특성>): 평균 변화와 변동 변화 중 무엇을 덜 따라가는지.
+    - 급변 경로 비율 frac_gen_over: 생성 표본 중 A가 유지 95백분위를 넘는 비율. 실제는 over_actual(0/1).
+    - 상한 s_obsgrid: 실제 측정을 생성과 같은 1시간 격자((h−1, h] 중앙값)로 옮겨 잰 s. 격자로 재는 차이 때문에
+      완벽한 모델도 실제 s를 이만큼만 재현한다.
+    """
+    from ventflow.features import abrupt as AB
+
+    grid = {v: hourly(g["t"], g["names"], g["keep"], v)[:, 1: ref.hours + 1] for v in ref.vars}
+    F = AB.features_grid(pre, grid, ref.hours, ref.vars)
+    s_gen, A_gen = ref.score(F, strategy), ref.magnitude(F)
     fin = s_gen[np.isfinite(s_gen)]
-    return {"s_actual": s_actual, "s_gen_mean": float(fin.mean()) if len(fin) else np.nan,
-            "s_gen_sd": float(fin.std()) if len(fin) else np.nan}
+    out = {"s_actual": s_actual, "s_gen_mean": float(fin.mean()) if len(fin) else np.nan,
+           "s_gen_sd": float(fin.std()) if len(fin) else np.nan}
+    thr = _mnt_p95(ref)
+    okA = np.isfinite(A_gen)
+    out["frac_gen_over"] = float(np.mean(A_gen[okA] > thr)) if okA.any() and np.isfinite(thr) else np.nan
+    names = [f"{v}_dmu" for v in ref.vars] + [f"{v}_lsr" for v in ref.vars]
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)  # 생성 표본에 값이 없는 특성
+        gm = np.nanmean(F, axis=0)
+    for k, nm in enumerate(names):
+        out[f"g_{nm}"] = float(gm[k])
+    if feat_actual is not None:
+        A = float(ref.magnitude(np.asarray(feat_actual)[None])[0])
+        out["A_actual"] = A
+        out["over_actual"] = float(A > thr) if np.isfinite(A) and np.isfinite(thr) else np.nan
+        for k, nm in enumerate(names):
+            out[f"a_{nm}"] = float(feat_actual[k])
+    if obs is not None:
+        og = {v: hourly(obs["t"], obs["names"], obs["raw"][None, :], v, "median")[:, 1: ref.hours + 1] for v in ref.vars}
+        out["s_obsgrid"] = float(ref.score(AB.features_grid(pre, og, ref.hours, ref.vars), strategy)[0])
+    return out
+
+
+def _slope(x: np.ndarray, y: np.ndarray) -> float:
+    m = np.isfinite(x) & np.isfinite(y)
+    return float(np.polyfit(x[m], y[m], 1)[0]) if m.sum() >= 10 and np.ptp(x[m]) > 0 else np.nan
+
+
+def _auroc(score: np.ndarray, label: np.ndarray) -> float:
+    m = np.isfinite(score) & np.isfinite(label)
+    s, y = score[m], label[m].astype(bool)
+    if y.sum() < 10 or (~y).sum() < 10:
+        return np.nan
+    r = pd.Series(s).rank().to_numpy()
+    return float((r[y].sum() - y.sum() * (y.sum() + 1) / 2) / (y.sum() * (~y).sum()))
+
+
+def summarize_abrupt_features(rows: list[dict], min_cell: int = 10) -> pd.DataFrame:
+    """전략 × 특성별: 실제 값에 대한 생성 평균의 기울기(1이면 비례)와 순위 상관, 실제·생성 퍼짐(사례 사이 SD)."""
+    df = pd.DataFrame(rows)
+    feats = sorted({c[2:] for c in df.columns if c.startswith("a_")}) if len(df) else []
+    out = []
+    for a, name in ((0, "extubation"), (1, "maintain")):
+        d = df[df.action == a]
+        for f in feats:
+            x, y = d[f"a_{f}"].to_numpy(float), d[f"g_{f}"].to_numpy(float)
+            m = np.isfinite(x) & np.isfinite(y)
+            if m.sum() < min_cell:
+                out.append({"action": name, "feature": f, "cases": f"<{min_cell}"})
+                continue
+            out.append({"action": name, "feature": f, "cases": int(m.sum()), "slope": round(_slope(x, y), 3),
+                        "spearman": round(float(pd.Series(x[m]).rank().corr(pd.Series(y[m]).rank())), 3),
+                        "sd_actual": round(float(x[m].std()), 3), "sd_gen_mean": round(float(y[m].std()), 3)})
+    return pd.DataFrame(out)
+
+
+def summarize_abrupt_tail(rows: list[dict], min_cell: int = 10) -> pd.DataFrame:
+    """전략별 급변 경로 비율: 실제 급변(유지 95백분위 초과) 비율 대 생성 표본의 급변 비율 평균(보정),
+    실제 급변 사례와 아닌 사례의 생성 급변 비율(구분), 생성 급변 비율로 실제 급변을 가르는 AUROC,
+    격자 상한(실제 측정을 격자로 옮겨 잰 s와 실제 s의 순위 상관·기울기)."""
+    df = pd.DataFrame(rows)
+    out = []
+    for a, name in ((0, "extubation"), (1, "maintain")):
+        if not len(df) or "over_actual" not in df:
+            out.append({"action": name, "cases": f"<{min_cell}"})
+            continue
+        d = df[df.action == a]
+        d = d[np.isfinite(d.over_actual.astype(float)) & np.isfinite(d.frac_gen_over.astype(float))]
+        n = len(d)
+        if n < min_cell:
+            out.append({"action": name, "cases": f"<{min_cell}"})
+            continue
+        r = {"action": name, "cases": n, "actual_over_rate": round(float(d.over_actual.mean()), 3),
+             "gen_over_rate": round(float(d.frac_gen_over.mean()), 3)}
+        for lab, sub in (("over", d[d.over_actual == 1]), ("not_over", d[d.over_actual == 0])):
+            r[f"gen_over_rate_if_{lab}"] = round(float(sub.frac_gen_over.mean()), 3) if len(sub) >= min_cell else f"<{min_cell}"
+        r["auroc_gen_over"] = round(_auroc(d.frac_gen_over.to_numpy(float), d.over_actual.to_numpy(float)), 3)
+        if "s_obsgrid" in d:
+            x, y = d.s_actual.to_numpy(float), d.s_obsgrid.to_numpy(float)
+            m = np.isfinite(x) & np.isfinite(y)
+            r["ceiling_spearman"] = round(float(pd.Series(x[m]).rank().corr(pd.Series(y[m]).rank())), 3) if m.sum() >= min_cell else np.nan
+            r["ceiling_slope"] = round(_slope(x, y), 3)
+        out.append(r)
+    return pd.DataFrame(out)
 
 
 def summarize_abrupt(rows: list[dict], min_cell: int = 10) -> pd.DataFrame:
@@ -199,8 +298,9 @@ def score_grid_case(ex, grid, samples: np.ndarray, fs, abg_every: float | None =
     met = query_metrics(g["keep"][:, grid_index(ex, len(fs.out_vars))], o["raw"], o["last"])
     met_df = pd.DataFrame({"subject_id": ex.group_id, "action": ex.strategy, "var": o["names"],
                            "time": ex.query_time, **met})
-    if abrupt_info is not None:  # (기준, 이전 값 [V], 실제 s)
-        hs["abrupt"] = abrupt_compare(g, ex.strategy, abrupt_info[1], abrupt_info[2], abrupt_info[0])
+    if abrupt_info is not None:  # (기준, 이전 값 [V, 2], 실제 s[, 실제 특성 [2V]])
+        feat = abrupt_info[3] if len(abrupt_info) > 3 else None
+        hs["abrupt"] = abrupt_compare(g, ex.strategy, abrupt_info[1], abrupt_info[2], abrupt_info[0], feat, o)
     return met_df, ev_rows, hs
 
 
@@ -406,7 +506,8 @@ def main(argv=None) -> int:
                 continue
             if args.grid:
                 p_i = int(pos[s + b])
-                info = (abrupt_ref, asm.abrupt_parts(p_i, abrupt_ref.hours)[0], asm.abrupt_score(p_i))
+                pre_i, feat_i = asm.abrupt_parts(p_i, abrupt_ref.hours, abrupt_ref.vars)
+                info = (abrupt_ref, pre_i, asm.abrupt_score(p_i), feat_i)
                 met_df, ev_rows, hs = score_grid_case(ex, chunk[b], per_ex[b], fs, args.abg_every or None, info)
             else:
                 met_df, ev_rows, hs = score_case(ex, chunk[b], per_ex[b], fs)
@@ -446,10 +547,19 @@ def main(argv=None) -> int:
         rows_ab = [dict(h["abrupt"], action=h["action"], subject_id=h["subject_id"]) for h in hourly_items if "abrupt" in h]
         ab = summarize_abrupt(rows_ab)
         ab.to_csv(run / f"heldout_abrupt_{args.split}{suffix}.csv", index=False)
-        with pd.option_context("display.width", 200):
+        ab_f = summarize_abrupt_features(rows_ab)
+        ab_f.to_csv(run / f"heldout_abrupt_features_{args.split}{suffix}.csv", index=False)
+        ab_t = summarize_abrupt_tail(rows_ab)
+        ab_t.to_csv(run / f"heldout_abrupt_tail_{args.split}{suffix}.csv", index=False)
+        with pd.option_context("display.width", 220):
             print("급변 점수 비례도(관찰된 전략별): 실제 s 대 생성 경과의 s 평균 — 순위 상관, 기울기(1이면 비례), 평균·퍼짐")
             print("  within_sd_gen: 한 사례 안 생성 표본들의 s 퍼짐(평균)")
             print(ab.to_string(index=False))
+            print("\n급변 특성별 비례도: 실제 특성 대 생성 표본 평균(dmu = 평균 변화, lsr = 변동(SD) 변화의 log 비)")
+            print(ab_f.to_string(index=False))
+            print("\n급변 경로 비율: 실제 급변(유지 95백분위 초과) 비율 대 생성 표본 중 급변 비율, 실제 급변 여부별 생성 비율,")
+            print("  auroc_gen_over = 생성 급변 비율로 실제 급변을 가르는 정도. ceiling_* = 실제 측정을 격자로 옮겨 잰 s(재현 상한)")
+            print(ab_t.to_string(index=False))
     hs_df = summarize_hourly_states(hourly_items)
     hs_df.to_csv(run / f"heldout_hourly_states_{args.split}{suffix}.csv", index=False)
     with pd.option_context("display.width", 220):

@@ -139,8 +139,31 @@ class AbruptEmbed(nn.Module):
         return torch.where(known.unsqueeze(-1), e, self.unk.expand_as(e))
 
 
+class AbruptFiLM(nn.Module):
+    """급변 점수 s와 질의 시각 t로 흐름 조건 h를 조절한다: h·(1 + γ) + β, (γ, β) = MLP([s 임베딩, 시각 인코딩]).
+
+    마지막 층을 0으로 시작해 처음에는 h를 그대로 둔다. 시각을 함께 받으므로 발관 직후 몇 시간에만 크게
+    작용하는 것을 배울 수 있고, 곱(γ)이 h 안의 변수 정보와 섞여 변수마다 다른 크기·흔들림을 낼 수 있다.
+    """
+
+    def __init__(self, d: int, horizon: float):
+        super().__init__()
+        self.s_emb = AbruptEmbed(d)
+        self.time_enc = TimeEncoding(d, horizon)
+        self.net = nn.Sequential(nn.Linear(2 * d, d), nn.GELU(), nn.Linear(d, 2 * d))
+        nn.init.zeros_(self.net[-1].weight)
+        nn.init.zeros_(self.net[-1].bias)
+
+    def forward(self, h: torch.Tensor, time: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
+        """h [N, Q, d], time [N, Q], s [N](NaN = 모름) → [N, Q, d]."""
+        e = self.s_emb(s).unsqueeze(1).expand(-1, h.shape[1], -1)
+        gamma, beta = self.net(torch.cat([e, self.time_enc(time)], dim=-1)).chunk(2, dim=-1)
+        return h * (1 + gamma) + beta
+
+
 class PathConditioner(nn.Module):
-    """흐름 조건 h에 상태 경로를 넣는다. 질의 시각의 상태 임베딩 + 경로 토큰(24개)에 cross-attention."""
+    """흐름 조건 h에 상태 경로를 넣는다. 질의 시각의 상태 임베딩 + 경로 토큰(24개)에 cross-attention.
+    abrupt_film이면 마지막에 급변 점수 FiLM을 더 건다."""
 
     def __init__(self, cfg: ProFITiConfig):
         super().__init__()
@@ -151,6 +174,7 @@ class PathConditioner(nn.Module):
         self.block = CrossBlock(d, cfg.n_heads, cfg.dim_ff, cfg.dropout)
         self.norm = nn.LayerNorm(d)
         self.s_emb = AbruptEmbed(d) if getattr(cfg, "abrupt_cond", False) else None
+        self.film = AbruptFiLM(d, cfg.horizon_hours) if getattr(cfg, "abrupt_film", False) else None
         self.register_buffer("hours", torch.arange(1, N_HOURS + 1, dtype=torch.float32), persistent=False)
 
     def forward(self, h: torch.Tensor, time: torch.Tensor, path: torch.Tensor, s: torch.Tensor | None = None) -> torch.Tensor:
@@ -160,7 +184,10 @@ class PathConditioner(nn.Module):
         if self.s_emb is not None and s is not None:
             x = x + self.s_emb(s).unsqueeze(1)
         tok = self.tok(p) + self.time_enc(self.hours)
-        return self.norm(self.block(x, tok, path >= 0))
+        out = self.norm(self.block(x, tok, path >= 0))
+        if self.film is not None and s is not None:
+            out = self.film(out, time, s)
+        return out
 
 
 # ----------------------------------------------------------------------------- decoder 사슬(v4)

@@ -4,6 +4,7 @@ import json
 import re
 
 import numpy as np
+import pandas as pd
 import pytest
 import torch
 
@@ -171,3 +172,38 @@ def test_select_subjects_labels_and_cap():
     assert names == ["P1-1", "P3-1", "P3-2"]  # 없는 환자(9)는 건너뛰되 번호는 지정 순서
     assert cases.subject_id.to_numpy()[pos].tolist() == [2, 1, 1]
     assert cases.action.to_numpy()[pos].tolist() == [1, 0, 0]  # 발관 사례 먼저, 상한 2
+
+
+def test_abrupt_actual_and_generated():
+    from ventflow.features.abrupt import N_FEAT, VARS, AbruptReference
+    from ventflow.review.export import actual_abrupt, generated_abrupt, select_cases
+
+    rng = np.random.default_rng(0)
+    F = lambda n: np.concatenate([rng.normal(0, 3, (n, len(VARS))), rng.normal(0, 0.3, (n, len(VARS)))], axis=1)
+    ref = AbruptReference.fit({0: F(300), 1: F(300)})
+    pre = np.tile([80.0, 1.0], (len(VARS), 1))
+    calm, wild = np.zeros(N_FEAT), np.zeros(N_FEAT)
+    wild[0], wild[len(VARS)] = 40.0, 2.0
+    a, b = actual_abrupt(ref, pre, calm, 0), actual_abrupt(ref, pre, wild, 0)
+    assert b["A"] > a["A"] and b["over_mnt_p95"] and not a["over_mnt_p95"] and b["pct"] > a["pct"]
+    assert b["vars"]["hr"]["post"] == 120.0 and b["vars"]["hr"]["sd_ratio"] > 7
+    variables = ("hr", "map", "spo2", "rr")
+    flat = rng.normal(80, 1, (20, 24, 4))
+    jump = flat.copy()
+    jump[:, :6, 0] = rng.normal(130, 15, (20, 6))
+    g0, g1 = generated_abrupt(ref, pre, flat, variables, 0), generated_abrupt(ref, pre, jump, variables, 0)
+    assert g1["s_mean"] > g0["s_mean"] and g1["A_med"] > g0["A_med"]
+    assert generated_abrupt(ref, pre, flat[..., 3:], ("temperature",), 0) == {}
+    cases = pd.DataFrame({"split": ["val"] * 8, "action": [0, 0, 0, 1, 1, 1, 0, 1], "subject_id": range(8)})
+    p = select_cases(cases, "val", 4, np.random.default_rng(0), only=0)
+    assert len(p) == 4 and (cases.action.to_numpy()[p] == 0).all()
+
+
+def test_template_no_duplicate_functions():
+    """같은 이름의 함수 선언이 두 번 있으면 브라우저가 스크립트 전체를 멈춘다."""
+    from collections import Counter
+
+    from ventflow.review.export import TEMPLATE
+
+    names = re.findall(r"^\s*function\s+(\w+)\s*\(", TEMPLATE.read_text(encoding="utf-8"), re.M)
+    assert not [n for n, k in Counter(names).items() if k > 1]
