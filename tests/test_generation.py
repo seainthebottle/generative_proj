@@ -169,3 +169,35 @@ def test_discrete_state_model_through_filter_and_scoring(arch):
             scored += 1
             assert np.allclose(hs["death_raw"], hs["death_mono"])  # 사슬이 이미 단조
     assert scored > 0
+
+
+
+@pytest.mark.parametrize("discrete", [False, True], ids=["flow", "chain"])
+def test_grid_only_scoring(discrete):
+    """격자 전용 채점: 실제 질의를 버린 1시간 격자로 생성해 event·상태만 채점한다."""
+    from ventflow.evaluate import grid_example, score_grid_case, summarize_state_brier
+    from ventflow.evaluation.events import EVENTS, HOURS
+
+    fs = _fs(3.0, 1.0)
+    seed_everything(0)
+    kw = dict(discrete_states=True, ss_var=SS, death_var=OUT.index("death"), ss_center=3.0, ss_scale=1.0,
+              n_path_layers=1, path_arch="decoder", state_encoder=True) if discrete else {}
+    m = ProFITi(small_config(n_strategies=2, **kw)).eval()
+    s = ConditionalSampler(m, fs, torch.device("cpu"), FilterConfig(max_rounds=8, batch_size=4))
+    orig = make_examples(6, seed=4)
+    grids = [grid_example(e, len(OUT)) for e in orig]
+    g = grids[0]
+    assert len(g.query_time) == HOURS * len(OUT) and set(g.query_var) == set(range(len(OUT)))
+    assert g.strategy == orig[0].strategy and g.group_id == orig[0].group_id
+    assert np.array_equal(g.anchor, orig[0].anchor) and np.array_equal(g.hist_var, orig[0].hist_var)
+    per_ex, _ = s.sample(grids, [e.strategy for e in orig], n=10, seed=0)
+    items = []
+    for e, x, smp in zip(orig, grids, per_ex):
+        ev_rows, hs = score_grid_case(e, x, smp, fs)
+        if hs is None:
+            continue
+        assert len(ev_rows) == len(EVENTS)
+        assert hs["st_pred"].shape == (24, 6) and np.allclose(hs["st_pred"].sum(1), 1)
+        items.append(hs)
+    assert items
+    assert len(summarize_state_brier(items, min_cell=1)) > 0

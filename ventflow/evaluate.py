@@ -13,6 +13,11 @@
 heldout_events_<split>.csv·heldout_events_calibration_<split>.csv (24시간 event 확률, 관측 발생률, Brier, 보정 구간),
 heldout_hourly_states_<split>.csv (시간별 support_state 상태 비율과 death 비율: 예측 대 관측, 7장 상태 지표),
 heldout_state_brier_<split>.csv (시간별 6상태 범주 Brier와 관측 비율 기준선, 시간대별 환자 평균).
+
+--grid: 격자 전용 채점. 실제 관측 질의 없이 1시간 격자(+1…+24h) × 모든 출력 변수로 생성해 event와 상태만 채점한다
+(실제 사용과 같은 조건). 사례의 실제 질의로 생성하면 질의 패턴이 미래를 흘리므로(FiO₂ 기록 = 산소 사용, 퇴실·사망 뒤
+질의 없음, 잦은 ABG = 악화) event·상태 지표는 이것을 주 지표로 본다. 산출 파일 이름에 _grid가 붙고 연속 지표는 없다.
+주의: 격자에서는 PaO₂·pH·PaCO₂도 매시간 생성되므로 ABG 기준 respiratory_failure는 실제(드문 측정)보다 판정 기회가 많다.
 생성 질의에는 support_state·death의 1시간 격자(+1…+24h)를 더해 4.4의 사후 제약(사망 단조, 실내 공기 FiO₂ 0.21)과
 event 판정에 쓴다. 1차 지표는 원래 질의에서만 채점하며, 사망 뒤 값 지우기는 event 판정에만 적용한다.
 guidance면 outputs/<classifier>/에 같은 표와 guidance_diagnostics_<split>.csv(사례별 p(발관|H), 버린 비율, ESS,
@@ -24,6 +29,7 @@ from __future__ import annotations
 import argparse
 import json
 import warnings
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -45,66 +51,102 @@ from ventflow.models.training import load_checkpoint
 from ventflow.train import load_inputs
 
 
+def grid_example(ex, n_out_vars: int):
+    """실제 관측 질의를 버리고 1시간 격자(+1…+24h) × 모든 출력 변수 질의만 둔 사례(격자 전용 채점).
+
+    실제로 쓸 때는 미래 측정 시각을 모르므로 격자에서 생성한다. 사례의 실제 질의로 생성하면 질의 패턴
+    (FiO₂ 기록 여부 = 산소 사용, 퇴실·사망 뒤 질의 없음, 상태가 나쁠 때 잦은 ABG)이 미래 정보를 흘린다.
+    """
+    t = np.repeat(np.arange(1, HOURS + 1, dtype=np.float32), n_out_vars)
+    v = np.tile(np.arange(n_out_vars, dtype=np.int64), HOURS)
+    return replace(ex, query_time=t, query_var=v, query_value=np.zeros(len(t), dtype=np.float32))
+
+
+def _generated(gen, samples: np.ndarray, fs):
+    """생성 표본(정규화) → 원래 단위와 4.4 사후 제약. 유효 표본이 없으면 None."""
+    names = np.array(fs.out_vars)
+    sm = samples[np.isfinite(samples).all(axis=1)]
+    if not len(sm):
+        return None
+    g_names, g_t = names[gen.query_var], gen.query_time.astype(float)
+    raw = np.empty_like(sm, dtype=float)
+    for code in np.unique(gen.query_var):
+        m = gen.query_var == code
+        raw[:, m] = fs.to_raw(names[code], sm[:, m])
+    keep, _ = postprocess(g_t, g_names, raw, clear_after_death=False)  # 1차 지표·상태용
+    ev, _ = postprocess(g_t, g_names, raw, clear_after_death=True)  # event용
+    return {"t": g_t, "names": g_names, "raw": raw, "keep": keep, "ev": ev}
+
+
+def _observed(ex, fs):
+    """실제 관측(원래 단위)과 anchor(마지막 값)."""
+    names = np.array(fs.out_vars)
+    q = len(ex.query_time)
+    raw_y, last = np.empty(q), np.full(q, np.nan)
+    for code in np.unique(ex.query_var):
+        m = ex.query_var == code
+        raw_y[m] = fs.to_raw(names[code], ex.query_value[m])
+        if ex.anchor[code, 2] > 0:
+            last[m] = fs.to_raw(names[code], np.array([ex.anchor[code, 0]]))[0]
+    return {"t": ex.query_time.astype(float), "names": names[ex.query_var], "raw": raw_y, "last": last}
+
+
+def _events_states(ex, g: dict, o: dict) -> tuple[list[dict], dict]:
+    """event 행(생성 대 관측, 같은 판정 함수)과 시간별 상태(예측 대 관측)."""
+    ev_gen = detect_events(g["t"], g["names"], g["ev"], ex.strategy)  # 관찰된 전략으로 생성했으므로 그 전략의 정의
+    obs_pp, _ = postprocess(o["t"], o["names"], o["raw"][None, :], clear_after_death=True)
+    ev_obs = detect_events(o["t"], o["names"], obs_pp, ex.strategy)
+    follow = follow_up_hours(o["t"], o["names"])
+    ev_rows = []
+    for e in EVENTS:
+        gt = ev_gen[e]
+        p_e = float(np.mean(gt <= HOURS)) if not np.isnan(gt).all() else np.nan
+        ev_rows.append({"subject_id": ex.group_id, "action": ex.strategy, "event": e, "p": p_e,
+                        "observed": observed_outcome(float(ev_obs[e][0]), follow[e])})
+    # 시간별 상태: 예측(표본 비율) 대 관측. death는 단조 적용 전(모델이 낸 그대로)·후를 함께 본다
+    ss = np.rint(hourly(g["t"], g["names"], g["keep"], "support_state")[:, 1:])  # [n, 24]
+    d_mono = hourly(g["t"], g["names"], g["keep"], "death")[:, 1:]
+    st = np.where(d_mono == 1, 5, ss)  # 6상태: 사망이면 5
+    ss_obs = hourly(o["t"], o["names"], o["raw"][None, :], "support_state")[0, 1:]  # 모르면 NaN
+    d_obs = hourly(o["t"], o["names"], o["raw"][None, :], "death")[0, 1:]
+    hs = {
+        "subject_id": int(ex.group_id),
+        "action": int(ex.strategy),
+        "st_pred": np.stack([(st == k).mean(0) for k in range(N_STATES6)], axis=1),  # [24, 6]
+        "st_obs": np.where(d_obs == 1, 5.0, ss_obs),  # 사망이면 5, 아니면 support_state, 둘 다 모르면 NaN
+        "ss_pred": np.stack([(ss == k).mean(0) for k in range(N_STATES)], axis=1),  # [24, K]
+        "ss_obs": ss_obs,
+        "death_raw": np.clip(np.rint(hourly(g["t"], g["names"], g["raw"], "death")[:, 1:]), 0, 1).mean(0),
+        "death_mono": d_mono.mean(0),
+        "death_obs": d_obs,
+    }
+    return ev_rows, hs
+
+
 def score_case(ex, ext, samples: np.ndarray, fs) -> tuple[pd.DataFrame | None, list[dict], dict | None]:
     """사례 하나의 1차 지표(원래 질의), event 행, 시간별 상태(예측 대 관측).
 
     ex: 원래 사례(실제 관측), ext: 생성에 쓴 사례(ex의 질의 뒤에 support_state·death 격자를 더한 것),
     samples: ext 질의의 정규화 표본 [n, Q_ext](정합성 필터로 모자란 행은 NaN).
     """
-    names = np.array(fs.out_vars)
-    q = len(ex.query_time)
-    sm = samples[np.isfinite(samples).all(axis=1)]
-    if not len(sm):
+    g = _generated(ext, samples, fs)
+    if g is None:
         return None, [], None
-    # 생성값(원래 질의 + event 격자)을 원래 단위로, 4.4 사후 제약
-    names_ext, t_ext = names[ext.query_var], ext.query_time.astype(float)
-    raw_all = np.empty_like(sm, dtype=float)
-    for code in np.unique(ext.query_var):
-        m = ext.query_var == code
-        raw_all[:, m] = fs.to_raw(names[code], sm[:, m])
-    pp_keep, _ = postprocess(t_ext, names_ext, raw_all, clear_after_death=False)  # 1차 지표용
-    pp_ev, _ = postprocess(t_ext, names_ext, raw_all, clear_after_death=True)  # event용
-    y, var = ex.query_value, ex.query_var
-    raw_y, last = np.empty(q), np.full(q, np.nan)
-    for code in np.unique(var):
-        m = var == code
-        raw_y[m] = fs.to_raw(names[code], y[m])
-        if ex.anchor[code, 2] > 0:
-            last[m] = fs.to_raw(names[code], np.array([ex.anchor[code, 0]]))[0]
-    # event: 생성(관찰된 전략으로 생성했으므로 그 전략의 정의) vs 실제 관측(같은 판정 함수)
-    ev_gen = detect_events(t_ext, names_ext, pp_ev, ex.strategy)
-    obs_t, obs_n = ex.query_time.astype(float), names[var]
-    obs_pp, _ = postprocess(obs_t, obs_n, raw_y[None, :], clear_after_death=True)
-    ev_obs = detect_events(obs_t, obs_n, obs_pp, ex.strategy)
-    follow = follow_up_hours(obs_t, obs_n)
-    ev_rows = []
-    for e in EVENTS:
-        g = ev_gen[e]
-        p_e = float(np.mean(g <= HOURS)) if not np.isnan(g).all() else np.nan
-        ev_rows.append({"subject_id": ex.group_id, "action": ex.strategy, "event": e, "p": p_e,
-                        "observed": observed_outcome(float(ev_obs[e][0]), follow[e])})
-    met = query_metrics(pp_keep[:, :q], raw_y, last)
-    met_df = pd.DataFrame({"subject_id": ex.group_id, "action": ex.strategy, "var": names[var],
+    o = _observed(ex, fs)
+    q = len(ex.query_time)
+    ev_rows, hs = _events_states(ex, g, o)
+    met = query_metrics(g["keep"][:, :q], o["raw"], o["last"])
+    met_df = pd.DataFrame({"subject_id": ex.group_id, "action": ex.strategy, "var": o["names"],
                            "time": ex.query_time, **met})
-    # 시간별 상태: 예측(표본 비율) 대 관측. death는 단조 적용 전(모델이 낸 그대로)·후를 함께 본다
-    ss = np.rint(hourly(t_ext, names_ext, pp_keep, "support_state")[:, 1:])  # [n, 24]
-    dead = hourly(t_ext, names_ext, pp_keep, "death")[:, 1:] == 1  # [n, 24], 단조 적용 후
-    st = np.where(dead, 5, ss)  # 6상태: 사망이면 5
-    ss_obs = hourly(obs_t, obs_n, raw_y[None, :], "support_state")[0, 1:]
-    d_obs = hourly(obs_t, obs_n, raw_y[None, :], "death")[0, 1:]
-    hourly_states = {
-        "subject_id": int(ex.group_id),
-        "action": int(ex.strategy),
-        "st_pred": np.stack([(st == k).mean(0) for k in range(N_STATES6)], axis=1),  # [24, 6]
-        # 관측 6상태: 사망이면 5, 아니면 support_state. 둘 다 모르면(퇴실 뒤 등) NaN
-        "st_obs": np.where(d_obs == 1, 5.0, ss_obs),
-        "ss_pred": np.stack([(ss == k).mean(0) for k in range(N_STATES)], axis=1),  # [24, K]
-        "ss_obs": hourly(obs_t, obs_n, raw_y[None, :], "support_state")[0, 1:],  # [24], 모르면 NaN
-        "death_raw": np.clip(np.rint(hourly(t_ext, names_ext, raw_all, "death")[:, 1:]), 0, 1).mean(0),
-        "death_mono": hourly(t_ext, names_ext, pp_keep, "death")[:, 1:].mean(0),
-        "death_obs": hourly(obs_t, obs_n, raw_y[None, :], "death")[0, 1:],
-    }
-    return met_df, ev_rows, hourly_states
+    return met_df, ev_rows, hs
+
+
+def score_grid_case(ex, grid, samples: np.ndarray, fs) -> tuple[list[dict], dict | None]:
+    """격자 전용 채점: grid_example(ex)로 생성한 표본으로 event와 시간별 상태만 채점한다(연속 지표 없음)."""
+    g = _generated(grid, samples, fs)
+    if g is None:
+        return [], None
+    return _events_states(ex, g, _observed(ex, fs))
 
 
 def state_brier(pred: np.ndarray, obs: np.ndarray) -> np.ndarray:
@@ -197,6 +239,8 @@ def main(argv=None) -> int:
     ap.add_argument("--propensity", default=None, help="positivity 분류기 실행 이름(train_classifier --propensity)")
     ap.add_argument("--positivity-min", type=float, default=None,
                     help="주면 p(발관|H)가 [x, 1-x] 안인 사례만 채점(대상 범위). 기본은 제외 없음")
+    ap.add_argument("--grid", action="store_true",
+                    help="격자 전용 채점: 실제 질의 없이 1시간 격자로 생성해 event·상태만 채점(파일 이름 _grid)")
     ap.add_argument("--split", default="val", choices=["val", "test"])
     ap.add_argument("--samples", type=int, default=100)
     ap.add_argument("--batch-size", type=int, default=16)
@@ -269,7 +313,10 @@ def main(argv=None) -> int:
     rows, diags, event_rows, hourly_items = [], [], [], []
     for s in range(0, len(examples), args.batch_size):
         orig = examples[s : s + args.batch_size]
-        chunk = [ensure_queries(ex, evt_pairs)[0] for ex in orig]
+        if args.grid:
+            chunk = [grid_example(ex, len(fs.out_vars)) for ex in orig]
+        else:
+            chunk = [ensure_queries(ex, evt_pairs)[0] for ex in orig]
         if sampler is not None:  # 관찰된 전략으로 guidance 생성(7장: 실제 관측된 전략에서 채점)
             per_ex, d = sampler.sample(chunk, [ex.strategy for ex in chunk], seed=args.seed + s)
         else:  # 전략 조건 모델은 관찰된 전략으로 생성 + 정합성 필터. p(Y|H)는 그대로
@@ -280,22 +327,30 @@ def main(argv=None) -> int:
         for b, ex in enumerate(orig):
             if not in_scope[s + b]:
                 continue
-            met_df, ev_rows, hs = score_case(ex, chunk[b], per_ex[b], fs)
-            if met_df is not None:  # 표본이 하나도 없으면 실패 사례(진단에 기록)
-                rows.append(met_df)
+            if args.grid:
+                ev_rows, hs = score_grid_case(ex, chunk[b], per_ex[b], fs)
+                met_df = None
+            else:
+                met_df, ev_rows, hs = score_case(ex, chunk[b], per_ex[b], fs)
+            if hs is not None:  # 표본이 하나도 없으면 실패 사례(진단에 기록)
+                if met_df is not None:
+                    rows.append(met_df)
                 event_rows += ev_rows
                 hourly_items.append(hs)
-    df = pd.concat(rows, ignore_index=True)
-    # 관찰된 전략별(7장: 실제 관측된 전략에서 채점)과 전체
-    parts = [summarize(df).assign(action="all")]
-    for a, name in ((0, "extubation"), (1, "maintain")):
-        parts.append(summarize(df[df.action == a]).assign(action=name))
-    table = pd.concat(parts, ignore_index=True)
     suffix = f"_w{args.w:g}" if sampler is not None and args.w != 1.0 else ""
     suffix += "_nofilter" if args.no_filter and sampler is None else ""
     suffix += f"_pos{args.positivity_min:g}" if args.positivity_min is not None else ""
-    out = run / f"heldout_forecast_{args.split}{suffix}.csv"
-    table.to_csv(out, index=False)
+    suffix += "_grid" if args.grid else ""
+    if args.grid:
+        print("격자 전용 채점: 실제 관측 질의 없이 1시간 격자 × 모든 출력 변수로 생성(event·상태만, 연속 지표 없음)")
+    else:
+        df = pd.concat(rows, ignore_index=True)
+        # 관찰된 전략별(7장: 실제 관측된 전략에서 채점)과 전체
+        parts = [summarize(df).assign(action="all")]
+        for a, name in ((0, "extubation"), (1, "maintain")):
+            parts.append(summarize(df[df.action == a]).assign(action=name))
+        table = pd.concat(parts, ignore_index=True)
+        table.to_csv(run / f"heldout_forecast_{args.split}{suffix}.csv", index=False)
     hs_df = summarize_hourly_states(hourly_items)
     hs_df.to_csv(run / f"heldout_hourly_states_{args.split}{suffix}.csv", index=False)
     with pd.option_context("display.width", 220):
@@ -354,11 +409,12 @@ def main(argv=None) -> int:
         agg.index = agg.index.map({0: "발관", 1: "유지"})
         print("guidance 진단(관찰된 전략별): 버린 비율 평균, ESS/M 중앙값, 신뢰 낮음·positivity 표시 비율, 실패 사례 수")
         print(agg.round(3).to_string())
-    with pd.option_context("display.max_rows", 200, "display.width", 200):
-        piv = table.pivot_table(index="var", columns=["action", "band"], values="crps_vs_lv", aggfunc="first")
-        print("CRPS / 마지막 값 유지 MAE (1보다 작으면 기준선보다 좋음)")
-        print(piv.round(3).to_string())
-    print(f"저장: {out}")
+    if not args.grid:
+        with pd.option_context("display.max_rows", 200, "display.width", 200):
+            piv = table.pivot_table(index="var", columns=["action", "band"], values="crps_vs_lv", aggfunc="first")
+            print("CRPS / 마지막 값 유지 MAE (1보다 작으면 기준선보다 좋음)")
+            print(piv.round(3).to_string())
+    print(f"저장: {run} (파일 이름 접미사 '{args.split}{suffix}')")
     return 0
 
 

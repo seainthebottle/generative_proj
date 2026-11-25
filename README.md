@@ -99,6 +99,7 @@ python -m ventflow.evaluate --run profiti_strategy --propensity propensity --pos
 | `heldout_events_val.csv` | 24시간 event(death, reintubation, rescue_ventilation, respiratory_failure, respiratory_failure_2plus)의 예측 확률, 관측 발생률, Brier(발생률 기준선과 함께), censoring 비율. 관찰된 전략별 환자 평균 |
 | `heldout_events_calibration_val.csv` | event 예측 확률 구간별 관측 발생률(10명 미만 구간은 감춤) |
 | `heldout_hourly_states_val.csv` | 시각(+1…+24h)별 support_state 상태 비율과 death 비율, 예측 대 관측(관측을 아는 사례끼리). death는 단조 적용 전(`death_pred_raw`)·후(`death_pred`)를 함께 보여 이산 출력이 이웃 범주로 넘치는지 확인합니다 |
+| `*_grid.csv` (`--grid`) | 격자 전용 채점: 실제 관측 질의 없이 1시간 격자 × 모든 출력 변수로 생성해 event·시간별 상태·범주 Brier만 채점합니다. 실제 사용 조건과 같고, 실제 질의로 생성할 때 생기는 질의 패턴 누출(FiO₂ 기록 = 산소 사용, 퇴실·사망 뒤 질의 없음 등)이 없어 상태·event의 주 지표로 씁니다. ABG 기준 respiratory_failure는 매시간 생성값으로 판정하므로 실제보다 판정 기회가 많습니다 |
 | `heldout_state_brier_val.csv` | 6상태(0..4 support_state, 5 사망) 범주 Brier, 전략 × 시간대별 환자 평균. `brier_base`는 그 시각의 관측 상태 비율을 모든 사례에 내는 기준선, `skill = 1 − brier/brier_base`. 상태 번호 사이 거리를 쓰지 않으므로 support_state의 주 지표로 씁니다(CRPS는 0과 4 사이 중간값(NIV)을 섞어 낸 예측을 유리하게 봅니다) |
 | `generation_diagnostics_val.csv` | 사례별 정합성 필터로 버린 비율, 남은 표본 수, 실패 여부, p(발관\|H), 대상 범위 여부 |
 
