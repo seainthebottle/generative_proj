@@ -134,8 +134,11 @@ def build_payload(forecasters: Sequence[Forecaster], displays: list[dict], sampl
                                                    grid.variables, n_paths)
                 if b < len(diags):
                     keep = ("discard_frac", "n_kept", "failed", "ess_frac", "low_ess")
-                    case.setdefault("diag", {})[sid] = {k: (round(float(diags[b][k]), 4) if isinstance(diags[b][k], float)
-                                                            else diags[b][k]) for k in keep if k in diags[b]}
+                    # 전략 없는 모델의 discard_frac처럼 해당 없는 값(NaN)은 null로 둔다(JSON은 NaN을 못 담는다)
+                    case.setdefault("diag", {})[sid] = {
+                        k: ((round(float(diags[b][k]), 4) if np.isfinite(diags[b][k]) else None)
+                            if isinstance(diags[b][k], float) else diags[b][k])
+                        for k in keep if k in diags[b]}
     known = {k for k, *_ in VARIABLES}
     variables = [dict(zip(("key", "label", "unit", "group", "kind"), row)) for row in VARIABLES if row[0] in grid.variables]
     variables += [{"key": v, "label": v, "unit": "", "group": "기타", "kind": "continuous"}
@@ -194,7 +197,8 @@ def main(argv=None) -> int:
         asm = ctx.assembler(FeatureSpace.from_dict(pextra["feature_space"]))
         p_ext = propensity_extubation(pbase, pclf, [asm.example(int(p), rng=None) for p in pos], device)
         for d, v in zip(displays, p_ext):
-            d["p_extubation"] = round(float(v), 4)
+            if np.isfinite(v):  # 계산 못 한 사례는 표시하지 않는다
+                d["p_extubation"] = round(float(v), 4)
     n_ext = sum(d["observed"] == 0 for d in displays)
     print(f"{args.split} 사례 {len(pos)}개(발관 관찰 {n_ext}, 유지 관찰 {len(pos) - n_ext}), 적재 {time.time() - t1:.0f}s, 장치 {device}")
 
