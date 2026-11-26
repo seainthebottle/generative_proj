@@ -411,7 +411,8 @@ def main(argv=None) -> int:
     ap.add_argument("--run", default="profiti_base")
     ap.add_argument("--classifier", default=None, help="전략 분류기 실행 이름. 주면 기반 모델 + guidance로 채점")
     ap.add_argument("--cfg-w", type=float, default=1.0,
-                    help="FM classifier-free guidance 세기 w(1이면 조건부 그대로). 파일 이름 _cfgw<w>")
+                    help="classifier-free guidance 세기 w(1이면 조건부 그대로). FM은 속도 결합, NF는 밀도 비 재표집"
+                         "(제안 표본 --proposals개). 파일 이름 _cfgw<w>")
     ap.add_argument("--fm-steps", type=int, default=None, help="FM 생성 적분 단계 수(기본은 학습 설정)")
     ap.add_argument("--max-maintain", type=int, default=None,
                     help="빠른 비교: 유지 사례를 무작위 N개만(발관 사례는 모두). 파일 이름 _mm<N>")
@@ -472,7 +473,14 @@ def main(argv=None) -> int:
             model.fm_steps = args.fm_steps
         print(f"FM 생성: 적분 {model.fm_steps}단계, classifier-free guidance w = {model.cfg_w:g}")
     elif args.cfg_w != 1.0:
-        ap.error("--cfg-w는 FM 모델에만 쓴다.")
+        if sampler is not None or getattr(model.encoder, "strategy_null", None) is None:
+            ap.error("NF의 --cfg-w에는 --cfg-drop으로 학습한 전략 조건 모델이 필요하다(--classifier·--constrained와 함께 못 씀).")
+        from ventflow.guidance.sampler import CFGSampler
+
+        sampler = CFGSampler(model, fs, device, w=args.cfg_w, n_out=args.samples, n_proposals=args.proposals,
+                             batch_size=args.batch_size, max_history=args.max_history)
+        print(f"NF classifier-free guidance: w = {args.cfg_w:g}, 제안 표본 {sampler.n_proposals}개를 "
+              f"밀도 비^(w−1)로 재표집해 {args.samples}개")
 
     cases, hourly, stays, obs, fio2, vent, text = load_inputs(Path(args.m1), Path(args.m2), extra.get("limit_patients"), args.seed)
     target_obs = build_target_obs(obs, fio2, vent, text)
@@ -573,6 +581,8 @@ def main(argv=None) -> int:
     suffix = f"_w{args.w:g}" if sampler is not None and args.w != 1.0 and not args.constrained else ""
     suffix += "_constrained" if args.constrained else ""
     suffix += f"_cfgw{args.cfg_w:g}" if args.cfg_w != 1.0 else ""
+    if args.fm_steps and args.fm_steps != int(getattr(model.cfg, "fm_steps", 16)):  # 학습 설정과 다른 적분 단계 수
+        suffix += f"_fmsteps{args.fm_steps}"
     suffix += f"_mm{args.max_maintain}" if args.max_maintain is not None else ""
     suffix += "_nofilter" if args.no_filter and sampler is None else ""
     suffix += f"_pos{args.positivity_min:g}" if args.positivity_min is not None else ""
@@ -671,7 +681,8 @@ def main(argv=None) -> int:
         agg = dg.groupby("strategy").agg(
             cases=("case", "size"), discard_frac=("discard_frac", "mean"), ess_frac_median=("ess_frac", "median"),
             low_ess=("low_ess", "mean"), positivity_flag=("positivity_flag", "mean"), failed=("failed", "sum"),
-            p_ext_median=("p_extubation_given_H", "median"))
+            p_ext_median=("p_extubation_given_H", "median"),
+            **({"log_ratio_sd_median": ("log_ratio_sd", "median")} if "log_ratio_sd" in dg else {}))
         agg.index = agg.index.map({0: "발관", 1: "유지"})
         print("guidance 진단(관찰된 전략별): 버린 비율 평균, ESS/M 중앙값, 신뢰 낮음·positivity 표시 비율, 실패 사례 수")
         print(agg.round(3).to_string())

@@ -192,11 +192,14 @@ class ProFITi(nn.Module):
         # 연속 생성기. 이름은 둘 다 flow로 두어 성분(흐름) 구분·체크포인트 키 규칙을 같게 한다
         self.flow = VelocityField(cfg) if gen == "fm" else ConditionalTriangularFlow(cfg)
         if getattr(cfg, "cfg_drop", 0.0) > 0:
-            if gen != "fm" or cfg.n_strategies == 0:
-                raise ValueError("cfg_drop(classifier-free guidance)은 generator='fm'인 전략 조건 모델에서만 쓴다.")
+            if cfg.n_strategies == 0:
+                raise ValueError("cfg_drop(classifier-free guidance)은 전략 조건 모델에서만 쓴다.")
             if not (cfg.discrete_states and cfg.state_encoder):
                 raise ValueError("cfg_drop에는 전용 상태 인코더(discrete_states, state_encoder)가 필요하다.")
-        self.cfg_w = 1.0  # classifier-free guidance 세기(생성 때, FM 전용)
+        # classifier-free guidance 세기(생성 때). FM은 속도 결합, NF는 밀도 비를 내고 재표집은
+        # guidance/sampler.py의 CFGSampler가 한다
+        self.cfg_w = 1.0
+        self.last_log_ratio: torch.Tensor | None = None  # NF: 마지막 생성의 log p(Y_연속|H,c) − log p(Y_연속|H,∅) [n, B]
         self.fm_steps = int(getattr(cfg, "fm_steps", 16))
         if cfg.discrete_states:
             if cfg.ss_var < 0 or cfg.death_var < 0:
@@ -287,10 +290,11 @@ class ProFITi(nn.Module):
     # ----- 밀도 -----
     def log_prob_parts(self, batch: ForecastBatch) -> dict[str, torch.Tensor]:
         """사례별 로그우도 성분: flow(연속 질의, 이산 사슬이 없으면 전부)와 path(상태 사슬), 각 개수.
-        FM이면 flow 자리는 CFM 손실의 −½배다(models/fm.py). 학습 중 cfg_drop이면 흐름 쪽 전략을 그 확률로 뺀다."""
+        FM이면 flow 자리는 CFM 손실의 −½배다(models/fm.py). 학습 중 cfg_drop이면 흐름 쪽 조건(전략·상태 경로·
+        처치 경로)을 그 확률로 뺀다(NF·FM 공통). 상태·처치 사슬은 전용 인코더로 늘 전략을 본다."""
         fm = self.is_fm
         fb, drop = batch, None
-        if fm and self.training and getattr(self.cfg, "cfg_drop", 0.0) > 0:
+        if self.training and getattr(self.cfg, "cfg_drop", 0.0) > 0:
             # 무조건 쪽은 전략 정보를 모두 뺀다: 전략 임베딩 + 흐름에 들어가는 상태·처치 경로(사슬 학습은 그대로)
             drop = torch.rand(batch.batch_size, device=batch.strategy.device) < self.cfg.cfg_drop
             fb = replace(batch, strategy=torch.where(drop, torch.full_like(batch.strategy, -1), batch.strategy))
@@ -326,10 +330,14 @@ class ProFITi(nn.Module):
             gen = None if self.training else torch.Generator().manual_seed(0)  # 검증 손실은 같은 τ·z로
             out["flow"] = cfm_loss(self.flow, y, h, fmask, gen)
         else:
-            z, logdet = self.flow(y, h, fmask)
-            out["flow"] = _masked(-0.5 * (z**2 + _LOG_2PI), fmask).sum(-1) + logdet
+            out["flow"] = self._flow_log_density(y, h, fmask)
         out["flow_n"] = fmask.sum(-1)
         return out
+
+    def _flow_log_density(self, y, h, fmask) -> torch.Tensor:
+        """NF 연속 질의의 정확한 로그 밀도(논문 식 3) [N]."""
+        z, logdet = self.flow(y, h, fmask)
+        return _masked(-0.5 * (z**2 + _LOG_2PI), fmask).sum(-1) + logdet
 
     @property
     def is_fm(self) -> bool:
@@ -380,7 +388,8 @@ class ProFITi(nn.Module):
         mask = c["mask"].unsqueeze(0).expand(n_samples, B, Q).reshape(n_samples * B, Q)
         z = torch.randn(n_samples * B, Q, generator=generator).to(h.device, h.dtype)
         h_null = None
-        if self.is_fm and self.cfg_w != 1.0 and self.encoder.strategy_null is not None:
+        self.last_log_ratio = None
+        if self.cfg_w != 1.0 and self.encoder.strategy_null is not None:
             c0 = self.condition(replace(batch, strategy=torch.full_like(batch.strategy, -1)))
             h_null = c0["h"].unsqueeze(0).expand(n_samples, B, Q, d).reshape(n_samples * B, Q, d)
         if self.cfg.discrete_states:
@@ -480,7 +489,12 @@ class ProFITi(nn.Module):
                 h_null = self._with_treat(h_null, time, torch.full_like(tpath, -1))
         if h_null is not None:  # 무조건 쪽: 전략·상태·처치 경로 모두 모름(학습의 cfg_drop과 같게)
             h_null = self.path_cond(h_null, time, torch.full_like(path, -1), s)
-        y = self._decode(z, self.path_cond(h, time, path, s), fmask, h_null)
+        hc = self.path_cond(h, time, path, s)
+        y = self._decode(z, hc, fmask, h_null)
+        if h_null is not None and not self.is_fm:
+            # NF: 정확한 밀도 비. CFGSampler가 [·]^(w−1)로 재표집해 p(Y|H,c)^w p(Y|H)^(1−w)에서 뽑는다
+            self.last_log_ratio = (self._flow_log_density(y, hc, fmask)
+                                   - self._flow_log_density(y, h_null, fmask)).reshape(n, B)
         idx = hour_index(time)
         dead = (path.gather(1, idx) == DEAD).to(y.dtype)
         ss = carry_alive(path).gather(1, idx).to(y.dtype)
