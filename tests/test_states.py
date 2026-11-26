@@ -241,3 +241,30 @@ def test_old_discrete_config_defaults_to_ctx_shared():
     d.pop("state_encoder")
     c = ProFITiConfig.from_dict(d)
     assert c.path_arch == "ctx" and not c.state_encoder
+
+
+def test_first_state_constraint_samples_only_allowed_first_state():
+    import torch
+
+    from ventflow.config import seed_everything
+    from ventflow.models import ProFITi, collate_examples
+    from tests.synthetic import make_examples, small_config
+
+    seed_everything(0)
+    cfg = small_config(discrete_states=True, ss_var=0, death_var=1, ss_center=3.0, ss_scale=1.0, n_path_layers=1,
+                       path_arch="decoder", state_encoder=True)
+    m = ProFITi(cfg).eval()
+    b = collate_examples(make_examples(3, seed=1))
+    allowed = torch.zeros(3, 6, dtype=torch.bool)
+    allowed[0, [0, 1, 2, 3, 5]] = True  # 발관
+    allowed[1, [4, 5]] = True  # 유지
+    allowed[2, [2]] = True
+    p1 = m.first_state_probs(b)
+    assert p1.shape == (3, 6) and torch.allclose(p1.sum(-1), torch.ones(3))
+    c = m.condition(b)
+    path = m.sample_paths(b, 50, generator=torch.Generator().manual_seed(0), cond=c, first_allowed=allowed)
+    first = path.reshape(50, 3, 24)[:, :, 0]
+    assert set(first[:, 0].tolist()) <= {0, 1, 2, 3, 5} and set(first[:, 1].tolist()) <= {4, 5}
+    assert (first[:, 2] == 2).all()
+    y = m.sample(b, 5, generator=torch.Generator().manual_seed(0), first_allowed=allowed)
+    assert y.shape[:2] == (5, 3)
