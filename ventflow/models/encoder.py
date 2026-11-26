@@ -72,6 +72,12 @@ class ProFITiConfig:
     # 처치 사슬(models/states.py TreatDecoder, strategy_v9): 시간별 진정제·승압제 on/off를 상태 경로 뒤에 생성하고,
     # 연속 흐름은 질의 시각의 처치를 조건으로 받는다. discrete_states + path_arch "decoder"가 필요하다.
     treat_chain: bool = False
+    # 연속 생성기: "nf"(ProFITi 정규화 흐름) | "fm"(조건부 Flow Matching, models/fm.py). 키가 없는 예전 체크포인트는 "nf".
+    generator: str = "nf"
+    fm_layers: int = 3  # velocity 네트워크의 질의 self-attention 층 수
+    fm_steps: int = 16  # 생성 때 중점법 적분 단계 수(평가에서 바꿀 수 있다)
+    # classifier-free guidance: 학습 때 흐름 쪽 전략 조건을 이 확률로 "모름"(학습되는 null 임베딩)으로 바꾼다.
+    cfg_drop: float = 0.0
 
     def to_dict(self) -> dict:
         d = asdict(self)
@@ -143,6 +149,9 @@ class ConditionEncoder(nn.Module):
         self.static_proj = nn.Linear(cfg.n_static, d) if cfg.n_static > 0 else None
         self.static_cat = nn.ModuleList(nn.Embedding(c, d) for c in cfg.static_cat_cardinalities)
         self.strategy_emb = nn.Embedding(cfg.n_strategies, d) if cfg.n_strategies > 0 else None
+        # 전략 "모름"(classifier-free guidance의 무조건 쪽). cfg_drop > 0인 전략 조건 모델에만 둔다
+        self.strategy_null = (nn.Parameter(torch.zeros(d))
+                              if cfg.n_strategies > 0 and getattr(cfg, "cfg_drop", 0.0) > 0 else None)
 
         self.anchor_var_emb = nn.Embedding(cfg.n_out_vars, d)
         self.anchor_proj = nn.Linear(3, d)
@@ -181,9 +190,13 @@ class ConditionEncoder(nn.Module):
         for j, emb in enumerate(self.static_cat):
             static = static + emb(batch.static_cat[:, j])
         if self.strategy_emb is not None:
-            if (batch.strategy < 0).any():
+            unknown = batch.strategy < 0
+            if unknown.any() and self.strategy_null is None:
                 raise ValueError("전략 조건 모델에는 strategy(0/1)가 필요합니다.")
-            static = static + self.strategy_emb(batch.strategy)
+            e = self.strategy_emb(batch.strategy.clamp(min=0))
+            if self.strategy_null is not None:
+                e = torch.where(unknown.unsqueeze(-1), self.strategy_null.expand_as(e), e)
+            static = static + e
         static = (static + self.type_emb.weight[self.TYPE_STATIC]).unsqueeze(1)
 
         var_ids = torch.arange(self.cfg.n_out_vars, device=device)
