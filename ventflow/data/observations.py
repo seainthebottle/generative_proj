@@ -140,7 +140,10 @@ def extract_chart(conn, s, windows: pd.DataFrame, out: Path, stats: _Stats):
     }
     w_num = pq.ParquetWriter(out / "obs_chart.parquet", OBS_SCHEMA)
     w_txt = pq.ParquetWriter(out / "obs_text.parquet", TEXT_SCHEMA)
+    from tqdm import tqdm
+
     n = 0
+    bar = tqdm(desc="chartevents", unit="행", unit_scale=True)
     with conn.cursor(name="chart_stream") as cur:
         cur.itersize = BATCH
         cur.execute(sql, params)
@@ -168,7 +171,8 @@ def extract_chart(conn, s, windows: pd.DataFrame, out: Path, stats: _Stats):
                 _write(w_txt, t, TEXT_SCHEMA)
             _write(w_num, tidy_numeric(df[~is_text], item_to_var, stats), OBS_SCHEMA)
             n += len(df)
-            print(f"  chartevents {n:>12,}행", flush=True)
+            bar.update(len(df))
+    bar.close()
     w_num.close()
     w_txt.close()
 

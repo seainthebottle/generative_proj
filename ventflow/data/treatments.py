@@ -72,8 +72,10 @@ def case_bits(cases: pd.DataFrame, iv: dict) -> np.ndarray:
     H = np.int64(3_600_000_000_000)
     t0 = cases.t0.to_numpy(NS).astype(np.int64)
     bits = np.zeros(len(cases), dtype=np.int64)
+    from tqdm import tqdm
+
     groups = pd.Series(np.arange(len(cases))).groupby(cases.stay_id.to_numpy()).indices
-    for s, m in groups.items():
+    for s, m in tqdm(groups.items(), total=len(groups), desc="사례별 처치 비트", unit="입실", leave=False):
         it = iv.get(int(s))
         if it is None:
             continue
@@ -93,8 +95,10 @@ def unpack_bits(bits, hours: int = N_TX_HOURS) -> np.ndarray:
 def stay_hourly_obs(stays: pd.DataFrame, iv: dict, var: str) -> pd.DataFrame:
     """입실마다 입실 시각 + k시간(k ≥ 1, 퇴실까지) 시각 t의 창 (t − 1h, t] on/off 관측."""
     H = pd.Timedelta(hours=1)
+    from tqdm import tqdm
+
     rows = []
-    for st in stays.itertuples(index=False):
+    for st in tqdm(stays.itertuples(index=False), total=len(stays), desc=f"이력 관측 {var}", unit="입실", leave=False):
         if pd.isna(st.intime) or pd.isna(st.outtime):
             continue
         n = int((st.outtime - st.intime) / H)

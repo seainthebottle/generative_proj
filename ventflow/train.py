@@ -149,6 +149,7 @@ def main(argv=None) -> int:
     print(f"장치: {device}")
 
     t = time.time()
+    print("자료 적재 중…", flush=True)
     cases, hourly, stays, obs, fio2, vent, text = load_inputs(Path(args.m1), Path(args.m2), args.limit_patients, args.seed)
     target_obs = build_target_obs(obs, fio2, vent, text)
     if derived:  # 유도 지표를 이력 관측에 붙여 특성 공간(hist_vars, 중심/척도)에 넣는다
@@ -180,7 +181,9 @@ def main(argv=None) -> int:
 
     val_pos = sample_cases(cases, "val", args.k, np.random.default_rng(args.seed + 1))
     val_rng = np.random.default_rng(args.seed + 2)
-    val_examples = [asm.example(i, val_rng) for i in val_pos]
+    from tqdm import tqdm
+
+    val_examples = [asm.example(i, val_rng) for i in tqdm(val_pos, desc="검증 사례 조립", unit="사례")]
 
     ratios = []
 
@@ -188,7 +191,7 @@ def main(argv=None) -> int:
         t1 = time.time()
         pos = sample_cases(cases, "train", args.k, np.random.default_rng(args.seed + 100 + epoch))
         rng = np.random.default_rng(args.seed + 10_000 + epoch)
-        ex = [asm.example(i, rng) for i in pos]
+        ex = [asm.example(i, rng) for i in tqdm(pos, desc=f"epoch {epoch + 1} 사례 조립", unit="사례", leave=False)]
         n_ext = int((cases.action.to_numpy()[pos] == 0).sum())
         ratios.append({"extubation": n_ext, "maintain": len(pos) - n_ext})
         print(f"  epoch {epoch + 1} 사례 {len(pos):,} (발관 {n_ext:,}) 조립 {time.time() - t1:.0f}s", flush=True)

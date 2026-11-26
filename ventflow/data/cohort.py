@@ -360,7 +360,9 @@ def load_raw(raw_dir: Path, refresh: bool) -> dict[str, pd.DataFrame]:
     }
     out = {}
     with connect(s) as conn:
-        for n, f in fetchers.items():
+        from tqdm import tqdm
+
+        for n, f in tqdm(fetchers.items(), total=len(fetchers), desc="코호트 원자료 조회", unit="표"):
             t = time.time()
             df = f(conn, s)
             df.to_parquet(paths[n], index=False)

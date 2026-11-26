@@ -78,7 +78,10 @@ def _encode(base: ProFITi, chunk: list[Item], cfg: ClfTrainConfig, device):
 def predict_logits(base: ProFITi, clf: StrategyClassifier, items: list[Item], cfg: ClfTrainConfig, device) -> np.ndarray:
     clf.eval()
     out = []
-    for chunk in _batches(items, cfg.batch_size, None):
+    from tqdm import tqdm
+
+    for chunk in tqdm(_batches(items, cfg.batch_size, None), total=-(-len(items) // cfg.batch_size), desc="  예측",
+                      unit="묶음", leave=False):
         memory, valid, grid, _ = _encode(base, chunk, cfg, device)
         out.append(clf(clf.context(memory, valid), grid).cpu().numpy())
     return np.concatenate(out) if out else np.zeros(0)
@@ -132,7 +135,11 @@ def fit_classifier(
         clf.train()
         items = train_items(epoch) if callable(train_items) else train_items
         tot, n = 0.0, 0
-        for chunk in _batches(items, cfg.batch_size, np.random.default_rng(cfg.seed + epoch)):
+        from tqdm import tqdm
+
+        bar = tqdm(_batches(items, cfg.batch_size, np.random.default_rng(cfg.seed + epoch)),
+                   total=-(-len(items) // cfg.batch_size), desc=f"epoch {epoch + 1}/{cfg.epochs}", unit="묶음", leave=False)
+        for chunk in bar:
             memory, valid, grid, y = _encode(base, chunk, cfg, device)
             loss = F.binary_cross_entropy_with_logits(clf(clf.context(memory, valid), grid), y)
             opt.zero_grad(set_to_none=True)
@@ -228,7 +235,9 @@ def main(argv=None) -> int:
     var_codes = [fs.out_codes[v] for v in variables]
     val_pos = sample_cases(cases, "val", args.k, np.random.default_rng(args.seed + 1))
     val_rng = np.random.default_rng(args.seed + 2)
-    val_items = make_items([asm.example(i, val_rng) for i in val_pos], var_codes)
+    from tqdm import tqdm
+
+    val_items = make_items([asm.example(i, val_rng) for i in tqdm(val_pos, desc="검증 사례 조립", unit="사례")], var_codes)
     print(f"입력 준비 {time.time() - t:.0f}s, 검증 사례 {len(val_items):,}")
 
     first_train: list[Item] = []
@@ -236,7 +245,8 @@ def main(argv=None) -> int:
     def train_items(epoch: int) -> list[Item]:
         pos = sample_cases(cases, "train", args.k, np.random.default_rng(args.seed + 100 + epoch))
         rng = np.random.default_rng(args.seed + 10_000 + epoch)
-        items = make_items([asm.example(i, rng) for i in pos], var_codes)
+        items = make_items([asm.example(i, rng) for i in tqdm(pos, desc=f"epoch {epoch + 1} 사례 조립", unit="사례",
+                                                               leave=False)], var_codes)
         if epoch == 0:
             first_train.extend(items)
         return items
