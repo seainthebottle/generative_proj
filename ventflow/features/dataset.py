@@ -107,6 +107,8 @@ class FeatureSpace:
     static_num: tuple[str, ...] = field(default_factory=lambda: STATIC_NUM_DEFAULT)
     # 급변 점수 기준(features/abrupt.py의 AbruptReference.to_dict). 없으면 사례에 점수를 넣지 않는다.
     abrupt: dict | None = None
+    # 급변 점수 예측기에 직접 넣는 t₀ 이전 구간 통계의 정의와 중심/척도(fit_abrupt_pre, strategy_v8). 없으면 넣지 않는다.
+    abrupt_pre: dict | None = None
 
     STATIC_CAT = ("gender", "first_careunit", "admission_type")
 
@@ -134,6 +136,7 @@ class FeatureSpace:
             cat_vocab={k: list(v) for k, v in d["cat_vocab"].items()},
             static_num=tuple(d.get("static_num", STATIC_NUM_LEGACY)),  # 키가 없으면 도입 전 체크포인트
             abrupt=d.get("abrupt"),
+            abrupt_pre=d.get("abrupt_pre"),
         )
 
     def to_raw(self, var: str, y: np.ndarray) -> np.ndarray:
@@ -152,6 +155,7 @@ class FeatureSpace:
             "cat_vocab": self.cat_vocab,
             "static_num": list(self.static_num),
             "abrupt": self.abrupt,
+            "abrupt_pre": self.abrupt_pre,
             "logit_eps": TR.LOGIT_EPS,
         }
 
@@ -215,6 +219,11 @@ class CaseAssembler:
     def __init__(self, fs: FeatureSpace, hist_obs: pd.DataFrame, target_obs: pd.DataFrame,
                  hourly: pd.DataFrame, cases: pd.DataFrame, stays: pd.DataFrame):
         self.fs = fs
+        from .derived import DERIVED, derived_obs
+
+        need = [v for v in fs.hist_vars if v in DERIVED]
+        if need and not hist_obs["var"].isin(need).any():  # 유도 지표 토큰을 쓰는 모델(train --derived-inputs)
+            hist_obs = pd.concat([hist_obs, derived_obs(hist_obs, target_obs, need)], ignore_index=True)
         self.hist = _Block.build(hist_obs, fs.hist_codes)
         self.targ = _Block.build(target_obs, fs.out_codes)
         # 이력 값은 미리 변환·정규화해 둔다(입력에는 잡음이 없다)
@@ -267,6 +276,34 @@ class CaseAssembler:
             if f.any():
                 fut[v] = (tt[f] - t0, tval[f])
         return AB.pre_stats(hist, hours, variables), AB.features_real(hist, fut, hours, variables)
+
+    def abrupt_pre_raw(self, i: int, variables, hours: float) -> np.ndarray:
+        """사례 i의 t₀ 이전 구간 통계 [V, 3]: 평균, SD(측정 3개 이상), 측정 수. t₀까지 저장된 출력 변수 관측."""
+        c = self.cases.iloc[i]
+        t0 = self.t0h[i]
+        tv, tt, tav, tval = self.targ.slice(c.stay_id)
+        out = np.full((len(variables), 3), np.nan)
+        for k, v in enumerate(variables):
+            m = (tv == self.fs.out_codes[v]) & (tt >= t0 - hours) & (tt <= t0) & (tav <= t0)
+            x = tval[m]
+            out[k, 2] = len(x)
+            if len(x):
+                out[k, 0] = x.mean()
+            if len(x) >= 3:
+                out[k, 1] = x.std(ddof=1)
+        return out
+
+    def abrupt_pre(self, i: int) -> np.ndarray | None:
+        """급변 점수 예측기 입력 [5V]: 변수마다 (평균 z, SD z, log1p(측정 수), 평균 있음, SD 있음). 결측 z는 0."""
+        spec = self.fs.abrupt_pre
+        if not spec:
+            return None
+        raw = self.abrupt_pre_raw(i, spec["vars"], spec["hours"])
+        c, sc = np.asarray(spec["center"], float).reshape(-1, 2), np.asarray(spec["scale"], float).reshape(-1, 2)
+        z = (raw[:, :2] - c) / sc
+        has = np.isfinite(z)
+        feat = np.concatenate([np.where(has, z, 0.0), np.log1p(raw[:, 2:3]), has.astype(float)], axis=1)
+        return feat.reshape(-1).astype(np.float32)
 
     def abrupt_score(self, i: int) -> float:
         """사례 i의 실제 급변 점수 s(관찰된 전략의 기준). 기준이 없거나 잴 수 없으면 NaN."""
@@ -340,6 +377,7 @@ class CaseAssembler:
             group_id=int(c.subject_id),
             state_path=state_path(self.hourly_ss[i], self.hourly_death[i]),
             abrupt=self.abrupt_score(i),
+            abrupt_pre=self.abrupt_pre(i),
         )
 
 
@@ -350,7 +388,7 @@ def state_path(ss: np.ndarray, death: np.ndarray) -> np.ndarray:
 
 
 def fit_abrupt_reference(asm: "CaseAssembler", positions: np.ndarray, hours: int | None = None,
-                         progress: bool = True):
+                         progress: bool = True, variables=None):
     """학습 분할 사례들(positions)의 실제 특성으로 급변 점수 기준을 맞춘다(표준화는 유지 사례, 점수 분위수는 전략별).
     진행도는 tqdm 막대로 보인다."""
     from tqdm import tqdm
@@ -358,6 +396,7 @@ def fit_abrupt_reference(asm: "CaseAssembler", positions: np.ndarray, hours: int
     from .abrupt import VARS, WINDOW_H, AbruptReference
 
     hours = hours or WINDOW_H
+    VARS = tuple(variables or VARS)  # noqa: N806 (v6 정의를 다시 쓰려면 ("hr", "map", "spo2"))
     act = asm.cases.action.to_numpy()
     by = {}
     with tqdm(total=len(positions), desc="급변 점수 기준", unit="사례", disable=not progress) as bar:
@@ -372,6 +411,20 @@ def fit_abrupt_reference(asm: "CaseAssembler", positions: np.ndarray, hours: int
                 bar.update(1)
             by[a] = np.stack(rows)
     return AbruptReference.fit(by, hours=hours, variables=VARS)
+
+
+def fit_abrupt_pre(asm: "CaseAssembler", positions: np.ndarray, variables, hours: float) -> dict:
+    """급변 점수 예측기 입력(t₀ 이전 구간 평균·SD)의 중심/척도를 학습 분할 사례로 정한다(중앙값, IQR/1.349)."""
+    raw = np.stack([asm.abrupt_pre_raw(int(p), variables, hours)[:, :2] for p in positions])  # [N, V, 2]
+    center, scale = np.zeros(raw.shape[1:]), np.ones(raw.shape[1:])
+    for k in range(raw.shape[1]):
+        for j in range(2):
+            x = raw[:, k, j][np.isfinite(raw[:, k, j])]
+            if len(x) >= 10:
+                q1, q2, q3 = np.percentile(x, [25, 50, 75])
+                center[k, j], scale[k, j] = q2, ((q3 - q1) / 1.349) or 1.0
+    return {"vars": list(variables), "hours": float(hours), "center": center.reshape(-1).tolist(),
+            "scale": scale.reshape(-1).tolist()}
 
 
 def sample_cases(cases: pd.DataFrame, split: str, k: int, rng: np.random.Generator) -> np.ndarray:

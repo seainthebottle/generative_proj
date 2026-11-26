@@ -39,6 +39,8 @@ class TrainConfig:
     # 발관 사례(strategy 0)의 손실 가중치. 1이면 관찰 분포 그대로. 전략 조건 모델에서만 쓴다(train.py에서 막는다).
     # 학습·검증 모두 같은 가중 목적으로 epoch를 고른다. 가중하지 않은 검증 NLL과 전략별 NLL은 따로 기록한다.
     ext_weight: float = 1.0
+    # 급변 점수 항의 학습 가중(ProFITi.log_prob). 사슬 성분의 epoch 선택(pathall_weighted)에도 같은 가중을 쓴다.
+    abrupt_weight: float = 1.0
 
 
 class _Collator:
@@ -105,9 +107,10 @@ def evaluate_nll_parts(model: ProFITi, examples: list[CaseExample], cfg: TrainCo
         if abrupt:  # 사슬 성분(사슬 + 급변 점수 예측기)의 epoch 선택 기준
             na = parts["abrupt_n"].to(w.dtype)
             acc["abrupt"][0] += -parts["abrupt"].sum().item(); acc["abrupt"][1] += na.sum().item()
-            both = parts["path"] + parts["abrupt"]
+            wa = cfg.abrupt_weight
+            both = parts["path"] + wa * parts["abrupt"]
             acc["pathall_weighted"][0] += -(w * both).sum().item()
-            acc["pathall_weighted"][1] += (w * (parts["path_n"].to(w.dtype) + na)).sum().item()
+            acc["pathall_weighted"][1] += (w * (parts["path_n"].to(w.dtype) + wa * na)).sum().item()
         nf = n.to(logp.dtype)
         for k, m in (("weighted", None), ("unweighted", None), ("extubation", batch.strategy == 0), ("maintain", batch.strategy == 1)):
             if k == "weighted":
@@ -167,7 +170,7 @@ def fit(
         total, count = 0.0, 0
         for batch in loader:
             batch = batch.to(device)
-            logp, n = model.log_prob(batch)
+            logp, n = model.log_prob(batch, cfg.abrupt_weight)
             w = case_weights(batch, cfg.ext_weight)
             loss = -(w * logp).sum() / (w * n).sum().clamp(min=1)
             opt.zero_grad(set_to_none=True)

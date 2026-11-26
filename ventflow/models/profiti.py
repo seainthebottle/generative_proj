@@ -269,7 +269,7 @@ class ProFITi(nn.Module):
                 s = batch.abrupt
                 if s.shape != (batch.batch_size,):
                     raise ValueError("급변 조건 모델에는 batch.abrupt [B]가 필요합니다.")
-                mu, sd = self.states.abrupt_dist(mem)
+                mu, sd = self.states.abrupt_dist(mem, batch.abrupt_pre)
                 known = torch.isfinite(s)
                 ll = -0.5 * ((torch.nan_to_num(s) - mu) / sd) ** 2 - torch.log(sd) - 0.5 * _LOG_2PI
                 out["abrupt"], out["abrupt_n"] = torch.where(known, ll, torch.zeros_like(ll)), known.long()
@@ -280,13 +280,16 @@ class ProFITi(nn.Module):
         out["flow_n"] = fmask.sum(-1)
         return out
 
-    def log_prob(self, batch: ForecastBatch) -> tuple[torch.Tensor, torch.Tensor]:
-        """사례별 log p(Y | H) [B]와 로그우도에 들어간 항 수 [B](흐름 질의 + 상태 사슬 시각)."""
+    def log_prob(self, batch: ForecastBatch, abrupt_weight: float = 1.0) -> tuple[torch.Tensor, torch.Tensor]:
+        """사례별 log p(Y | H) [B]와 로그우도에 들어간 항 수 [B](흐름 질의 + 상태 사슬 시각 + 급변 점수).
+
+        abrupt_weight: 학습 목적에서 급변 점수 항의 가중(항 수도 같은 배수로 센다). 1이면 로그우도 그대로.
+        급변 점수는 사례당 1항이라 사슬 24항·연속 질의 100여 항 사이에서 거의 학습되지 않는다(strategy_v8)."""
         p = self.log_prob_parts(batch)
-        logp, n = p["flow"], p["flow_n"]
-        for k in ("path", "abrupt"):
+        logp, n = p["flow"], p["flow_n"].to(p["flow"].dtype)
+        for k, wk in (("path", 1.0), ("abrupt", abrupt_weight)):
             if k in p:
-                logp, n = logp + p[k], n + p[f"{k}_n"]
+                logp, n = logp + wk * p[k], n + wk * p[f"{k}_n"].to(logp.dtype)
         return logp, n
 
     def nll(self, batch: ForecastBatch) -> torch.Tensor:
@@ -331,7 +334,7 @@ class ProFITi(nn.Module):
             raise ValueError("급변 조건 모델(--abrupt)이 아닙니다.")
         c = self.condition(batch) if self.state_encoder is None else None
         mem, _ = self._state_memory(batch, c)
-        return self.states.abrupt_dist(mem)
+        return self.states.abrupt_dist(mem, batch.abrupt_pre)
 
     @torch.no_grad()
     def draw_abrupt(self, batch: ForecastBatch, n_samples: int, generator: torch.Generator | None = None,
@@ -343,7 +346,7 @@ class ProFITi(nn.Module):
         """
         c = cond if cond is not None else self.condition(batch)
         mem, _ = self._state_memory(batch, c)
-        mu, sd = self.states.abrupt_dist(mem)
+        mu, sd = self.states.abrupt_dist(mem, batch.abrupt_pre)
         eps = torch.randn(n_samples, mem.shape[0], generator=generator).to(mem.device, mem.dtype)
         s = (mu.unsqueeze(0) + sd.unsqueeze(0) * eps).clamp(-3.0, 3.0)  # [n, B]
         if self.abrupt_mode == "actual":

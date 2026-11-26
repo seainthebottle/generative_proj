@@ -209,3 +209,55 @@ def test_dequantization_width_discrete_vs_integer_recorded():
         assert d.max() - d.min() > 0.95 * width
         if width < 1:
             assert np.array_equal(np.rint(d), x)  # 반올림하면 원래 범주
+
+
+def test_derived_obs_pairs_and_availability():
+    import pandas as pd
+
+    from ventflow.features.derived import derived_obs
+
+    T = pd.Timestamp("2150-01-01 12:00")
+    h = pd.Timedelta(hours=1)
+
+    def rows(var, items):  # (시각 오프셋 h, 저장 지연 h, 값)
+        return [{"stay_id": 1, "var": var, "charttime": T + o * h, "available_time": T + (o + d) * h, "value": v}
+                for o, d, v in items]
+
+    target = pd.DataFrame(rows("pao2", [(0, 0.5, 60.0), (-5, 0, 80.0)]) + rows("fio2", [(-1, 0, 0.5), (-8, 0, 0.4)])
+                          + rows("spo2", [(0, 0, 99.0), (0.2, 0, 92.0)]) + rows("rr", [(-0.5, 0, 23.0)])
+                          + rows("paco2", [(0, 0, 50.0)]))
+    hist = pd.DataFrame(rows("minute_volume", [(-1, 1.5, 8.0)]) + rows("tidal_volume_spontaneous", [(0, 0, 400.0), (1, 0, 30.0)])
+                        + rows("respiratory_rate_total", [(-0.25, 0, 20.0)]))
+    d = derived_obs(hist, target)
+    g = {v: x.reset_index(drop=True) for v, x in d.groupby("var")}
+    assert len(g["pf_ratio"]) == 1 and g["pf_ratio"].value[0] == 120.0  # −5h PaO₂의 FiO₂(−8h)는 2시간 밖
+    assert g["pf_ratio"].available_time[0] == T + 0.5 * h
+    assert len(g["sf_ratio"]) == 1 and g["sf_ratio"].value[0] == 184.0  # SpO₂ 99는 뺀다
+    assert abs(g["rox"].value[0] - 184 / 23) < 1e-9
+    assert g["ve_corr"].value[0] == 10.0 and g["ve_corr"].available_time[0] == T + 0.5 * h  # 분당 환기량이 늦게 저장
+    assert len(g["f_vt"]) == 1 and g["f_vt"].value[0] == 50.0  # VT 30 mL는 뺀다
+
+
+def test_assembler_rebuilds_derived_tokens_and_pre_stats():
+    from ventflow.features.dataset import fit_abrupt_pre
+    from ventflow.features.derived import derived_obs
+
+    cases, stays, obs, hourly = _setup()
+    extra = pd.DataFrame([(1, "pao2", h(95), h(95.5), 70.0), (1, "fio2", h(94), h(94), 0.5),
+                          (1, "hr", h(97), h(97), 100.0), (1, "hr", h(98), h(98), 110.0)],
+                         columns=["stay_id", "var", "charttime", "available_time", "value"])
+    for c in ("charttime", "available_time"):
+        extra[c] = extra[c].astype("datetime64[ns]")
+    obs = pd.concat([obs, extra], ignore_index=True)
+    train_obs = pd.concat([obs, derived_obs(obs, obs, ["pf_ratio"])], ignore_index=True)  # 학습: 붙여서 특성 공간을 맞춘다
+    fs = fit_feature_space(train_obs, obs, hourly, cases, stays, train_stays={1})
+    assert "pf_ratio" in fs.hist_vars
+    asm0 = CaseAssembler(fs, train_obs, obs, hourly, cases, stays)
+    fs.abrupt_pre = fit_abrupt_pre(asm0, np.array([0, 1]), ("hr", "map", "spo2", "rr"), 6.0)
+    asm = CaseAssembler(fs, obs, obs, hourly, cases, stays)  # 평가: 유도 지표가 없는 관측에서 다시 만든다
+    ex = asm.example(0, rng=None)
+    assert (ex.hist_var == fs.hist_codes["pf_ratio"]).sum() == 1
+    assert ex.abrupt_pre.shape == (20,) and np.isfinite(ex.abrupt_pre).all()
+    assert ex.abrupt_pre[2] == pytest.approx(np.log1p(2))  # 94–100h 안 hr: 97·98h(90h는 6시간 밖, 99h는 저장이 t₀ 뒤)
+    fs2 = type(fs).from_dict(fs.to_dict())
+    assert fs2.abrupt_pre == fs.abrupt_pre

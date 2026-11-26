@@ -67,6 +67,8 @@ class ProFITiConfig:
     # v6는 s를 h에 더한 뒤 경로 cross-attention·LayerNorm을 거쳐 흐름에 닿아, 실제 s를 줘도 생성 급변 점수의
     # 기울기가 0.58에 그쳤다.
     abrupt_film: bool = False
+    # 급변 점수 예측기에 직접 넣는 t₀ 이전 구간 통계 차원(CaseAssembler.abrupt_pre, strategy_v8). 0이면 넣지 않는다.
+    abrupt_pre_dim: int = 0
 
     def to_dict(self) -> dict:
         d = asdict(self)
