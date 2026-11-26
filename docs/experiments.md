@@ -79,6 +79,35 @@ python -m ventflow.evaluate --run strategy_v10 --grid --batch-size 8 --samples 5
 | `*_val_mm1000_grid.csv` | 빠른 표본: CFG 세기 비교의 기준 |
 | `strategy_v10/*_val_cfgw1.5_mm1000_grid.csv` | FM + CFG w = 1.5 |
 
+## 4-1단계. 결과 (2026-11-27)
+
+전체 크기에서 NF가 나았다(CRPS 기하평균 FM/NF = 1.041, FM은 ABG 변수가 산증 쪽으로 치우침). FM은 처음 학습이
+patience 5로 17 epoch에서 멈춰 `--patience 15`로 다시 학습했다(73 epoch, 58 선택). 적분 오차 확인:
+
+```powershell
+python -m ventflow.evaluate --run strategy_v10 --grid --batch-size 8 --samples 50 --max-maintain 1000 --fm-steps 64
+```
+
+(16단계 결과는 `*_val_fmsteps16_mm1000_grid.csv`로 보관. 이제 학습 설정과 다른 `--fm-steps`는 파일 이름에 `_fmsteps<N>`이 붙는다.)
+
+## 4-2단계. NF + classifier-free guidance (`strategy_v11`)
+
+`strategy_v9`에 `--cfg-drop 0.1`만 더한다. 생성은 전략 조건 표본(제안 `--proposals`개)을 정확한 밀도 비
+[p(Y|H,c)/p(Y|H,∅)]^(w−1)로 재표집한다(`guidance/sampler.py`의 `CFGSampler`).
+
+```powershell
+python -m ventflow.train --run strategy_v11 --strategy --discrete-states --derived-inputs all --treat-chain --cfg-drop 0.1 --epochs 80
+python -m ventflow.evaluate --run strategy_v11 --grid --batch-size 8 --samples 50 --max-maintain 1000
+python -m ventflow.evaluate --run strategy_v11 --grid --batch-size 8 --samples 50 --max-maintain 1000 --cfg-w 1.5 --proposals 200
+python -m ventflow.evaluate --run strategy_v11 --grid --batch-size 8 --samples 50 --max-maintain 1000 --cfg-w 1.25 --proposals 200
+```
+
+| 결과 | 보는 것 |
+|---|---|
+| `strategy_v11/*_val_mm1000_grid.csv` 대 `strategy_v9/*_val_mm1000_grid.csv` | cfg_drop이 조건부 성능을 깎는가 |
+| `strategy_v11/*_val_cfgw1.5_mm1000_grid.csv`, `_cfgw1.25_` | guidance 세기별 CRPS·event |
+| `strategy_v11/guidance_diagnostics_val_cfgw*_mm1000_grid.csv` | ESS, 밀도 비 표준편차(가중치 쏠림) |
+
 ## 5단계. 화면 생성
 
 ```powershell

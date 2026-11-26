@@ -142,12 +142,12 @@ def main(argv=None) -> int:
     ap.add_argument("--fm-layers", type=int, default=3, help="FM velocity 네트워크의 질의 self-attention 층 수")
     ap.add_argument("--fm-steps", type=int, default=16, help="FM 생성의 중점법 적분 단계 수")
     ap.add_argument("--cfg-drop", type=float, default=0.0,
-                    help="classifier-free guidance 학습: 흐름 쪽 조건(전략·상태·처치 경로)을 통째로 뺄 확률(FM 전략 조건 모델, 예 0.1)")
+                    help="classifier-free guidance 학습: 흐름 쪽 조건(전략·상태·처치 경로)을 통째로 뺄 확률(전략 조건 모델, NF·FM, 예 0.1)")
     ap.add_argument("--m1", default=str(PROJECT_ROOT / "data" / "m1"))
     ap.add_argument("--m2", default=str(PROJECT_ROOT / "data" / "m2"))
     args = ap.parse_args(argv)
-    if args.cfg_drop > 0 and (args.generator != "fm" or not args.strategy or not args.discrete_states):
-        ap.error("--cfg-drop은 --generator fm --strategy --discrete-states에서만 쓴다.")
+    if args.cfg_drop > 0 and (not args.strategy or not args.discrete_states):
+        ap.error("--cfg-drop은 --strategy --discrete-states에서만 쓴다.")
     if args.treat_chain:
         args.treat_inputs = True
         if not args.discrete_states:

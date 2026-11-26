@@ -161,3 +161,90 @@ class ConstrainedSampler:
                               "positivity_flag": not (self.positivity[0] <= p_ext <= self.positivity[1]),
                               "failed": False})
         return outs, diags
+
+
+class CFGSampler:
+    """정규화 흐름(NF)의 classifier-free guidance: 정확한 밀도 비로 importance resampling.
+
+    목표: p_w(Y_연속 | H, c) ∝ p(Y_연속 | H, c)^w · p(Y_연속 | H, ∅)^(1−w), c = (전략 a, 상태 경로 S, 처치 경로 T).
+    상태·처치 경로는 전략 조건 사슬에서 그대로 뽑고, 연속값만 기울인다.
+    1. 전략 조건 모델에서 제안 표본 M개(경로 + 연속값)를 뽑는다. 제안 분포는 p(Y_연속 | H, c)다.
+    2. 표본마다 흐름의 정확한 로그 밀도(논문 식 3)로 r = log p(Y_연속|H,c) − log p(Y_연속|H,∅)를 계산한다
+       (같은 모델이 cfg_drop 학습으로 두 조건부를 함께 배웠다).
+    3. 가중치 exp((w − 1)·r)로 N개를 복원 재표집한다. 이것은 목표 분포에 대한 정확한 importance weight다
+       (제안 p_c, 목표 ∝ p_c^w p_∅^(1−w) ⇒ 비 = (p_c / p_∅)^(w−1)). 첫 시각 상태가 전략과 모순인 표본은 버린다.
+    밀도 비 p(Y|H,c)/p(Y|H,∅) = p(c|H,Y)/p(c|H)이므로 모델 자신이 암묵적 분류기다(Ho & Salimans, 2022).
+    FM의 속도 결합은 이 분포의 근사지만, 여기서는 표본 수가 늘면 정확하다.
+
+    진단: ess(재표집 가중치의 유효 표본 수), log_ratio_sd(r의 사례 안 표준편차: 클수록 가중치가 쏠린다).
+    """
+
+    def __init__(self, model: ProFITi, fs, device: torch.device, w: float, n_out: int = 100,
+                 n_proposals: int = 200, batch_size: int = 4, max_history: int | None = 1024,
+                 ess_min_frac: float = 0.1):
+        if model.is_fm:
+            raise ValueError("FM은 속도 결합으로 guidance한다(model.cfg_w). CFGSampler는 NF 전용이다.")
+        if model.cfg.n_strategies == 0 or model.encoder.strategy_null is None:
+            raise ValueError("NF classifier-free guidance에는 --cfg-drop으로 학습한 전략 조건 모델이 필요하다.")
+        if not model.cfg.discrete_states:
+            raise ValueError("NF classifier-free guidance에는 이산 상태 사슬 모델이 필요하다.")
+        self.model, self.fs, self.device, self.w = model.eval(), fs, device, float(w)
+        self.n_out, self.n_proposals, self.batch_size = n_out, max(n_proposals, n_out), batch_size
+        self.max_history, self.ess_min_frac = max_history, ess_min_frac
+        self.ss_code = fs.out_codes["support_state"]
+
+    @torch.no_grad()
+    def sample(self, examples: list[CaseExample], strategies, seed: int) -> tuple[list[np.ndarray], list[dict]]:
+        from dataclasses import replace
+
+        from ventflow.generation import consistent_first_hour
+
+        from .grid import ensure_queries
+
+        gen = torch.Generator().manual_seed(seed)
+        outs, diags = [], []
+        self.model.cfg_w = self.w
+        try:
+            for s in range(0, len(examples), self.batch_size):
+                chunk = examples[s : s + self.batch_size]
+                a = [int(x) for x in strategies[s : s + len(chunk)]]
+                prep = [ensure_queries(ex, [(1.0, self.ss_code)]) for ex in chunk]
+                exs = [replace(p[0], strategy=ab) for p, ab in zip(prep, a)]
+                batch = collate_examples(exs, max_queries=None, max_history=self.max_history,
+                                         pad_multiple=64).to(self.device)
+                samp, lr = [], []
+                for k in range(0, self.n_proposals, self.n_out):  # 생성 한 번의 메모리를 평소(표본 n_out)와 같게
+                    samp.append(self.model.sample(batch, min(self.n_out, self.n_proposals - k), generator=gen).cpu())
+                    lr.append(self.model.last_log_ratio.cpu())
+                samp = torch.cat(samp).numpy()  # [M, B, Q]
+                lr = torch.cat(lr).double().numpy()  # [M, B]
+                M = samp.shape[0]
+                for b, ex in enumerate(chunk):
+                    ss1 = self.fs.to_raw("support_state", samp[:, b, prep[b][1][0]])
+                    ok = consistent_first_hour(ss1, a[b])
+                    logw = (self.w - 1.0) * lr[:, b]
+                    wts = np.zeros(M)
+                    if ok.any():
+                        wts[ok] = np.exp(logw[ok] - logw[ok].max())
+                    ess = effective_sample_size(wts)
+                    q = len(ex.query_time)
+                    if wts.sum() > 0:
+                        out = samp[resample(wts, self.n_out, gen), b, :q]
+                    else:
+                        out = np.full((self.n_out, q), np.nan, dtype=np.float32)
+                    outs.append(out)
+                    diags.append({
+                        "strategy": a[b],
+                        "p_extubation_given_H": float("nan"),
+                        "discard_frac": float(1.0 - ok.mean()),
+                        "ess": ess,
+                        "ess_frac": ess / M,
+                        "low_ess": ess < self.ess_min_frac * M,
+                        "log_ratio_mean": float(lr[ok, b].mean()) if ok.any() else float("nan"),
+                        "log_ratio_sd": float(lr[ok, b].std()) if ok.any() else float("nan"),
+                        "positivity_flag": False,
+                        "failed": bool(wts.sum() <= 0),
+                    })
+        finally:
+            self.model.cfg_w = 1.0
+        return outs, diags
