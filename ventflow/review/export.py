@@ -208,7 +208,7 @@ def grid_events(samples: np.ndarray, times: np.ndarray, variables: Sequence[str]
     return out
 
 
-def observed_events(d: dict, variables: Sequence[str]) -> dict:
+def observed_events(d: dict, variables: Sequence[str], events: Sequence[str] = REVIEW_EVENTS) -> dict:
     """사례의 실제 관측(표시 자료)으로 같은 판정. 1 발생, 0 없음, None 모름(24시간 전 추적 종료) 또는 해당 없음."""
     from ventflow.evaluation.events import detect_events, follow_up_hours, observed_outcome, postprocess
 
@@ -226,7 +226,7 @@ def observed_events(d: dict, variables: Sequence[str]) -> dict:
     ev = detect_events(t, n, pp, d["observed"])
     follow = follow_up_hours(t, n)
     out = {}
-    for e in REVIEW_EVENTS:
+    for e in events:
         o = observed_outcome(float(ev[e][0]), follow[e])
         out[e] = None if np.isnan(o) else int(o)
     return out

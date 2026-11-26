@@ -21,12 +21,16 @@
 
     python -m ventflow.evaluation.abrupt                 # 전후 6시간
     python -m ventflow.evaluation.abrupt --window 12     # 12시간 구간(비교용)
-    python -m ventflow.evaluation.abrupt --extra         # ④ 추가 입력 후보(승압제·진정제·동반 질환·SBT 등) 비교
+    python -m ventflow.evaluation.abrupt --extra         # ④ 추가 입력 후보(승압제·진정제·동반 질환·SBT·유도 지표 등) 비교
+
+③④의 예측: 발관 사례가 적어(학습 약 1.3천) 기본으로 유지 사례도 함께 학습하고(전략을 특성으로, 전략별 총 가중
+같게, --train-on), 강하게 규제한 GBM을 seed 여러 개(--n-seeds)로 맞춰 평균한다. 평가는 검증 분할 발관 사례에서만.
+학습 분할 유지 사례를 환자당 여러 개 쓰려면 --maintain-per-patient.
 
 ④(--extra): ③의 이력 특성에 후보 묶음을 더했을 때 검증 분할 순위 상관·AUROC가 얼마나 오르는지, 검증 사례를
 다시 뽑는 bootstrap으로 기준(③의 특성) 대비 차이와 95% 구간을 낸다. 후보는 data/m2/extra(분석 전용 추출,
-ventflow.data.extra_inputs)와 ne_equivalent에서 만든다(evaluation/extra_features.py). SBT·NIF·RSBI(wean)는
-발관을 고려할 때만 시행하는 항목이라 누출이다. 묶음별 기록 비율을 발관·유지로 나눠 함께 낸다.
+ventflow.data.extra_inputs)와 ne_equivalent, 이력의 짝지은 값(P/F·S/F·ROX·VE_corr·f/VT)에서 만든다
+(evaluation/extra_features.py). SBT·NIF·RSBI(wean)는 발관을 고려할 때 시행하는 기록이라 전략과 연관된다(계획서 4.1). 묶음별 기록 비율을 발관·유지로 나눠 함께 낸다.
 산출: outputs/abrupt_check/*.csv. 화면에는 집계만, 10 미만 셀은 숨긴다.
 """
 
@@ -139,13 +143,60 @@ def spearman(x: np.ndarray, y: np.ndarray) -> float:
     return float(pd.Series(x[m]).rank().corr(pd.Series(y[m]).rank())) if m.sum() >= MIN_CELL else np.nan
 
 
-def _fit_predict(tr: pd.DataFrame, va: pd.DataFrame, feats: list, col: str, seed: int) -> np.ndarray:
-    from sklearn.ensemble import HistGradientBoostingRegressor
+def _model(seed: int, kind: str = "reg"):
+    """급변 정도 회귀(log1p A) 또는 event 분류. 발관 사례가 적어(학습 1.3천) 강하게 규제하고, 학습 행 안에서
+    떼어 낸 15%로 일찍 멈춘다."""
+    from sklearn.ensemble import HistGradientBoostingClassifier, HistGradientBoostingRegressor
 
-    m = HistGradientBoostingRegressor(max_iter=300, learning_rate=0.05, max_leaf_nodes=15, min_samples_leaf=20,
-                                      l2_regularization=1.0, random_state=seed)
-    m.fit(tr[feats], np.log1p(tr[col]))
-    return m.predict(va[feats])
+    cls = HistGradientBoostingRegressor if kind == "reg" else HistGradientBoostingClassifier
+    return cls(max_iter=500, learning_rate=0.05, max_leaf_nodes=7, min_samples_leaf=50, l2_regularization=3.0,
+               early_stopping=True, validation_fraction=0.15, n_iter_no_change=30, random_state=seed)
+
+
+def train_rows(df: pd.DataFrame, col: str, train_on: str) -> pd.DataFrame:
+    """학습 행: train_on = "extubation"(발관 사례만) | "both"(유지 사례도, 전략을 특성으로)."""
+    m = (df.split == "train") & np.isfinite(df[col])
+    if train_on == "extubation":
+        m &= df.action == 0
+    return df[m]
+
+
+def fit_predict(tr: pd.DataFrame, targets: list, feats: list, col: str, seed: int, n_seeds: int = 1,
+                kind: str = "reg"):
+    """seed n_seeds개로 맞춘 예측의 평균과 seed별 예측. targets: 예측할 표 목록. → ([평균 예측], [[seed별 예측]]).
+    kind = "reg"(log1p 급변 정도) | "clf"(0/1 event, 예측은 확률)."""
+    feats = usable_features(tr, feats)
+    if tr.action.nunique() > 1:
+        feats = feats + ["action"]
+    # 두 전략을 함께 학습하면 전략별 총 가중을 같게 둔다(유지 사례가 몇 배 많다)
+    n = tr.action.value_counts()
+    w = (len(tr) / (len(n) * tr.action.map(n))).to_numpy(float)
+    y = np.log1p(tr[col]) if kind == "reg" else tr[col].astype(int)
+    per = [[] for _ in targets]
+    for k in range(n_seeds):
+        m = _model(seed + k, kind)
+        m.fit(tr[feats], y, sample_weight=w)
+        for i, t in enumerate(targets):
+            per[i].append(m.predict(t[feats]) if kind == "reg" else m.predict_proba(t[feats])[:, 1])
+    return [np.mean(q, axis=0) for q in per], per
+
+
+def extra_history(block, variables, stay_id: int, t0h: float, history_h: float = 48.0) -> dict:
+    """출력 변수 밖 이력(_Block)을 표시 자료와 같은 규칙으로: t₀ − history_h ~ t₀, t₀까지 저장된 값. 상대 시각(h)."""
+    var, t, av, val = block.slice(stay_id)
+    m = (t >= t0h - history_h) & (t <= t0h) & (av <= t0h)
+    out = {}
+    for code, v in enumerate(variables):
+        mm = m & (var == code)
+        if mm.any():
+            o = np.argsort(t[mm], kind="stable")
+            out[v] = [(t[mm] - t0h)[o], val[mm][o]]
+    return out
+
+
+def usable_features(tr: pd.DataFrame, feats: list) -> list:
+    """학습 분할에서 서로 다른 값이 2개 이상인 특성만(전부 결측·상수인 열은 HistGradientBoosting이 받지 못한다)."""
+    return [f for f in feats if tr[f].nunique(dropna=True) >= 2]
 
 
 def _auc(y: np.ndarray, p: np.ndarray) -> float:
@@ -156,18 +207,25 @@ def _auc(y: np.ndarray, p: np.ndarray) -> float:
     return float((r[pos].sum() - pos.sum() * (pos.sum() + 1) / 2) / (pos.sum() * neg.sum()))
 
 
-def compare_feature_sets(df: pd.DataFrame, base: list, sets: dict, col: str, seed: int, n_boot: int = 500) -> pd.DataFrame:
-    """발관 사례: 학습 분할로 맞추고 검증 분할에서 순위 상관·AUROC(학습 분할 상위 20%). 묶음마다 기준(base) 대비
-    차이와 검증 사례 bootstrap 95% 구간(같은 재표본에서 짝지어 비교)."""
-    tr = df[(df.split == "train") & (df.action == 0) & np.isfinite(df[col])]
+def compare_feature_sets(df: pd.DataFrame, base: list, sets: dict, col: str, seed: int, n_boot: int = 500,
+                         train_on: str = "both", n_seeds: int = 3) -> pd.DataFrame:
+    """검증 분할 발관 사례에서 순위 상관·AUROC(학습 분할 발관 상위 20%). 묶음마다 기준(base) 대비 차이와 검증 사례
+    bootstrap 95% 구간(같은 재표본에서 짝지어 비교). 예측은 seed n_seeds개 평균이고, seed_sd_spearman은 seed만
+    바꿨을 때 순위 상관의 표준편차(모형 적합 자체의 흔들림)."""
+    tr = train_rows(df, col, train_on)
     va = df[(df.split == "val") & (df.action == 0) & np.isfinite(df[col])]
-    if len(tr) < 50 or len(va) < MIN_CELL:
+    tr_ext = tr[tr.action == 0]
+    if len(tr_ext) < 50 or len(va) < MIN_CELL:
         return pd.DataFrame()
     y = va[col].to_numpy()
-    top = (y > np.quantile(tr[col], 1 - TOP_FRAC)).astype(int)
-    preds = {"base": _fit_predict(tr, va, base, col, seed)}
-    for name, extra in sets.items():
-        preds[name] = _fit_predict(tr, va, base + extra, col, seed)
+    top = (y > np.quantile(tr_ext[col], 1 - TOP_FRAC)).astype(int)
+    preds, seed_sd = {}, {}
+    from tqdm import tqdm
+
+    for name, extra in tqdm({"base": [], **sets}.items(), total=len(sets) + 1, desc=f"④ {col}", unit="묶음"):
+        (p,), (per,) = fit_predict(tr, [va], base + extra, col, seed, n_seeds)
+        preds[name] = p
+        seed_sd[name] = float(np.std([spearman(q, y) for q in per], ddof=1)) if n_seeds > 1 else np.nan
     rng = np.random.default_rng(seed)
     idx = [rng.integers(0, len(y), len(y)) for _ in range(n_boot)]
 
@@ -179,8 +237,10 @@ def compare_feature_sets(df: pd.DataFrame, base: list, sets: dict, col: str, see
     base_b = np.array([stats(preds["base"], ii) for ii in idx])
     out = []
     for name, p in preds.items():
-        r = {"score": col, "features": name, "n_extra": len(sets.get(name, [])), "n_val": len(y),
-             "spearman_val": round(full[name][0], 3), "auroc_val_top20": round(full[name][1], 3)}
+        r = {"score": col, "train_on": train_on, "features": name,
+             "n_extra": len(usable_features(tr, sets.get(name, []))), "n_train": len(tr), "n_val": len(y),
+             "spearman_val": round(full[name][0], 3), "auroc_val_top20": round(full[name][1], 3),
+             "seed_sd_spearman": round(seed_sd[name], 3)}
         if name != "base":
             b = np.array([stats(p, ii) for ii in idx]) - base_b
             for k, nm in ((0, "spearman"), (1, "auroc")):
@@ -192,8 +252,78 @@ def compare_feature_sets(df: pd.DataFrame, base: list, sets: dict, col: str, see
     return pd.DataFrame(out)
 
 
+EVENT_TARGETS = ("respiratory_failure", "rf_hypercapnic", "rf_hypoxemic", "rf_tachypnea", "reintubation",
+                 "rescue_ventilation", "death")
+MIN_POS_TRAIN = 30
+
+
+def event_labels(d: dict, variables) -> dict:
+    """실제 경과의 event(4.4 판정, 24시간). 1 발생, 0 없음, NaN 모름(24시간 전 추적 종료) 또는 해당 없음.
+    rf_hypoxemic = SpO₂ 기준 또는 PaO₂ 기준."""
+    from ventflow.evaluation.events import EVENTS, RF_CRITERIA
+    from ventflow.review.export import observed_events
+
+    ev = observed_events(d, variables, EVENTS + RF_CRITERIA)
+    f = lambda e: np.nan if ev[e] is None else float(ev[e])  # noqa: E731
+    out = {f"y_{e}": f(e) for e in EVENTS + RF_CRITERIA}
+    a, b = out["y_rf_hypoxemic_spo2"], out["y_rf_hypoxemic_pao2"]
+    out["y_rf_hypoxemic"] = 1.0 if (a == 1 or b == 1) else (0.0 if (a == 0 and b == 0) else np.nan)
+    return out
+
+
+def compare_event_sets(df: pd.DataFrame, base: list, sets: dict, event: str, seed: int, n_boot: int = 500,
+                       n_seeds: int = 3) -> pd.DataFrame:
+    """event 하나: 학습 분할 두 전략(전략을 특성으로, 전략별 총 가중 같게)으로 분류기를 맞추고, 검증 분할에서
+    전략별 AUROC·Brier skill(학습 분할 같은 전략 발생률 기준). 묶음마다 기준(base) 대비 차이와 검증 사례
+    bootstrap 95% 구간."""
+    col = f"y_{event}"
+    tr = df[(df.split == "train") & np.isfinite(df[col])]
+    if tr[col].sum() < MIN_POS_TRAIN or tr[col].nunique() < 2:
+        return pd.DataFrame()
+    vas = {nm: df[(df.split == "val") & (df.action == a) & np.isfinite(df[col])] for a, nm in ((0, "extubation"), (1, "maintain"))}
+    vas = {nm: v for nm, v in vas.items() if v[col].sum() >= MIN_CELL and (1 - v[col]).sum() >= MIN_CELL}
+    if not vas:
+        return pd.DataFrame()
+    names = list(vas)
+    preds = {}
+    from tqdm import tqdm
+
+    for name, extra in tqdm({"base": [], **sets}.items(), total=len(sets) + 1, desc=f"⑤ {event}", unit="묶음"):
+        p, _ = fit_predict(tr, [vas[nm] for nm in names], base + extra, col, seed, n_seeds, kind="clf")
+        preds[name] = dict(zip(names, p))
+    rng = np.random.default_rng(seed)
+    out = []
+    for nm in names:
+        y = vas[nm][col].to_numpy(int)
+        act = 0 if nm == "extubation" else 1
+        rate = float(tr.loc[tr.action == act, col].mean())
+        brier0 = lambda ii: float(np.mean((rate - y[ii]) ** 2))  # noqa: E731
+
+        def stats(p, ii):
+            return _auc(y[ii], p[ii]), 1 - float(np.mean((p[ii] - y[ii]) ** 2)) / max(brier0(ii), 1e-12)
+
+        idx = [rng.integers(0, len(y), len(y)) for _ in range(n_boot)]
+        all_i = np.arange(len(y))
+        base_b = np.array([stats(preds["base"][nm], ii) for ii in idx])
+        for name in preds:
+            p = preds[name][nm]
+            full = stats(p, all_i)
+            r = {"event": event, "eval": nm, "features": name, "n_extra": len(usable_features(tr, sets.get(name, []))),
+                 "n_train": len(tr), "n_val": len(y), "val_events": int(y.sum()),
+                 "auroc": round(full[0], 3), "brier_skill": round(full[1], 3)}
+            if name != "base":
+                b = np.array([stats(p, ii) for ii in idx]) - base_b
+                f0 = stats(preds["base"][nm], all_i)
+                for k, key in ((0, "auroc"), (1, "brier_skill")):
+                    d = b[:, k][np.isfinite(b[:, k])]
+                    r[f"d_{key}"] = round(full[k] - f0[k], 3)
+                    r[f"d_{key}_lo"] = round(float(np.quantile(d, 0.025)), 3)
+                    r[f"d_{key}_hi"] = round(float(np.quantile(d, 0.975)), 3)
+            out.append(r)
+    return pd.DataFrame(out)
+
+
 def main(argv=None) -> int:
-    from sklearn.ensemble import HistGradientBoostingRegressor
     from sklearn.metrics import roc_auc_score
     from tqdm import tqdm
 
@@ -210,6 +340,11 @@ def main(argv=None) -> int:
     ap.add_argument("--out", default=str(PROJECT_ROOT / "outputs" / "abrupt_check"))
     ap.add_argument("--extra", action="store_true", help="④ 추가 입력 후보 비교(data/m2/extra 필요)")
     ap.add_argument("--n-boot", type=int, default=500)
+    ap.add_argument("--train-on", default="both", choices=["both", "extubation"],
+                    help="③④ 예측 학습 행: both = 유지 사례도(전략을 특성으로), extubation = 발관 사례만(예전 방식)")
+    ap.add_argument("--n-seeds", type=int, default=3, help="③④ 예측을 seed 몇 개로 맞춰 평균하는가")
+    ap.add_argument("--maintain-per-patient", type=int, default=1,
+                    help="학습 분할 유지 사례를 환자당 몇 개까지(검증 분할은 1). 예측 학습 행을 늘린다")
     args = ap.parse_args(argv)
     global WIN
     WIN = float(args.window)
@@ -221,17 +356,25 @@ def main(argv=None) -> int:
     cases = ctx.cases
     extra = None
     if args.extra:
-        from .extra_features import ExtraInputs
+        from .extra_features import ExtraInputs, derived_features
 
         extra = ExtraInputs(Path(args.m2))
+        from ventflow.features.dataset import _Block
+
+        from .extra_features import DERIVED_VARS
+
+        dcodes = {v: i for i, v in enumerate(DERIVED_VARS)}
+        dblock = _Block.build(ctx.obs, dcodes)
     rng = np.random.default_rng(args.seed)
     pos = {}
     for sp in ("train", "val"):
         ext = np.flatnonzero(((cases.split == sp) & (cases.action == 0)).to_numpy())
         mnt = np.flatnonzero(((cases.split == sp) & (cases.action == 1)).to_numpy())
         mnt = mnt[rng.permutation(len(mnt))]
-        _, first = np.unique(cases.subject_id.to_numpy()[mnt], return_index=True)  # 환자당 하나
-        mnt = mnt[np.sort(first)][: args.n_maintain]
+        k = args.maintain_per_patient if sp == "train" else 1
+        subj = cases.subject_id.to_numpy()[mnt]
+        rank = pd.Series(subj).groupby(subj).cumcount().to_numpy()
+        mnt = mnt[rank < k][: args.n_maintain * k]  # 환자당 k개
         pos[sp] = np.r_[ext, mnt]
 
     rows = []
@@ -239,12 +382,14 @@ def main(argv=None) -> int:
         st = static_frame(cases.iloc[ps], ctx.stays)
         for k, p in enumerate(tqdm(ps, desc=f"특성 계산 ({sp})", unit="사례")):
             d = ctx.display(int(p))
+            if extra is not None:
+                d["history"] = {**d["history"], **extra_history(dblock, DERIVED_VARS, int(cases.stay_id.iat[p]), ctx.t0h[p])}
             rows.append({"split": sp, "action": int(cases.action.iat[p]), **change_features(d), **history_features(d),
                          "s_age": float(st.age.iat[k]), "s_vent_h": float(np.expm1(st.vent_elapsed_log1p_h.iat[k])),
                          "s_icu_h": float(np.expm1(st.icu_elapsed_log1p_h.iat[k])),
                          "s_prior_imv": float(cases.prior_imv_episodes.iat[p]) if "prior_imv_episodes" in cases else np.nan,
                          **(extra.features(int(cases.stay_id.iat[p]), cases.hadm_id.iat[p], cases.t0.iat[p])
-                            if extra is not None else {})})
+                            | derived_features(d["history"]) | event_labels(d, ctx.vars) if extra is not None else {})})
     df = pd.DataFrame(rows)
     chg = [f"{v}_{f}" for v in VARS for f in ("dmu", "lsr")]
     scale = fit_scale(df[(df.split == "train") & (df.action == 1)], chg)  # 유지 사례(평탄한 기준)
@@ -290,36 +435,38 @@ def main(argv=None) -> int:
         print(f"  [train 발관] {col} 구간별 사례 수: " + ", ".join(
             f"{iv.left:g}–{iv.right:g}: {n if n >= MIN_CELL else '<10'}" for iv, n in cnt.items()))
 
-    # ③ 이력만으로 A를 예측할 수 있는가(발관 사례)
+    # ③ 이력만으로 A를 예측할 수 있는가(평가는 발관 사례)
     feats = [c for c in df.columns if c.startswith(("h_", "s_"))]
     pred = []
-    for col in SCORES:
-        tr = df[(df.split == "train") & (df.action == 0) & np.isfinite(df[col])]
-        va = df[(df.split == "val") & (df.action == 0) & np.isfinite(df[col])]
-        if len(tr) < 50 or len(va) < MIN_CELL:
-            continue
-        m = HistGradientBoostingRegressor(max_iter=300, learning_rate=0.05, max_leaf_nodes=15, min_samples_leaf=20,
-                                          l2_regularization=1.0, random_state=args.seed)
-        m.fit(tr[feats], np.log1p(tr[col]))
-        p_tr, p_va = m.predict(tr[feats]), m.predict(va[feats])
-        thr = np.quantile(tr[col], 1 - TOP_FRAC)
-        y_va = (va[col] > thr).astype(int).to_numpy()
-        auc = roc_auc_score(y_va, p_va) if 0 < y_va.sum() < len(y_va) else np.nan
-        pred.append({"score": col, "n_train": len(tr), "n_val": len(va),
-                     "spearman_train": round(spearman(p_tr, tr[col].to_numpy()), 3),
-                     "spearman_val": round(spearman(p_va, va[col].to_numpy()), 3),
-                     "auroc_val_top20": round(float(auc), 3), "val_top20_cases": int(y_va.sum())})
+    for train_on in dict.fromkeys((args.train_on, "extubation")):
+        for col in SCORES:
+            tr = train_rows(df, col, train_on)
+            va = df[(df.split == "val") & (df.action == 0) & np.isfinite(df[col])]
+            tr_ext = tr[tr.action == 0]
+            if len(tr_ext) < 50 or len(va) < MIN_CELL:
+                continue
+            (p_tr, p_va), (_, per) = fit_predict(tr, [tr_ext, va], feats, col, args.seed, args.n_seeds)
+            thr = np.quantile(tr_ext[col], 1 - TOP_FRAC)
+            y_va = (va[col] > thr).astype(int).to_numpy()
+            auc = roc_auc_score(y_va, p_va) if 0 < y_va.sum() < len(y_va) else np.nan
+            sp_seeds = [spearman(q, va[col].to_numpy()) for q in per]
+            pred.append({"score": col, "train_on": train_on, "n_train": len(tr), "n_val": len(va),
+                         "spearman_train_ext": round(spearman(p_tr, tr_ext[col].to_numpy()), 3),
+                         "spearman_val": round(spearman(p_va, va[col].to_numpy()), 3),
+                         "seed_sd_spearman": round(float(np.std(sp_seeds, ddof=1)), 3) if len(sp_seeds) > 1 else np.nan,
+                         "auroc_val_top20": round(float(auc), 3), "val_top20_cases": int(y_va.sum())})
     pred = pd.DataFrame(pred)
     pred.to_csv(out / "predictability.csv", index=False)
-    print("\n③ 이력만으로 급변 정도 예측(발관 사례, 학습 분할로 맞추고 검증 분할에서 평가)")
-    print("  spearman = 예측과 실제 A의 순위 상관, auroc_val_top20 = 학습 분할 상위 20%를 급변으로 볼 때의 구분력(0.5 = 우연)")
+    print("\n③ 이력만으로 급변 정도 예측(검증 분할 발관 사례에서 평가). train_on = 학습 행(both: 유지 사례도, 전략을 특성으로)")
+    print("  spearman = 예측과 실제 A의 순위 상관, auroc_val_top20 = 학습 분할 발관 상위 20%를 급변으로 볼 때의 구분력(0.5 = 우연)")
+    print(f"  예측은 seed {args.n_seeds}개 평균, seed_sd_spearman = seed만 바꿨을 때의 흔들림")
     print(pred.to_string(index=False))
 
     if extra is not None:
         from .extra_features import GROUPS, LEAKY
 
         cols = {g: [c for c in df.columns if c.startswith(pref)] for g, pref in GROUPS.items()}
-        # 묶음별 기록 비율(학습 분할, 발관 대 유지): 누출 정도를 본다
+        # 묶음별 기록 비율(학습 분할, 발관 대 유지): 전략과의 연관 정도를 본다
         avail = []
         for g, cs in cols.items():
             flag = ([c for c in cs if c != "x_com_n_prior"] if g == "comorbid"
@@ -330,18 +477,29 @@ def main(argv=None) -> int:
                 avail.append({"group": g, "action": nm, "cases": int(m.sum()), "with_record": round(float(has[m].mean()), 3)})
         avail = pd.DataFrame(avail)
         avail.to_csv(out / "extra_availability.csv", index=False)
-        print("\n④ 추가 입력 후보: 24시간 안 기록이 있는 사례 비율(학습 분할). wean(SBT·NIF·RSBI)은 발관 고려 때만 시행(누출)")
+        print("\n④ 추가 입력 후보: 24시간 안 기록이 있는 사례 비율(학습 분할). wean(SBT·NIF·RSBI)은 발관 고려 때 시행(전략 연관)")
         print(avail.pivot(index="group", columns="action", values="with_record").to_string())
         base = [c for c in df.columns if c.startswith(("h_", "s_"))]
         no_leak = [c for g, cs in cols.items() if g not in LEAKY for c in cs]
         sets = {**{f"+{g}": cs for g, cs in cols.items()}, "+all_no_leak": no_leak,
                 "+all": [c for cs in cols.values() for c in cs]}
-        cmp = pd.concat([compare_feature_sets(df, base, sets, col, args.seed, args.n_boot)
+        cmp = pd.concat([compare_feature_sets(df, base, sets, col, args.seed, args.n_boot, args.train_on, args.n_seeds)
                          for col in ("A_physio_rr", "A_physio")], ignore_index=True)
         cmp.to_csv(out / "extra_predictability.csv", index=False)
-        print("\n④ 이력 특성(③) + 후보 묶음으로 급변 정도 예측(발관 사례, 검증 분할). d_* = 기준(base) 대비 차이,")
+        print(f"\n④ 이력 특성(③) + 후보 묶음으로 급변 정도 예측(학습 행 {args.train_on}, 검증 분할 발관 사례). d_* = 기준(base) 대비 차이,")
         print(f"  [lo, hi] = 검증 사례 bootstrap({args.n_boot}회) 95% 구간. 구간이 0을 넘으면 개선이 우연보다 크다")
         print(cmp.to_string(index=False))
+
+        # ⑤ 같은 후보 묶음으로 실제 event 예측(4.4 판정)
+        ev_tab = pd.concat([compare_event_sets(df, base, sets, e, args.seed, args.n_boot, args.n_seeds)
+                            for e in EVENT_TARGETS], ignore_index=True)
+        ev_tab.to_csv(out / "extra_events.csv", index=False)
+        print("\n⑤ 이력 특성(③) + 후보 묶음으로 24시간 event 예측(학습: 두 전략, 평가: 검증 분할 전략별)")
+        print("  auroc, brier_skill(학습 분할 같은 전략 발생률 대비). d_* = 기준 대비 차이와 bootstrap 95% 구간")
+        if len(ev_tab):
+            show = ev_tab[["event", "eval", "features", "val_events", "auroc", "brier_skill", "d_auroc", "d_auroc_lo",
+                           "d_auroc_hi", "d_brier_skill", "d_brier_skill_lo", "d_brier_skill_hi"]]
+            print(show.to_string(index=False))
     print(f"\n저장: {out}")
     return 0
 
