@@ -142,7 +142,7 @@ def main(argv=None) -> int:
     ap.add_argument("--fm-layers", type=int, default=3, help="FM velocity 네트워크의 질의 self-attention 층 수")
     ap.add_argument("--fm-steps", type=int, default=16, help="FM 생성의 중점법 적분 단계 수")
     ap.add_argument("--cfg-drop", type=float, default=0.0,
-                    help="classifier-free guidance 학습: 흐름 쪽 전략 조건을 뺄 확률(FM 전략 조건 모델, 예 0.1)")
+                    help="classifier-free guidance 학습: 흐름 쪽 조건(전략·상태·처치 경로)을 통째로 뺄 확률(FM 전략 조건 모델, 예 0.1)")
     ap.add_argument("--m1", default=str(PROJECT_ROOT / "data" / "m1"))
     ap.add_argument("--m2", default=str(PROJECT_ROOT / "data" / "m2"))
     args = ap.parse_args(argv)

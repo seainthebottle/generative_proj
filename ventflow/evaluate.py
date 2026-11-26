@@ -413,6 +413,8 @@ def main(argv=None) -> int:
     ap.add_argument("--cfg-w", type=float, default=1.0,
                     help="FM classifier-free guidance 세기 w(1이면 조건부 그대로). 파일 이름 _cfgw<w>")
     ap.add_argument("--fm-steps", type=int, default=None, help="FM 생성 적분 단계 수(기본은 학습 설정)")
+    ap.add_argument("--max-maintain", type=int, default=None,
+                    help="빠른 비교: 유지 사례를 무작위 N개만(발관 사례는 모두). 파일 이름 _mm<N>")
     ap.add_argument("--constrained", action="store_true",
                     help="--run의 p(Y|H) 모델(이산 상태 사슬)을 첫 시각 상태 제약으로 전략별 조건화해 채점(파일 이름 _constrained)")
     ap.add_argument("--proposals", type=int, default=200, help="guidance 제안 표본 수(M)")
@@ -477,6 +479,12 @@ def main(argv=None) -> int:
     asm = CaseAssembler(fs, obs, target_obs, hourly, cases, stays)
     # 학습 때 검증 표집과 같은 규칙·seed
     pos = sample_cases(cases, args.split, args.k, np.random.default_rng(args.seed + 1))
+    if args.max_maintain is not None:  # 빠른 비교: 발관 사례는 모두, 유지 사례는 무작위 N개(seed 고정이라 모델끼리 같다)
+        act = cases.action.to_numpy()[pos]
+        mnt = pos[act == 1]
+        keep = np.random.default_rng(args.seed + 3).choice(len(mnt), size=min(args.max_maintain, len(mnt)), replace=False)
+        pos = np.sort(np.r_[pos[act == 0], mnt[keep]])
+        print(f"빠른 비교: 발관 {int((act == 0).sum())}개 + 유지 {len(keep)}개(--max-maintain)")
     abrupt_ref = None
     if args.grid:  # 급변 점수 비례도: 모델의 기준을 쓰고, 없으면 학습 분할에서 같은 규칙으로 맞춘다
         from ventflow.features.abrupt import AbruptReference
@@ -565,6 +573,7 @@ def main(argv=None) -> int:
     suffix = f"_w{args.w:g}" if sampler is not None and args.w != 1.0 and not args.constrained else ""
     suffix += "_constrained" if args.constrained else ""
     suffix += f"_cfgw{args.cfg_w:g}" if args.cfg_w != 1.0 else ""
+    suffix += f"_mm{args.max_maintain}" if args.max_maintain is not None else ""
     suffix += "_nofilter" if args.no_filter and sampler is None else ""
     suffix += f"_pos{args.positivity_min:g}" if args.positivity_min is not None else ""
     suffix += "_grid" if args.grid else ""
