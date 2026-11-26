@@ -4,7 +4,7 @@
 
 산출(data/m2/extra/, 모델 학습·생성은 읽지 않는다):
 - weaning.parquet: SBT·NIF·RSBI·cuff leak 기록(chartevents). 발관을 고려할 때만 시행·측정하는 항목이라 전략과
-  거의 같은 신호다(누출). 모델 입력에서 뺀 이유(project_plan.md 4.1)와 같다. 항목은 d_items 이름으로 찾고,
+  강하게 연관된다(project_plan.md 4.1, 입력 후보로 걸러내기 중). 항목은 d_items 이름으로 찾고,
   찾은 항목(itemid, 이름, 행 수)을 report.json과 화면에 낸다.
 - sedation.parquet: 진정제·마약성 진통제 투여(inputevents: propofol, dexmedetomidine, midazolam, lorazepam,
   fentanyl, morphine, hydromorphone, ketamine). available_time = storetime(없으면 starttime).
@@ -184,7 +184,7 @@ def main(argv=None) -> int:
     pd.set_option("display.width", 200)
     print("\n동반 질환(입원 수):", json.dumps(com, ensure_ascii=False))
     print("\n진정제 항목:\n" + pd.DataFrame(sed).to_string(index=False))
-    print("\n이탈 평가 항목(발관 고려 때 시행, 누출):\n" + pd.DataFrame(wean).to_string(index=False))
+    print("\n이탈 평가 항목(발관 고려 때 시행, 전략 연관):\n" + pd.DataFrame(wean).to_string(index=False))
     print(f"\n저장: {out} ({report['seconds']}s)")
     return 0
 

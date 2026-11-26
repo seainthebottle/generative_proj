@@ -86,3 +86,83 @@ def test_compare_feature_sets_detects_signal():
     assert t.loc["+good", "d_auroc_lo"] > 0 and t.loc["+good", "spearman_val"] > 0.6
     t = compare_feature_sets(df, ["x_good"], {"+junk": ["x_junk"]}, "A", 0, n_boot=100).set_index("features")
     assert abs(t.loc["+junk", "d_spearman"]) < 0.05 and t.loc["+junk", "d_spearman_lo"] < 0.01
+
+
+def test_compare_feature_sets_skips_constant_columns():
+    from ventflow.evaluation.abrupt import compare_feature_sets
+
+    rng = np.random.default_rng(1)
+    n = 600
+    df = pd.DataFrame({"split": np.where(np.arange(n) < 450, "train", "val"), "action": 0,
+                       "h_a": rng.normal(size=n), "x_const": 0.0, "x_nan": np.nan})
+    df["A"] = np.exp(rng.normal(size=n))
+    t = compare_feature_sets(df, ["h_a"], {"+dead": ["x_const", "x_nan"]}, "A", 0, n_boot=20).set_index("features")
+    assert t.loc["+dead", "n_extra"] == 0 and np.isfinite(t.loc["+dead", "spearman_val"])
+
+
+def test_derived_features_pairing():
+    from ventflow.evaluation.extra_features import derived_features
+
+    hist = {"pao2": ([-5.0, -1.0], [80.0, 60.0]), "fio2": ([-8.0, -1.5], [0.4, 0.5]),
+            "spo2": ([-1.0, -0.5], [99.0, 92.0]), "rr": ([-0.8], [23.0]),
+            "paco2": ([-1.0], [50.0]), "minute_volume": ([-1.2], [8.0]),
+            "tidal_volume_spontaneous": ([-2.0, -0.2], [400.0, 0.0]), "respiratory_rate_total": ([-2.1], [20.0])}
+    f = derived_features(hist)
+    # PaO₂ −5h: 직전 FiO₂(−8h)는 2시간 밖 → 짝 없음. −1h: FiO₂ 0.5(−1.5h) → 120
+    assert f["x_der_pf_last"] == 120.0 and f["x_der_pf_n24"] == 1
+    # SpO₂ 99는 빼고 92/0.5 = 184, RR 23(−0.8h) → ROX 8
+    assert f["x_der_sf_last"] == 184.0 and abs(f["x_der_rox_last"] - 184 / 23) < 1e-9
+    assert abs(f["x_der_vecorr_last"] - 8 * 50 / 40) < 1e-9
+    # VT 400(−2h)와 RR 20(−2.1h) → 50. VT 0은 버리고, −0.2h의 RR 짝은 30분 밖
+    assert f["x_fvt_last"] == 50.0 and f["x_fvt_n24"] == 1
+    assert np.isnan(derived_features({})["x_der_pf_last"])
+
+
+def test_compare_feature_sets_uses_maintain_rows():
+    from ventflow.evaluation.abrupt import compare_feature_sets
+
+    rng = np.random.default_rng(2)
+    n_ext, n_mnt = 300, 3000  # 발관 학습 행만으로는 신호를 배우기 어렵고, 유지 사례에 같은 관계가 있다
+    act = np.r_[np.zeros(n_ext + 150, int), np.ones(n_mnt, int)]
+    split = np.r_[np.repeat("train", n_ext), np.repeat("val", 150), np.repeat("train", n_mnt)]
+    sig = rng.normal(size=len(act))
+    df = pd.DataFrame({"split": split, "action": act, "h_noise": rng.normal(size=len(act)), "x_good": sig})
+    df["A"] = np.exp(0.8 * sig + rng.normal(0, 0.5, len(act)))
+    both = compare_feature_sets(df, ["h_noise"], {"+good": ["x_good"]}, "A", 0, n_boot=50).set_index("features")
+    assert both.loc["+good", "n_train"] == n_ext + n_mnt and both.loc["+good", "spearman_val"] > 0.6
+    assert np.isfinite(both.loc["base", "seed_sd_spearman"])
+    ext = compare_feature_sets(df, ["h_noise"], {"+good": ["x_good"]}, "A", 0, n_boot=50,
+                               train_on="extubation").set_index("features")
+    assert ext.loc["+good", "n_train"] == n_ext
+
+
+def test_compare_event_sets_detects_signal():
+    from ventflow.evaluation.abrupt import compare_event_sets
+
+    rng = np.random.default_rng(3)
+    n_tr_e, n_va_e, n_tr_m, n_va_m = 1200, 400, 3000, 800
+    act = np.r_[np.zeros(n_tr_e + n_va_e, int), np.ones(n_tr_m + n_va_m, int)]
+    split = np.r_[np.repeat("train", n_tr_e), np.repeat("val", n_va_e), np.repeat("train", n_tr_m), np.repeat("val", n_va_m)]
+    sig = rng.normal(size=len(act))
+    p = 1 / (1 + np.exp(-(-1.5 + 1.5 * sig)))
+    df = pd.DataFrame({"split": split, "action": act, "h_noise": rng.normal(size=len(act)), "x_good": sig,
+                       "y_respiratory_failure": (rng.random(len(act)) < p).astype(float)})
+    t = compare_event_sets(df, ["h_noise"], {"+good": ["x_good"]}, "respiratory_failure", 0, n_boot=50, n_seeds=1)
+    t = t.set_index(["eval", "features"])
+    for ev in ("extubation", "maintain"):
+        assert t.loc[(ev, "+good"), "d_auroc_lo"] > 0 and t.loc[(ev, "+good"), "auroc"] > 0.7
+    assert compare_event_sets(df.assign(y_respiratory_failure=0.0), ["h_noise"], {}, "respiratory_failure", 0).empty
+
+
+def test_summarize_head_metrics():
+    from ventflow.evaluation.abrupt_head import summarize_head
+
+    rng = np.random.default_rng(4)
+    n = 2000
+    mu = rng.normal(0, 0.6, n)
+    s = mu + rng.normal(0, 0.8, n)  # 예측 평균 + 잔차(sd 0.8)
+    action = np.r_[np.zeros(n // 2, int), np.ones(n // 2, int)]
+    t = summarize_head(s, mu, np.full(n, 0.8), action, n_boot=50).set_index("action")
+    assert t.loc["extubation", "spearman"] > 0.5 and abs(t.loc["maintain", "cover80"] - 0.8) < 0.05
+    assert t.loc["extubation", "nll"] < t.loc["extubation", "nll_null"]
+    assert t.loc["extubation", "spearman_lo"] < t.loc["extubation", "spearman"] < t.loc["extubation", "spearman_hi"]

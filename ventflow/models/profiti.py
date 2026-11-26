@@ -325,6 +325,15 @@ class ProFITi(nn.Module):
         return x.unsqueeze(0).expand(n, *x.shape).reshape(n * x.shape[0], *x.shape[1:])
 
     @torch.no_grad()
+    def predict_abrupt(self, batch: ForecastBatch) -> tuple[torch.Tensor, torch.Tensor]:
+        """급변 점수 예측 분포 p(s | H, a)의 평균 [B]과 표준편차 [B](진단용)."""
+        if not self.cfg.abrupt_cond:
+            raise ValueError("급변 조건 모델(--abrupt)이 아닙니다.")
+        c = self.condition(batch) if self.state_encoder is None else None
+        mem, _ = self._state_memory(batch, c)
+        return self.states.abrupt_dist(mem)
+
+    @torch.no_grad()
     def draw_abrupt(self, batch: ForecastBatch, n_samples: int, generator: torch.Generator | None = None,
                     cond: dict | None = None) -> torch.Tensor:
         """생성에 쓸 급변 점수 [n_samples·B](표본 우선 순서). 예측 분포 N(μ, σ²)에서 뽑고 [−3, 3]으로 자른다.
