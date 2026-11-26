@@ -22,6 +22,8 @@ heldout_state_brier_<split>.csv (시간별 6상태 범주 Brier와 관측 비율
 (실제 사용과 같은 조건). 사례의 실제 질의로 생성하면 질의 패턴이 미래를 흘리므로(FiO₂ 기록 = 산소 사용, 퇴실·사망 뒤
 질의 없음, 잦은 ABG = 악화) event·상태 지표는 이것을 주 지표로 본다. 산출 파일 이름에 _grid가 붙고 연속 지표는 없다.
 주의: 격자에서는 PaO₂·pH·PaCO₂도 매시간 생성되므로 ABG 기준 respiratory_failure는 실제(드문 측정)보다 판정 기회가 많다.
+그래서 ABG 기준은 --abg-every 간격(기본 6h)에서 판정하고, 함께 사례마다 실제 ABG를 잰 시각에서만 판정한 행(event 이름
+끝 _abgobs)을 낸다. 관측은 ABG를 잰 환자만 고탄산성 등이 잡히므로, 관측과 비교할 때는 _abgobs가 공정한 쪽이다.
 생성 질의에는 support_state·death의 1시간 격자(+1…+24h)를 더해 4.4의 사후 제약(사망 단조, 실내 공기 FiO₂ 0.21)과
 event 판정에 쓴다. 1차 지표는 원래 질의에서만 채점하며, 사망 뒤 값 지우기는 event 판정에만 적용한다.
 guidance면 outputs/<classifier>/에 같은 표와 guidance_diagnostics_<split>.csv(사례별 p(발관|H), 버린 비율, ESS,
@@ -281,6 +283,19 @@ def summarize_abrupt(rows: list[dict], min_cell: int = 10) -> pd.DataFrame:
     return pd.DataFrame(out)
 
 
+ABG_VARS = ("ph", "paco2", "pao2")
+# 실제 ABG 시각에서만 ABG 기준을 판정한 행(이름 뒤에 붙임). ABG를 쓰지 않는 event는 같으므로 만들지 않는다
+ABG_EVENTS = ("respiratory_failure", "respiratory_failure_2plus", "rf_hypercapnic", "rf_hypoxemic_pao2")
+ABGOBS = "_abgobs"
+
+
+def actual_abg_hours(ex, fs) -> np.ndarray:
+    """사례에서 실제로 ABG(pH·PaCO₂·PaO₂)를 잰 시각이 속한 격자 시각 ⌈t⌉(1…24h). 없으면 빈 배열."""
+    codes = [fs.out_codes[v] for v in ABG_VARS if v in fs.out_codes]
+    t = ex.query_time[np.isin(ex.query_var, codes)].astype(float)
+    return np.unique(np.clip(np.ceil(t - 1e-6), 1, HOURS))
+
+
 def score_grid_case(ex, grid, samples: np.ndarray, fs, abg_every: float | None = 6.0, abrupt_info=None
                     ) -> tuple[pd.DataFrame | None, list[dict], dict | None]:
     """격자 전용 채점: grid_example(ex)로 생성한 표본으로 채점한다.
@@ -295,6 +310,14 @@ def score_grid_case(ex, grid, samples: np.ndarray, fs, abg_every: float | None =
     o = _observed(ex, fs)
     # ABG 기준은 실제 측정 빈도에 맞춘 시각에서만 판정한다(abg_every; None이면 매시간 전부)
     ev_rows, hs = _events_states(ex, g, o, abg_schedule(abg_every) if abg_every else None)
+    # 같은 생성 표본을, 그 사례에서 실제로 ABG를 잰 시각에서만 ABG 기준으로 판정한다(event 이름 + _abgobs).
+    # 생성은 실제 측정 시각을 보지 않으므로 질의 패턴이 새지 않고, 관측과 판정 기회(측정 여부·횟수)가 같아진다.
+    ev_alt = detect_events(g["t"], g["names"], g["ev"], ex.strategy, actual_abg_hours(ex, fs))
+    obs_of = {r["event"]: r["observed"] for r in ev_rows}
+    for e in ABG_EVENTS:
+        gt = ev_alt[e]
+        ev_rows.append({"subject_id": ex.group_id, "action": ex.strategy, "event": e + ABGOBS,
+                        "p": float(np.mean(gt <= HOURS)) if not np.isnan(gt).all() else np.nan, "observed": obs_of[e]})
     met = query_metrics(g["keep"][:, grid_index(ex, len(fs.out_vars))], o["raw"], o["last"])
     met_df = pd.DataFrame({"subject_id": ex.group_id, "action": ex.strategy, "var": o["names"],
                            "time": ex.query_time, **met})
@@ -528,6 +551,7 @@ def main(argv=None) -> int:
               "1차 지표는 실제 측정값 대 ⌈t⌉시 격자 생성값")
         sched = abg_schedule(args.abg_every) if args.abg_every else np.arange(1, HOURS + 1)
         print(f"  ABG 기준 판정 시각(--abg-every {args.abg_every:g}): {', '.join(f'{t:g}' for t in sched)}h")
+        print(f"  event 이름 끝 {ABGOBS}: 같은 생성 표본을 사례마다 실제 ABG를 잰 시각(⌈t⌉시)에서만 판정(관측과 판정 기회가 같음)")
         # 판정 간격을 정하는 근거: 실제 ABG(pH) 측정 수(24h, 관측된 전략별). 집계만 출력한다
         ph_code = fs.out_codes["ph"]
         n_abg = pd.DataFrame({"action": [ex.strategy for ex in examples],
