@@ -217,8 +217,10 @@ def main(argv=None) -> int:
     for c in ("charttime", "available_time"):
         obs[c] = obs[c].astype(ns)
 
+    from tqdm import tqdm
+
     parts = []
-    for s in range(0, len(cases), args.chunk):
+    for s in tqdm(range(0, len(cases), args.chunk), desc="시간별 상태", unit="묶음"):
         h = hourly_states(cases.iloc[s : s + args.chunk], vent, text)
         h["case"] += s
         parts.append(h)

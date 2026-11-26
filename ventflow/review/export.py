@@ -241,31 +241,33 @@ def build_payload(forecasters: Sequence[Forecaster], displays: list[dict], sampl
                             for i, d in enumerate(displays)]
     for case in per_case:
         case["observed_events"] = observed_events(case, grid.variables)
-    for f in forecasters:
-        for cond in f.conditions:
-            sid = f"{f.name}:{cond.key}"
-            series.append({"id": sid, "model": f.name, "kind": f.kind, "condition": cond.key,
-                           "condition_label": cond.label, "label": f"{f.name} · {cond.label}", "info": f.info})
-            diag_store = getattr(f, "diagnostics", None)
-            if diag_store is not None:
-                diag_store.pop(cond.key, None)
-            samp = sample_fn(f, cond)
-            diags = (diag_store or {}).get(cond.key) or []
-            for b, case in enumerate(per_case):
-                pp = postprocess_grid(samp[b], grid.times, grid.variables)
-                case["forecasts"][sid] = summarize(pp, grid.variables, n_paths)
-                strat = cond.strategy if cond.strategy is not None else case["observed"]
-                case["events"][sid] = grid_events(pp, grid.times, grid.variables, strat, abg_every)
-                ref = getattr(f, "abrupt_ref", None)
-                if ref is not None and abrupt_pre is not None:
-                    case.setdefault("abrupt_gen", {})[sid] = generated_abrupt(ref, abrupt_pre[b], pp, grid.variables, strat)
-                if b < len(diags):
-                    keep = ("discard_frac", "n_kept", "failed", "ess_frac", "low_ess")
-                    # 전략 없는 모델의 discard_frac처럼 해당 없는 값(NaN)은 null로 둔다(JSON은 NaN을 못 담는다)
-                    case.setdefault("diag", {})[sid] = {
-                        k: ((round(float(diags[b][k]), 4) if np.isfinite(diags[b][k]) else None)
-                            if isinstance(diags[b][k], float) else diags[b][k])
-                        for k in keep if k in diags[b]}
+    from tqdm import tqdm
+
+    jobs = [(f, cond) for f in forecasters for cond in f.conditions]
+    for f, cond in tqdm(jobs, desc="모델·조건별 생성", unit="계열"):
+        sid = f"{f.name}:{cond.key}"
+        series.append({"id": sid, "model": f.name, "kind": f.kind, "condition": cond.key,
+                       "condition_label": cond.label, "label": f"{f.name} · {cond.label}", "info": f.info})
+        diag_store = getattr(f, "diagnostics", None)
+        if diag_store is not None:
+            diag_store.pop(cond.key, None)
+        samp = sample_fn(f, cond)
+        diags = (diag_store or {}).get(cond.key) or []
+        for b, case in enumerate(per_case):
+            pp = postprocess_grid(samp[b], grid.times, grid.variables)
+            case["forecasts"][sid] = summarize(pp, grid.variables, n_paths)
+            strat = cond.strategy if cond.strategy is not None else case["observed"]
+            case["events"][sid] = grid_events(pp, grid.times, grid.variables, strat, abg_every)
+            ref = getattr(f, "abrupt_ref", None)
+            if ref is not None and abrupt_pre is not None:
+                case.setdefault("abrupt_gen", {})[sid] = generated_abrupt(ref, abrupt_pre[b], pp, grid.variables, strat)
+            if b < len(diags):
+                keep = ("discard_frac", "n_kept", "failed", "ess_frac", "low_ess")
+                # 전략 없는 모델의 discard_frac처럼 해당 없는 값(NaN)은 null로 둔다(JSON은 NaN을 못 담는다)
+                case.setdefault("diag", {})[sid] = {
+                    k: ((round(float(diags[b][k]), 4) if np.isfinite(diags[b][k]) else None)
+                        if isinstance(diags[b][k], float) else diags[b][k])
+                    for k in keep if k in diags[b]}
     known = {k for k, *_ in VARIABLES}
     variables = [dict(zip(("key", "label", "unit", "group", "kind"), row)) for row in VARIABLES if row[0] in grid.variables]
     variables += [{"key": v, "label": v, "unit": "", "group": "기타", "kind": "continuous"}
@@ -334,7 +336,9 @@ def main(argv=None) -> int:
     else:
         only = {"all": None, "extubation": 0, "maintain": 1}[args.only]
         pos = select_cases(ctx.cases, args.split, args.n_cases, rng, only)
-        displays = [dict(ctx.display(int(p)), split=args.split) for p in pos]
+        from tqdm import tqdm
+
+        displays = [dict(ctx.display(int(p)), split=args.split) for p in tqdm(pos, desc="사례 표시 자료", unit="사례")]
     # 급변 지수: 급변 기준이 있는 첫 모델의 기준으로 실제 경과를 재고, 급변 조건 모델은 이력만으로 낸 예측도 넣는다
     abrupt_pre = None
     ab = next((f for f in forecasters if getattr(f, "abrupt_ref", None) is not None), None)

@@ -82,8 +82,11 @@ def case_weights(batch, ext_weight: float) -> torch.Tensor:
 @torch.no_grad()
 def evaluate_nll_parts(model: ProFITi, examples: list[CaseExample], cfg: TrainConfig, device) -> dict[str, float]:
     """질의 하나당 평균 NLL: 가중(학습 목적과 같음), 가중하지 않음, 전략별. 질의 부분집합은 고정 seed."""
+    from tqdm import tqdm
+
     model.eval()
-    loader = make_loader(examples, cfg, shuffle=False, seed=cfg.seed + 1)
+    loader = tqdm(make_loader(examples, cfg, shuffle=False, seed=cfg.seed + 1), desc="  검증 NLL", unit="묶음",
+                  leave=False)
     acc = {k: [0.0, 0.0] for k in ("weighted", "unweighted", "extubation", "maintain")}
     discrete = getattr(model.cfg, "discrete_states", False)
     if discrete:
@@ -166,7 +169,10 @@ def fit(
         t0 = time.time()
         model.train()
         examples = train_examples(epoch) if callable(train_examples) else train_examples
-        loader = make_loader(examples, cfg, shuffle=True, seed=cfg.seed + 1000 * epoch, pin_memory=pin)
+        from tqdm import tqdm
+
+        loader = tqdm(make_loader(examples, cfg, shuffle=True, seed=cfg.seed + 1000 * epoch, pin_memory=pin),
+                      desc=f"epoch {epoch + 1}/{cfg.epochs}", unit="묶음", leave=False)
         total, count = 0.0, 0
         for batch in loader:
             batch = batch.to(device)
@@ -179,6 +185,7 @@ def fit(
             opt.step()
             total += -logp.sum().item()
             count += int(n.sum().item())
+            loader.set_postfix(nll=f"{total / max(count, 1):.4f}", refresh=False)
 
         train_nll = total / max(count, 1)
         parts = evaluate_nll_parts(model, val_examples, cfg, device)
