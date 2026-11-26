@@ -101,6 +101,12 @@ HIST_TRANSFORMS: dict[str, Transform] = {
     "oxygen_flow": Transform("slog1p"),
     "oxygen_flow_additional": Transform("slog1p"),
     "minute_volume": Transform("identity"),
+    # 유도 지표(features/derived.py, strategy_v8). 모두 양수이고 꼬리가 길다
+    "pf_ratio": Transform("log"),
+    "sf_ratio": Transform("log"),
+    "rox": Transform("log"),
+    "ve_corr": Transform("log"),
+    "f_vt": Transform("log"),
 }
 
 # 출력 14개(4.4, 5.2). 순서가 출력 변수 번호다.

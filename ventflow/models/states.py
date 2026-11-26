@@ -235,15 +235,30 @@ class StateDecoder(nn.Module):
         if getattr(cfg, "abrupt_cond", False):
             self.s_emb = AbruptEmbed(d)
             # 급변 점수 예측기 p(s | H, a): 이력 memory의 정적 토큰(전략 포함)에서 정규분포의 평균·로그 표준편차
-            self.abrupt_head = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, d), nn.GELU(), nn.Linear(d, 2))
+            # abrupt_pre_dim > 0이면 t₀ 이전 구간 통계를 정적 토큰 표현 뒤에 이어 붙인다(strategy_v8)
+            # (없으면 예전 구조 그대로: v6·v7 체크포인트의 매개변수 이름이 같아야 읽힌다)
+            self.pre_dim = int(getattr(cfg, "abrupt_pre_dim", 0))
+            if self.pre_dim:
+                self.abrupt_norm = nn.LayerNorm(d)
+                self.abrupt_head = nn.Sequential(nn.Linear(d + self.pre_dim, d), nn.GELU(), nn.Linear(d, 2))
+            else:
+                self.abrupt_norm = None
+                self.abrupt_head = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, d), nn.GELU(), nn.Linear(d, 2))
         else:
-            self.s_emb = self.abrupt_head = None
+            self.s_emb = self.abrupt_head = self.abrupt_norm = None
+            self.pre_dim = 0
         self.register_buffer("hours", torch.arange(1, N_HOURS + 1, dtype=torch.float32), persistent=False)
         self.register_buffer("causal", torch.triu(torch.ones(N_HOURS, N_HOURS, dtype=torch.bool), 1), persistent=False)
 
-    def abrupt_dist(self, memory: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """급변 점수 예측 분포: 평균 [B], 표준편차 [B]."""
-        out = self.abrupt_head(memory[:, 0])
+    def abrupt_dist(self, memory: torch.Tensor, pre: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+        """급변 점수 예측 분포: 평균 [B], 표준편차 [B]. pre [B, abrupt_pre_dim]: t₀ 이전 구간 통계."""
+        x = memory[:, 0]
+        if self.pre_dim:
+            x = self.abrupt_norm(x)
+            if pre is None or pre.shape[-1] != self.pre_dim:
+                raise ValueError(f"이 모델의 급변 점수 예측기에는 batch.abrupt_pre [B, {self.pre_dim}]가 필요합니다.")
+            x = torch.cat([x, pre.to(x.dtype)], dim=-1)
+        out = self.abrupt_head(x)
         return out[:, 0], torch.exp(out[:, 1].clamp(-4, 2))
 
     def logits(self, memory, memory_valid, prev: torch.Tensor, s: torch.Tensor | None = None) -> torch.Tensor:

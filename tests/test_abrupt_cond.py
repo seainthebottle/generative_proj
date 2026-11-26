@@ -254,3 +254,43 @@ def test_abrupt_diagnostics():
     f = summarize_abrupt_features(rows)
     hr = f[(f.action == "extubation") & (f.feature == "hr_dmu")].iloc[0]
     assert hr.cases == 60 and hr.slope > 0.5
+
+
+def test_abrupt_weight_scales_objective_only():
+    seed_everything(0)
+    m = ProFITi(_cfg()).eval()
+    b = collate_examples(_with_abrupt(_examples(6)))
+    p = m.log_prob_parts(b)
+    lp1, n1 = m.log_prob(b)
+    lp5, n5 = m.log_prob(b, abrupt_weight=5.0)
+    assert torch.allclose(lp5 - lp1, 4 * p["abrupt"], atol=1e-5)
+    assert torch.allclose(n5 - n1, 4 * p["abrupt_n"].float())
+    # 예전 구조(이전 구간 통계 없음)는 매개변수 이름이 v6·v7 체크포인트와 같다
+    assert "states.abrupt_head.0.weight" in dict(m.named_parameters()) and m.states.abrupt_norm is None
+
+
+def test_abrupt_pre_head_learns_from_pre_stats():
+    seed_everything(0)
+    rng = np.random.default_rng(5)
+
+    def with_pre(exs):
+        out = []
+        for e in _with_abrupt(exs, seed=int(rng.integers(1e6)), effect=0.0):
+            s = e.abrupt if np.isfinite(e.abrupt) else 0.0
+            out.append(replace(e, abrupt_pre=np.array([s + rng.normal(0, 0.3), 0, 1, 1], dtype=np.float32)))
+        return out
+
+    train = with_pre(_examples(256, seed=1, with_state_queries=False))
+    val = with_pre(_examples(64, seed=2, with_state_queries=False))
+    m = ProFITi(_cfg(abrupt_pre_dim=4))
+    assert m.states.abrupt_norm is not None
+    with pytest.raises(ValueError):
+        m.log_prob_parts(collate_examples(_with_abrupt(_examples(4))))  # 이전 구간 통계 없음
+    cfg = TrainConfig(epochs=8, batch_size=32, lr=3e-3, patience=8, max_queries=32, abrupt_weight=20.0)
+    fit(m, train, val, cfg, select_device("cpu"), log=lambda s: None)
+    m.eval()
+    b = collate_examples(val)
+    mu, sd = m.predict_abrupt(b)
+    ok = torch.isfinite(b.abrupt)
+    r = np.corrcoef(mu[ok].numpy(), b.abrupt[ok].numpy())[0, 1]
+    assert r > 0.7, r

@@ -151,7 +151,7 @@ class ProFITiForecaster:
             batch = collate_examples(chunk, max_queries=None, max_history=self.max_history, pad_multiple=64).to(self.device)
             c = self.model.condition(batch)
             mem, _ = self.model._state_memory(batch, c)
-            mu, sd = self.model.states.abrupt_dist(mem)
+            mu, sd = self.model.states.abrupt_dist(mem, batch.abrupt_pre)
             out.append(np.stack([mu.float().cpu().numpy(), sd.float().cpu().numpy()], axis=1))
         return np.concatenate(out, axis=0)
 

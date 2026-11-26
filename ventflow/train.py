@@ -111,6 +111,14 @@ def main(argv=None) -> int:
                     help="급변 점수 s를 조건으로(이력으로 s를 예측, 상태 사슬·연속 흐름이 s를 조건으로). --discrete-states 필요")
     ap.add_argument("--no-abrupt-film", action="store_true",
                     help="급변 점수를 흐름 조건에 시각별 FiLM으로 직접 넣지 않는다(strategy_v6 방식). 기본은 넣는다")
+    ap.add_argument("--abrupt-vars", default=None,
+                    help="급변 점수 변수(쉼표로). 기본은 features/abrupt.py의 VARS(hr,map,spo2,rr). v6 정의는 hr,map,spo2")
+    ap.add_argument("--abrupt-weight", type=float, default=1.0,
+                    help="급변 점수 항의 학습 가중(사례당 1항이라 1이면 거의 학습되지 않는다, strategy_v8)")
+    ap.add_argument("--abrupt-pre", action="store_true",
+                    help="급변 점수 예측기에 t₀ 이전 6시간 통계(HR·MAP·SpO₂·RR 평균·SD·측정 수)를 직접 넣는다(strategy_v8)")
+    ap.add_argument("--derived-inputs", default=None,
+                    help="유도 지표 이력 토큰(쉼표로, features/derived.py): pf_ratio,sf_ratio,rox,ve_corr,f_vt 또는 all")
     ap.add_argument("--m1", default=str(PROJECT_ROOT / "data" / "m1"))
     ap.add_argument("--m2", default=str(PROJECT_ROOT / "data" / "m2"))
     args = ap.parse_args(argv)
@@ -118,6 +126,21 @@ def main(argv=None) -> int:
         ap.error("--ext-weight는 --strategy(전략 조건 모델)에서만 쓴다. p(Y|H)는 관찰 분포를 그대로 학습해야 한다(5.2).")
     if args.ext_weight <= 0:
         ap.error("--ext-weight는 0보다 커야 한다.")
+    if (args.abrupt_vars or args.abrupt_weight != 1.0 or args.abrupt_pre) and not args.abrupt:
+        ap.error("--abrupt-vars·--abrupt-weight·--abrupt-pre에는 --abrupt가 필요하다.")
+    if args.abrupt_weight <= 0:
+        ap.error("--abrupt-weight는 0보다 커야 한다.")
+    from ventflow.features.abrupt import VARS as ABRUPT_VARS
+    from ventflow.features.derived import DERIVED
+
+    abrupt_vars = tuple(v.strip() for v in args.abrupt_vars.split(",")) if args.abrupt_vars else ABRUPT_VARS
+    if set(abrupt_vars) - set(ABRUPT_VARS):
+        ap.error(f"--abrupt-vars는 {', '.join(ABRUPT_VARS)} 중에서 고른다.")
+    derived = ()
+    if args.derived_inputs:
+        derived = DERIVED if args.derived_inputs == "all" else tuple(v.strip() for v in args.derived_inputs.split(","))
+        if set(derived) - set(DERIVED):
+            ap.error(f"--derived-inputs는 {', '.join(DERIVED)} 또는 all.")
 
     seed_everything(args.seed)
     device = select_device(args.device)
@@ -128,6 +151,12 @@ def main(argv=None) -> int:
     t = time.time()
     cases, hourly, stays, obs, fio2, vent, text = load_inputs(Path(args.m1), Path(args.m2), args.limit_patients, args.seed)
     target_obs = build_target_obs(obs, fio2, vent, text)
+    if derived:  # 유도 지표를 이력 관측에 붙여 특성 공간(hist_vars, 중심/척도)에 넣는다
+        from ventflow.features.derived import derived_obs
+
+        d_obs = derived_obs(obs, target_obs, derived)
+        obs = pd.concat([obs, d_obs], ignore_index=True)
+        print("유도 지표 관측: " + ", ".join(f"{v} {n:,}" for v, n in d_obs["var"].value_counts().items()))
     train_stays = set(cases.loc[cases.split == "train", "stay_id"].tolist())
     fs = fit_feature_space(obs, target_obs, hourly, cases, stays, train_stays)
     asm = CaseAssembler(fs, obs, target_obs, hourly, cases, stays)
@@ -139,10 +168,14 @@ def main(argv=None) -> int:
 
         t1 = time.time()
         ref_pos = sample_cases(cases, "train", args.k, np.random.default_rng(args.seed + 7))
-        ref = fit_abrupt_reference(asm, ref_pos)
+        ref = fit_abrupt_reference(asm, ref_pos, variables=abrupt_vars)
         fs.abrupt = ref.to_dict()
         asm.abrupt_ref = ref
-        print(f"급변 점수 기준: 학습 분할 사례 {len(ref_pos):,}개, {time.time() - t1:.0f}s")
+        print(f"급변 점수 기준({', '.join(abrupt_vars)}): 학습 분할 사례 {len(ref_pos):,}개, {time.time() - t1:.0f}s")
+        if args.abrupt_pre:
+            from ventflow.features.dataset import fit_abrupt_pre
+
+            fs.abrupt_pre = fit_abrupt_pre(asm, ref_pos, ("hr", "map", "spo2", "rr"), 6.0)
     print(f"입력 준비 {time.time() - t:.0f}s")
 
     val_pos = sample_cases(cases, "val", args.k, np.random.default_rng(args.seed + 1))
@@ -181,10 +214,12 @@ def main(argv=None) -> int:
         cfg_model.state_encoder = not args.shared_state_encoder
         cfg_model.abrupt_cond = args.abrupt
         cfg_model.abrupt_film = args.abrupt and not args.no_abrupt_film
+        cfg_model.abrupt_pre_dim = 5 * len(fs.abrupt_pre["vars"]) if fs.abrupt_pre else 0
     model = ProFITi(cfg_model)
     cfg = TrainConfig(
         epochs=args.epochs, batch_size=args.batch_size, lr=args.lr, patience=args.patience,
         max_queries=args.max_queries, max_history=args.max_history, seed=args.seed, ext_weight=args.ext_weight,
+        abrupt_weight=args.abrupt_weight,
     )
     hist = fit(model, train_examples, val_examples, cfg, device)
 
@@ -196,6 +231,10 @@ def main(argv=None) -> int:
         "discrete_states": args.discrete_states,
         "abrupt_cond": args.abrupt,
         "abrupt_film": bool(args.abrupt and not args.no_abrupt_film),
+        "abrupt_vars": list(abrupt_vars) if args.abrupt else None,
+        "abrupt_weight": args.abrupt_weight,
+        "abrupt_pre": bool(fs.abrupt_pre),
+        "derived_inputs": list(derived),
         "cases": {sp: int((cases.split == sp).sum()) for sp in ("train", "val", "test")},
         "val_sample": {"cases": len(val_examples), "extubation": int((cases.action.to_numpy()[val_pos] == 0).sum())},
         "train_epoch_ratio": ratios,

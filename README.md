@@ -86,6 +86,19 @@ python -m ventflow.evaluate --run strategy_v6 --grid --batch-size 8             
 python -m ventflow.evaluate --run strategy_v6 --grid --batch-size 8 --abrupt-actual   # 구조 점검: 실제 s로 생성(*_actual)
 ```
 
+**strategy_v8(v6 기반).** 급변 점수 정의는 v6(HR·MAP·SpO₂, FiLM 없음)으로 두고, 급변 점수 예측기와 입력을 고칩니다(`docs/model_versions.md`).
+
+- `--abrupt-vars hr,map,spo2`: 급변 점수 변수(기본은 RR 포함).
+- `--abrupt-weight 20`: 급변 점수 항의 학습 가중. 사례당 1항이라 1이면 거의 학습되지 않습니다.
+- `--abrupt-pre`: 예측기에 t₀ 이전 6시간 HR·MAP·SpO₂·RR의 평균·SD·측정 수를 직접 넣습니다.
+- `--derived-inputs all`: P/F, S/F, ROX, VE_corr, f/VT를 이력 토큰으로 넣습니다(`ventflow/features/derived.py`). 평가·검토 화면은 특성 공간에 이 변수가 있으면 같은 규칙으로 다시 만듭니다.
+
+```bash
+python -m ventflow.train --run strategy_v8 --strategy --discrete-states --abrupt --no-abrupt-film \
+    --abrupt-vars hr,map,spo2 --abrupt-weight 20 --abrupt-pre --derived-inputs all --epochs 80
+python -m ventflow.evaluation.abrupt_head --run strategy_v8       # 급변 점수 예측기 진단(GBM 기준선과 비교)
+```
+
 `--grid` 채점은 어느 모델이든 급변 점수 비례도를 냅니다: 사례마다 실제 s와 생성 경과에서 같은 함수로 잰 s의 평균을 비교한 순위 상관(spearman)과 기울기(slope, 1이면 비례)입니다.
 
 전략 조건 모델을 채점할 때는 관찰된 전략으로 생성하고, **정합성 필터**로 첫 1시간 support_state가 전략과 모순되는 표본(발관인데 침습 환기, 유지인데 침습 환기가 아님)을 버린 뒤 모자란 만큼 다시 뽑습니다(최대 `--max-rounds 4`번). 사례별 버린 비율은 `generation_diagnostics_val.csv`에 남고 화면에 전략별 요약이 나옵니다. `--no-filter`로 끌 수 있습니다.
