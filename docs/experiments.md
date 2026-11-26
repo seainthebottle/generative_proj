@@ -88,7 +88,7 @@ patience 5로 17 epoch에서 멈춰 `--patience 15`로 다시 학습했다(73 ep
 python -m ventflow.evaluate --run strategy_v10 --grid --batch-size 8 --samples 50 --max-maintain 1000 --fm-steps 64
 ```
 
-(16단계 결과는 `*_val_fmsteps16_mm1000_grid.csv`로 보관. 이제 학습 설정과 다른 `--fm-steps`는 파일 이름에 `_fmsteps<N>`이 붙는다.)
+결과: 64단계(`*_val_fmsteps64_mm1000_grid.csv`)도 16단계(`*_val_mm1000_grid.csv`)와 CRPS 0.4% 차이, 치우침 그대로 → 적분 오차는 원인이 아님. 이제 학습 설정과 다른 `--fm-steps`는 파일 이름에 `_fmsteps<N>`이 붙는다.
 
 ## 4-2단계. NF + classifier-free guidance (`strategy_v11`)
 

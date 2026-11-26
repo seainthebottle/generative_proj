@@ -82,3 +82,36 @@ def test_training_learns_treatment_and_flow_uses_it():
     assert (torch.nanmean(off[:, cont]) - torch.nanmean(on[:, cont])).item() > 0.7
     parts = evaluate_nll_parts(m, val, cfg, select_device("cpu"))
     assert "treat" in parts and "pathall_weighted" in parts
+
+
+def test_scenarios_are_paired_and_classes():
+    """처치 시나리오(review/scenarios.py): 같은 seed면 처치만 바꿔도 상태 경로가 같다(공통 난수)."""
+    from ventflow.review.forecaster import QueryGrid
+    from ventflow.review.scenarios import scenario_class, summarize
+
+    assert scenario_class("vasopressor", 1, 1) == {"keep": 3, "stop": 1}
+    assert scenario_class("vasopressor", 0, 1) == {"keep": 2, "stop": 0}
+    assert scenario_class("sedation", 1, 1) == {"keep": 3, "stop": 2}
+    assert scenario_class("sedation", 1, 0) == {"keep": 1, "stop": 0}
+
+    seed_everything(0)
+    m = ProFITi(_cfg()).eval()
+    b = collate_examples([replace(e, strategy=1, treat0=3) for e in _examples(4, seed=5)])
+    paths, ys = [], []
+    for cls in (3, 1):
+        m.fixed_treat = torch.full((4, 24), cls, dtype=torch.long)
+        ys.append(m.sample(b, 6, generator=torch.Generator().manual_seed(2)))
+        paths.append(m.last_path.clone())
+    m.fixed_treat = None
+    assert torch.equal(paths[0], paths[1])
+
+    grid = QueryGrid.hourly(["map", "hr", "lactate", "ph", "rass", "gcs_motor", "death"])
+    rng = np.random.default_rng(0)
+    arr = {sc: rng.normal(size=(5, 4, 24, 7)) + (1.0 if sc == "stop" else 0.0) for sc in ("keep", "stop", "natural")}
+    for sc in arr:
+        arr[sc][..., 6] = 0.0
+    arr["stop"][0, :, 20:, 6] = 1.0  # 사례 0은 20시 뒤 사망: 그 뒤 값은 평균에서 뺀다
+    tab, traj = summarize(arr, grid, "vasopressor")
+    r = tab[(tab["var"] == "map") & (tab.band == "0-6h")].iloc[0]
+    assert r.cases == 5 and 0.3 < r.diff_stop_minus_keep < 1.7 and r.ci_lo < r.diff_stop_minus_keep < r.ci_hi
+    assert len(traj["map"]["keep"]) == 24
