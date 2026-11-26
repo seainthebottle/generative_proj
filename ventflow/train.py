@@ -36,10 +36,22 @@ from ventflow.models.training import TrainConfig, fit, save_checkpoint, write_re
 NS = "datetime64[ns]"
 
 
+TREAT_VARS = ("tx_sedation", "tx_vasopressor")  # data/treatments.py의 이력 관측 변수
+
+
 def load_inputs(m1: Path, m2: Path, limit_patients: int | None, seed: int):
     cases = pd.read_parquet(m1 / "cases.parquet")
     for c in ("t0", "vent_start", "vent_end", "intime", "outtime", "death_time"):
         cases[c] = cases[c].astype(NS)
+    tx_path = m2 / "treat_case_hourly.parquet"
+    if tx_path.exists():  # 시간별 처치(ventflow.data.treatments): 사례 순서가 cases와 같아야 한다
+        tx = pd.read_parquet(tx_path)
+        same = len(tx) == len(cases) and (tx.stay_id.to_numpy() == cases.stay_id.to_numpy()).all() and (
+            tx.t0.astype(NS).to_numpy() == cases.t0.to_numpy()).all()
+        if not same:
+            raise RuntimeError("treat_case_hourly가 cases와 맞지 않습니다. ventflow.data.treatments를 다시 실행하세요.")
+        for v in TREAT_VARS:
+            cases[f"{v}_bits"] = tx[f"{v}_bits"].to_numpy()
     hourly = pd.read_parquet(m2 / "hourly_states.parquet")
     if len(hourly) != len(cases) * 25:
         raise RuntimeError("hourly_states가 cases와 맞지 않습니다. ventflow.data.support를 다시 실행하세요.")
@@ -65,6 +77,8 @@ def load_inputs(m1: Path, m2: Path, limit_patients: int | None, seed: int):
         [pd.read_parquet(m2 / "obs_chart.parquet", filters=filt), pd.read_parquet(m2 / "obs_lab.parquet", filters=filt)],
         ignore_index=True,
     )
+    if (m2 / "treat_obs.parquet").exists():  # 처치 이력 관측. 특성 공간에 넣을지는 train --treat-inputs가 정한다
+        obs = pd.concat([obs, pd.read_parquet(m2 / "treat_obs.parquet", filters=filt)], ignore_index=True)
     for c in ("charttime", "available_time"):
         obs[c] = obs[c].astype(NS)
     fio2 = pd.read_parquet(m2 / "fio2_effective.parquet", filters=filt)
@@ -119,9 +133,17 @@ def main(argv=None) -> int:
                     help="급변 점수 예측기에 t₀ 이전 6시간 통계(HR·MAP·SpO₂·RR 평균·SD·측정 수)를 직접 넣는다(strategy_v8)")
     ap.add_argument("--derived-inputs", default=None,
                     help="유도 지표 이력 토큰(쉼표로, features/derived.py): pf_ratio,sf_ratio,rox,ve_corr,f_vt 또는 all")
+    ap.add_argument("--treat-inputs", action="store_true",
+                    help="t₀ 이전 시간별 진정제·승압제 on/off를 이력 토큰으로(ventflow.data.treatments 필요)")
+    ap.add_argument("--treat-chain", action="store_true",
+                    help="t₀ 이후 시간별 처치를 상태 경로 뒤에 생성하는 처치 사슬(strategy_v9). --treat-inputs를 함께 켠다")
     ap.add_argument("--m1", default=str(PROJECT_ROOT / "data" / "m1"))
     ap.add_argument("--m2", default=str(PROJECT_ROOT / "data" / "m2"))
     args = ap.parse_args(argv)
+    if args.treat_chain:
+        args.treat_inputs = True
+        if not args.discrete_states:
+            ap.error("--treat-chain에는 --discrete-states가 필요하다.")
     if args.ext_weight != 1.0 and not args.strategy:
         ap.error("--ext-weight는 --strategy(전략 조건 모델)에서만 쓴다. p(Y|H)는 관찰 분포를 그대로 학습해야 한다(5.2).")
     if args.ext_weight <= 0:
@@ -152,6 +174,13 @@ def main(argv=None) -> int:
     print("자료 적재 중…", flush=True)
     cases, hourly, stays, obs, fio2, vent, text = load_inputs(Path(args.m1), Path(args.m2), args.limit_patients, args.seed)
     target_obs = build_target_obs(obs, fio2, vent, text)
+    if args.treat_inputs:
+        if not obs["var"].isin(TREAT_VARS).any():
+            ap.error("처치 이력이 없습니다. 먼저 python -m ventflow.data.treatments 를 실행하세요.")
+    else:
+        obs = obs[~obs["var"].isin(TREAT_VARS)]
+    if args.treat_chain and "tx_sedation_bits" not in cases:
+        ap.error("처치 경로가 없습니다. 먼저 python -m ventflow.data.treatments 를 실행하세요.")
     if derived:  # 유도 지표를 이력 관측에 붙여 특성 공간(hist_vars, 중심/척도)에 넣는다
         from ventflow.features.derived import derived_obs
 
@@ -218,6 +247,7 @@ def main(argv=None) -> int:
         cfg_model.abrupt_cond = args.abrupt
         cfg_model.abrupt_film = args.abrupt and not args.no_abrupt_film
         cfg_model.abrupt_pre_dim = 5 * len(fs.abrupt_pre["vars"]) if fs.abrupt_pre else 0
+        cfg_model.treat_chain = args.treat_chain
     model = ProFITi(cfg_model)
     cfg = TrainConfig(
         epochs=args.epochs, batch_size=args.batch_size, lr=args.lr, patience=args.patience,
@@ -238,6 +268,8 @@ def main(argv=None) -> int:
         "abrupt_weight": args.abrupt_weight,
         "abrupt_pre": bool(fs.abrupt_pre),
         "derived_inputs": list(derived),
+        "treat_inputs": bool(args.treat_inputs),
+        "treat_chain": bool(args.treat_chain),
         "cases": {sp: int((cases.split == sp).sum()) for sp in ("train", "val", "test")},
         "val_sample": {"cases": len(val_examples), "extubation": int((cases.action.to_numpy()[val_pos] == 0).sum())},
         "train_epoch_ratio": ratios,

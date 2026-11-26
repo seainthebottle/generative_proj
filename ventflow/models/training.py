@@ -92,13 +92,18 @@ def evaluate_nll_parts(model: ProFITi, examples: list[CaseExample], cfg: TrainCo
     if discrete:
         acc.update(path=[0.0, 0.0], flow=[0.0, 0.0], path_weighted=[0.0, 0.0], flow_weighted=[0.0, 0.0])
     abrupt = getattr(model.cfg, "abrupt_cond", False)
+    treat = getattr(model.cfg, "treat_chain", False)
     if abrupt:
-        acc.update(abrupt=[0.0, 0.0], pathall_weighted=[0.0, 0.0])
+        acc.update(abrupt=[0.0, 0.0])
+    if treat:
+        acc.update(treat=[0.0, 0.0])
+    if abrupt or treat:
+        acc.update(pathall_weighted=[0.0, 0.0])
     for batch in loader:
         batch = batch.to(device)
         parts = model.log_prob_parts(batch)
         logp, n = parts["flow"], parts["flow_n"]
-        for k in ("path", "abrupt"):
+        for k in ("path", "treat", "abrupt"):
             if k in parts:
                 logp, n = logp + parts[k], n + parts[f"{k}_n"]
         w = case_weights(batch, cfg.ext_weight)
@@ -107,13 +112,15 @@ def evaluate_nll_parts(model: ProFITi, examples: list[CaseExample], cfg: TrainCo
                 nk = parts[f"{k}_n"].to(w.dtype)
                 acc[k][0] += -parts[k].sum().item(); acc[k][1] += nk.sum().item()
                 acc[f"{k}_weighted"][0] += -(w * parts[k]).sum().item(); acc[f"{k}_weighted"][1] += (w * nk).sum().item()
-        if abrupt:  # 사슬 성분(사슬 + 급변 점수 예측기)의 epoch 선택 기준
-            na = parts["abrupt_n"].to(w.dtype)
-            acc["abrupt"][0] += -parts["abrupt"].sum().item(); acc["abrupt"][1] += na.sum().item()
-            wa = cfg.abrupt_weight
-            both = parts["path"] + wa * parts["abrupt"]
+        if abrupt or treat:  # 사슬 성분(상태 사슬 + 처치 사슬 + 급변 점수 예측기)의 epoch 선택 기준
+            both, nb = parts["path"].clone(), parts["path_n"].to(w.dtype).clone()
+            for k, wk in (("treat", 1.0), ("abrupt", cfg.abrupt_weight)):
+                if k in parts:
+                    nk = parts[f"{k}_n"].to(w.dtype)
+                    acc[k][0] += -parts[k].sum().item(); acc[k][1] += nk.sum().item()
+                    both, nb = both + wk * parts[k], nb + wk * nk
             acc["pathall_weighted"][0] += -(w * both).sum().item()
-            acc["pathall_weighted"][1] += (w * (parts["path_n"].to(w.dtype) + wa * na)).sum().item()
+            acc["pathall_weighted"][1] += (w * nb).sum().item()
         nf = n.to(logp.dtype)
         for k, m in (("weighted", None), ("unweighted", None), ("extubation", batch.strategy == 0), ("maintain", batch.strategy == 1)):
             if k == "weighted":
@@ -161,6 +168,9 @@ def fit(
     if getattr(model.cfg, "abrupt_cond", False):
         part_keys += ["abrupt"]
         history.update(val_nll_abrupt=[])
+    if getattr(model.cfg, "treat_chain", False):
+        part_keys += ["treat"]
+        history.update(val_nll_treat=[])
     best_val, best_epoch, best_state, stale = float("inf"), -1, None, 0
     split = bool(getattr(model, "separate_components", False))
     comp = {c: {"val": float("inf"), "epoch": -1, "state": None, "stale": 0} for c in ("path", "flow")} if split else {}
@@ -196,6 +206,8 @@ def fit(
             history[f"val_nll_{k}"].append(parts[k])
         history["epoch_seconds"].append(time.time() - t0)
         extra = f", 상태 사슬 {parts['path']:.4f}/시각, 연속 {parts['flow']:.4f}/질의" if "path" in parts else ""
+        if "treat" in parts:
+            extra += f", 처치 사슬 {parts['treat']:.4f}/시각"
         if "abrupt" in parts:
             extra += f", 급변 점수 {parts['abrupt']:.4f}/사례"
         log(f"epoch {epoch + 1:3d}  train NLL {train_nll:.4f}  val NLL {val_nll:.4f}"
