@@ -410,6 +410,9 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="ProFITi 채점")
     ap.add_argument("--run", default="profiti_base")
     ap.add_argument("--classifier", default=None, help="전략 분류기 실행 이름. 주면 기반 모델 + guidance로 채점")
+    ap.add_argument("--cfg-w", type=float, default=1.0,
+                    help="FM classifier-free guidance 세기 w(1이면 조건부 그대로). 파일 이름 _cfgw<w>")
+    ap.add_argument("--fm-steps", type=int, default=None, help="FM 생성 적분 단계 수(기본은 학습 설정)")
     ap.add_argument("--constrained", action="store_true",
                     help="--run의 p(Y|H) 모델(이산 상태 사슬)을 첫 시각 상태 제약으로 전략별 조건화해 채점(파일 이름 _constrained)")
     ap.add_argument("--proposals", type=int, default=200, help="guidance 제안 표본 수(M)")
@@ -461,6 +464,13 @@ def main(argv=None) -> int:
                                          max_history=args.max_history)
             print(f"상태 제약 조건화: 기반 {args.run}(p(Y|H)), 첫 시각 상태를 관찰된 전략으로 제한")
     model.eval()
+    if getattr(model, "is_fm", False):
+        model.cfg_w = args.cfg_w
+        if args.fm_steps:
+            model.fm_steps = args.fm_steps
+        print(f"FM 생성: 적분 {model.fm_steps}단계, classifier-free guidance w = {model.cfg_w:g}")
+    elif args.cfg_w != 1.0:
+        ap.error("--cfg-w는 FM 모델에만 쓴다.")
 
     cases, hourly, stays, obs, fio2, vent, text = load_inputs(Path(args.m1), Path(args.m2), extra.get("limit_patients"), args.seed)
     target_obs = build_target_obs(obs, fio2, vent, text)
@@ -554,6 +564,7 @@ def main(argv=None) -> int:
     bar.close()
     suffix = f"_w{args.w:g}" if sampler is not None and args.w != 1.0 and not args.constrained else ""
     suffix += "_constrained" if args.constrained else ""
+    suffix += f"_cfgw{args.cfg_w:g}" if args.cfg_w != 1.0 else ""
     suffix += "_nofilter" if args.no_filter and sampler is None else ""
     suffix += f"_pos{args.positivity_min:g}" if args.positivity_min is not None else ""
     suffix += "_grid" if args.grid else ""

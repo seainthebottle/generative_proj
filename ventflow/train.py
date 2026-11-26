@@ -137,9 +137,17 @@ def main(argv=None) -> int:
                     help="t₀ 이전 시간별 진정제·승압제 on/off를 이력 토큰으로(ventflow.data.treatments 필요)")
     ap.add_argument("--treat-chain", action="store_true",
                     help="t₀ 이후 시간별 처치를 상태 경로 뒤에 생성하는 처치 사슬(strategy_v9). --treat-inputs를 함께 켠다")
+    ap.add_argument("--generator", default="nf", choices=["nf", "fm"],
+                    help="연속 생성기: nf(ProFITi 정규화 흐름) | fm(조건부 Flow Matching, models/fm.py)")
+    ap.add_argument("--fm-layers", type=int, default=3, help="FM velocity 네트워크의 질의 self-attention 층 수")
+    ap.add_argument("--fm-steps", type=int, default=16, help="FM 생성의 중점법 적분 단계 수")
+    ap.add_argument("--cfg-drop", type=float, default=0.0,
+                    help="classifier-free guidance 학습: 흐름 쪽 전략 조건을 뺄 확률(FM 전략 조건 모델, 예 0.1)")
     ap.add_argument("--m1", default=str(PROJECT_ROOT / "data" / "m1"))
     ap.add_argument("--m2", default=str(PROJECT_ROOT / "data" / "m2"))
     args = ap.parse_args(argv)
+    if args.cfg_drop > 0 and (args.generator != "fm" or not args.strategy or not args.discrete_states):
+        ap.error("--cfg-drop은 --generator fm --strategy --discrete-states에서만 쓴다.")
     if args.treat_chain:
         args.treat_inputs = True
         if not args.discrete_states:
@@ -236,6 +244,10 @@ def main(argv=None) -> int:
         d_model=args.d_model,
         n_flow_blocks=args.flow_blocks,
         query_self_attn=args.query_self_attn,
+        generator=args.generator,
+        fm_layers=args.fm_layers,
+        fm_steps=args.fm_steps,
+        cfg_drop=args.cfg_drop,
     )
     if args.discrete_states:
         ss = fs.out_scalers["support_state"]
@@ -270,6 +282,8 @@ def main(argv=None) -> int:
         "derived_inputs": list(derived),
         "treat_inputs": bool(args.treat_inputs),
         "treat_chain": bool(args.treat_chain),
+        "generator": args.generator,
+        "cfg_drop": args.cfg_drop,
         "cases": {sp: int((cases.split == sp).sum()) for sp in ("train", "val", "test")},
         "val_sample": {"cases": len(val_examples), "extubation": int((cases.action.to_numpy()[val_pos] == 0).sum())},
         "train_epoch_ratio": ratios,

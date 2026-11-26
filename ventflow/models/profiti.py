@@ -26,6 +26,7 @@ discrete_states(models/states.py): support_state·death 질의를 흐름에서 �
 from __future__ import annotations
 
 import math
+from dataclasses import replace
 
 import torch
 import torch.nn.functional as F
@@ -33,6 +34,7 @@ from torch import nn
 
 from .batch import ForecastBatch
 from .encoder import ConditionEncoder, ProFITiConfig
+from .fm import VelocityField, cfm_loss, integrate
 from .states import (DEAD, N_HOURS, N_TX, TX_UNKNOWN, PathConditioner, StateDecoder, StatePathModel, TreatDecoder,
                      carry_alive, hour_index)
 
@@ -184,7 +186,18 @@ class ProFITi(nn.Module):
         super().__init__()
         self.cfg = cfg
         self.encoder = ConditionEncoder(cfg)
-        self.flow = ConditionalTriangularFlow(cfg)
+        gen = getattr(cfg, "generator", "nf")
+        if gen not in ("nf", "fm"):
+            raise ValueError(f"generator: {gen}")
+        # 연속 생성기. 이름은 둘 다 flow로 두어 성분(흐름) 구분·체크포인트 키 규칙을 같게 한다
+        self.flow = VelocityField(cfg) if gen == "fm" else ConditionalTriangularFlow(cfg)
+        if getattr(cfg, "cfg_drop", 0.0) > 0:
+            if gen != "fm" or cfg.n_strategies == 0:
+                raise ValueError("cfg_drop(classifier-free guidance)은 generator='fm'인 전략 조건 모델에서만 쓴다.")
+            if not (cfg.discrete_states and cfg.state_encoder):
+                raise ValueError("cfg_drop에는 전용 상태 인코더(discrete_states, state_encoder)가 필요하다.")
+        self.cfg_w = 1.0  # classifier-free guidance 세기(생성 때, FM 전용)
+        self.fm_steps = int(getattr(cfg, "fm_steps", 16))
         if cfg.discrete_states:
             if cfg.ss_var < 0 or cfg.death_var < 0:
                 raise ValueError("discrete_states에는 ss_var·death_var(출력 변수 번호)가 필요합니다.")
@@ -273,8 +286,16 @@ class ProFITi(nn.Module):
 
     # ----- 밀도 -----
     def log_prob_parts(self, batch: ForecastBatch) -> dict[str, torch.Tensor]:
-        """사례별 로그우도 성분: flow(연속 질의, 이산 사슬이 없으면 전부)와 path(상태 사슬), 각 개수."""
-        c = self.condition(batch)
+        """사례별 로그우도 성분: flow(연속 질의, 이산 사슬이 없으면 전부)와 path(상태 사슬), 각 개수.
+        FM이면 flow 자리는 CFM 손실의 −½배다(models/fm.py). 학습 중 cfg_drop이면 흐름 쪽 전략을 그 확률로 뺀다."""
+        fm = self.is_fm
+        fb, drop = batch, None
+        if fm and self.training and getattr(self.cfg, "cfg_drop", 0.0) > 0:
+            # 무조건 쪽은 전략 정보를 모두 뺀다: 전략 임베딩 + 흐름에 들어가는 상태·처치 경로(사슬 학습은 그대로)
+            drop = torch.rand(batch.batch_size, device=batch.strategy.device) < self.cfg.cfg_drop
+            fb = replace(batch, strategy=torch.where(drop, torch.full_like(batch.strategy, -1), batch.strategy))
+        unk = lambda x: x if drop is None else torch.where(drop.unsqueeze(-1), torch.full_like(x, -1), x)  # noqa: E731
+        c = self.condition(fb)
         y = torch.gather(batch.query_value, 1, c["perm"])
         fmask = self.flow_mask(c["var"], c["mask"])
         h = c["h"]
@@ -299,12 +320,26 @@ class ProFITi(nn.Module):
                 if tp.shape != (batch.batch_size, N_HOURS):
                     raise ValueError("처치 사슬 모델에는 batch.treat_path [B, 24]가 필요합니다.")
                 out["treat"], out["treat_n"] = self.treats.log_prob(mem, valid, tp, batch.treat0, path)
-                h = self._with_treat(h, c["time"], tp)
-            h = self.path_cond(h, c["time"], path, s)
-        z, logdet = self.flow(y, h, fmask)
-        out["flow"] = _masked(-0.5 * (z**2 + _LOG_2PI), fmask).sum(-1) + logdet
+                h = self._with_treat(h, c["time"], unk(tp))
+            h = self.path_cond(h, c["time"], unk(path), s)
+        if fm:
+            gen = None if self.training else torch.Generator().manual_seed(0)  # 검증 손실은 같은 τ·z로
+            out["flow"] = cfm_loss(self.flow, y, h, fmask, gen)
+        else:
+            z, logdet = self.flow(y, h, fmask)
+            out["flow"] = _masked(-0.5 * (z**2 + _LOG_2PI), fmask).sum(-1) + logdet
         out["flow_n"] = fmask.sum(-1)
         return out
+
+    @property
+    def is_fm(self) -> bool:
+        return getattr(self.cfg, "generator", "nf") == "fm"
+
+    def _decode(self, z, h, fmask, h_null=None):
+        """기저 잡음 z → 연속 질의 값. NF는 역변환, FM은 ODE 적분(h_null이면 classifier-free guidance)."""
+        if self.is_fm:
+            return integrate(self.flow, z, h, fmask, self.fm_steps, h_null, self.cfg_w)
+        return self.flow.inverse(z, h, fmask)
 
     def log_prob(self, batch: ForecastBatch, abrupt_weight: float = 1.0) -> tuple[torch.Tensor, torch.Tensor]:
         """사례별 log p(Y | H) [B]와 로그우도에 들어간 항 수 [B](흐름 질의 + 상태 사슬 시각 + 급변 점수).
@@ -344,11 +379,15 @@ class ProFITi(nn.Module):
         h = c["h"].unsqueeze(0).expand(n_samples, B, Q, d).reshape(n_samples * B, Q, d)
         mask = c["mask"].unsqueeze(0).expand(n_samples, B, Q).reshape(n_samples * B, Q)
         z = torch.randn(n_samples * B, Q, generator=generator).to(h.device, h.dtype)
+        h_null = None
+        if self.is_fm and self.cfg_w != 1.0 and self.encoder.strategy_null is not None:
+            c0 = self.condition(replace(batch, strategy=torch.full_like(batch.strategy, -1)))
+            h_null = c0["h"].unsqueeze(0).expand(n_samples, B, Q, d).reshape(n_samples * B, Q, d)
         if self.cfg.discrete_states:
             y_sorted = self._sample_with_states(batch, c, z, h, mask, n_samples, generator,
-                                                first_allowed).reshape(n_samples, B, Q)
+                                                first_allowed, h_null).reshape(n_samples, B, Q)
         else:
-            y_sorted = self.flow.inverse(z, h, mask).reshape(n_samples, B, Q)
+            y_sorted = self._decode(z, h, mask, h_null).reshape(n_samples, B, Q)
 
         perm = c["perm"].unsqueeze(0).expand(n_samples, B, Q)
         y = torch.empty_like(y_sorted).scatter_(-1, perm, y_sorted)
@@ -425,7 +464,7 @@ class ProFITi(nn.Module):
         mem, valid = self._state_memory(batch, c)
         return self.states.first_probs(mem, valid)
 
-    def _sample_with_states(self, batch, c, z, h, mask, n, generator, first_allowed=None) -> torch.Tensor:
+    def _sample_with_states(self, batch, c, z, h, mask, n, generator, first_allowed=None, h_null=None) -> torch.Tensor:
         """경로를 뽑고, 그 경로를 조건으로 연속 질의를 흐름에서 뽑은 뒤 상태 질의 자리를 채운다. [n·B, Q]"""
         s = self.draw_abrupt(batch, n, generator, cond=c) if self.cfg.abrupt_cond else None
         path = self.sample_paths(batch, n, generator, cond=c, s=s, first_allowed=first_allowed)
@@ -437,7 +476,11 @@ class ProFITi(nn.Module):
             tpath = self.sample_treats(batch, path, n, generator, cond=c)
             self.last_treat = tpath.reshape(n, B, N_HOURS)
             h = self._with_treat(h, time, tpath)
-        y = self.flow.inverse(z, self.path_cond(h, time, path, s), fmask)
+            if h_null is not None:
+                h_null = self._with_treat(h_null, time, torch.full_like(tpath, -1))
+        if h_null is not None:  # 무조건 쪽: 전략·상태·처치 경로 모두 모름(학습의 cfg_drop과 같게)
+            h_null = self.path_cond(h_null, time, torch.full_like(path, -1), s)
+        y = self._decode(z, self.path_cond(h, time, path, s), fmask, h_null)
         idx = hour_index(time)
         dead = (path.gather(1, idx) == DEAD).to(y.dtype)
         ss = carry_alive(path).gather(1, idx).to(y.dtype)
