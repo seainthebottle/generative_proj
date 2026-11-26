@@ -69,6 +69,9 @@ class ProFITiConfig:
     abrupt_film: bool = False
     # 급변 점수 예측기에 직접 넣는 t₀ 이전 구간 통계 차원(CaseAssembler.abrupt_pre, strategy_v8). 0이면 넣지 않는다.
     abrupt_pre_dim: int = 0
+    # 처치 사슬(models/states.py TreatDecoder, strategy_v9): 시간별 진정제·승압제 on/off를 상태 경로 뒤에 생성하고,
+    # 연속 흐름은 질의 시각의 처치를 조건으로 받는다. discrete_states + path_arch "decoder"가 필요하다.
+    treat_chain: bool = False
 
     def to_dict(self) -> dict:
         d = asdict(self)

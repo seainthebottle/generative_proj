@@ -41,6 +41,8 @@ class CaseExample:
     state_path: np.ndarray | None = None
     abrupt: float = float("nan")  # 급변 점수 s(features/abrupt.py). 학습 목표·조건, 생성에서는 예측기가 뽑는다. 모르면 NaN
     abrupt_pre: np.ndarray | None = None  # 급변 점수 예측기 입력: t₀ 이전 구간 통계(CaseAssembler.abrupt_pre). 없으면 None
+    treat_path: np.ndarray | None = None  # 처치 경로 [24](진정제 + 2·승압제, −1 모름). 처치 사슬의 학습 목표
+    treat0: int = -1  # t₀ 직전 1시간 창의 처치 범주(이력, −1 모름)
 
 
 @dataclass
@@ -61,6 +63,8 @@ class ForecastBatch:
     state_path: torch.Tensor = field(default_factory=lambda: torch.empty(0, 24, dtype=torch.long))  # [B, 24], -1 = 모름
     abrupt: torch.Tensor = field(default_factory=lambda: torch.empty(0))  # [B] 급변 점수, NaN = 모름
     abrupt_pre: torch.Tensor = field(default_factory=lambda: torch.empty(0, 0))  # [B, P] 예측기 입력, P = 0이면 없음
+    treat_path: torch.Tensor = field(default_factory=lambda: torch.empty(0, 24, dtype=torch.long))  # [B, 24], −1 모름
+    treat0: torch.Tensor = field(default_factory=lambda: torch.empty(0, dtype=torch.long))  # [B], −1 모름
 
     def to(self, device: torch.device | str) -> "ForecastBatch":
         return ForecastBatch(**{f.name: getattr(self, f.name).to(device) for f in fields(self)})
@@ -150,6 +154,9 @@ def collate_examples(
         state_path=torch.from_numpy(state_path),
         abrupt=torch.tensor([float(getattr(ex, "abrupt", float("nan"))) for ex in examples], dtype=torch.float32),
         abrupt_pre=_stack_pre(examples),
+        treat_path=torch.from_numpy(np.stack([np.full(24, -1) if getattr(ex, "treat_path", None) is None
+                                              else np.asarray(ex.treat_path) for ex in examples]).astype(np.int64)),
+        treat0=torch.tensor([int(getattr(ex, "treat0", -1)) for ex in examples], dtype=torch.long),
     )
 
 

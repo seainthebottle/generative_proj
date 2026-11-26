@@ -33,7 +33,8 @@ from torch import nn
 
 from .batch import ForecastBatch
 from .encoder import ConditionEncoder, ProFITiConfig
-from .states import DEAD, N_HOURS, PathConditioner, StateDecoder, StatePathModel, carry_alive, hour_index
+from .states import (DEAD, N_HOURS, N_TX, TX_UNKNOWN, PathConditioner, StateDecoder, StatePathModel, TreatDecoder,
+                     carry_alive, hour_index)
 
 _LOG_2PI = math.log(2 * math.pi)
 _SHIESH_THRESHOLD = 20.0
@@ -196,13 +197,27 @@ class ProFITi(nn.Module):
                 raise ValueError("abrupt_cond에는 path_arch='decoder'가 필요합니다.")
             if getattr(cfg, "abrupt_film", False) and not cfg.abrupt_cond:
                 raise ValueError("abrupt_film에는 abrupt_cond가 필요합니다.")
+            if getattr(cfg, "treat_chain", False):
+                if cfg.path_arch != "decoder":
+                    raise ValueError("treat_chain에는 path_arch='decoder'가 필요합니다.")
+                self.treats = TreatDecoder(cfg)
+                self.treat_cond = nn.Embedding(N_TX + 1, cfg.d_model)  # 질의 시각의 처치 → 흐름 조건(흐름 성분)
+                nn.init.zeros_(self.treat_cond.weight)
+            else:
+                self.treats = self.treat_cond = None
         else:
             self.states = self.path_cond = self.state_encoder = None
+            self.treats = self.treat_cond = None
+            if getattr(cfg, "treat_chain", False):
+                raise ValueError("treat_chain에는 discrete_states가 필요합니다.")
             if cfg.abrupt_cond:
                 raise ValueError("abrupt_cond에는 discrete_states가 필요합니다.")
         # 생성에서 급변 점수를 어디서 가져오는가: "predict"(예측 분포에서 뽑음, 기본) | "actual"(batch.abrupt, 점검용)
         self.abrupt_mode = "predict"
         self.last_abrupt: torch.Tensor | None = None  # 마지막 생성에 쓴 급변 점수 [n, B]
+        self.last_treat: torch.Tensor | None = None  # 마지막 생성의 처치 경로 [n, B, 24](처치 사슬 모델)
+        self.last_path: torch.Tensor | None = None  # 마지막 생성의 상태 경로 [n, B, 24]
+        self.fixed_treat: torch.Tensor | None = None  # [B, 24] 주면 처치를 지정해 생성(−1 자유)
 
     # ----- 성분(상태 사슬 / 흐름) -----
     @property
@@ -212,7 +227,12 @@ class ProFITi(nn.Module):
 
     @staticmethod
     def component_of(param_name: str) -> str:
-        return "path" if param_name.startswith(("states.", "state_encoder.")) else "flow"
+        return "path" if param_name.startswith(("states.", "state_encoder.", "treats.")) else "flow"
+
+    def _with_treat(self, h: torch.Tensor, time: torch.Tensor, tpath: torch.Tensor) -> torch.Tensor:
+        """흐름 조건 h에 질의 시각(⌈t⌉시)의 처치 임베딩을 더한다. tpath [N, 24](−1 모름)."""
+        t = torch.where(tpath < 0, torch.full_like(tpath, TX_UNKNOWN), tpath)
+        return h + self.treat_cond(t.gather(1, hour_index(time)))
 
     def _state_memory(self, batch: ForecastBatch | None, c: dict):
         if self.state_encoder is None:
@@ -274,6 +294,12 @@ class ProFITi(nn.Module):
                 ll = -0.5 * ((torch.nan_to_num(s) - mu) / sd) ** 2 - torch.log(sd) - 0.5 * _LOG_2PI
                 out["abrupt"], out["abrupt_n"] = torch.where(known, ll, torch.zeros_like(ll)), known.long()
             out["path"], out["path_n"] = self._path_log_prob(mem, valid, path, s)
+            if self.treats is not None:
+                tp = batch.treat_path
+                if tp.shape != (batch.batch_size, N_HOURS):
+                    raise ValueError("처치 사슬 모델에는 batch.treat_path [B, 24]가 필요합니다.")
+                out["treat"], out["treat_n"] = self.treats.log_prob(mem, valid, tp, batch.treat0, path)
+                h = self._with_treat(h, c["time"], tp)
             h = self.path_cond(h, c["time"], path, s)
         z, logdet = self.flow(y, h, fmask)
         out["flow"] = _masked(-0.5 * (z**2 + _LOG_2PI), fmask).sum(-1) + logdet
@@ -287,7 +313,7 @@ class ProFITi(nn.Module):
         급변 점수는 사례당 1항이라 사슬 24항·연속 질의 100여 항 사이에서 거의 학습되지 않는다(strategy_v8)."""
         p = self.log_prob_parts(batch)
         logp, n = p["flow"], p["flow_n"].to(p["flow"].dtype)
-        for k, wk in (("path", 1.0), ("abrupt", abrupt_weight)):
+        for k, wk in (("path", 1.0), ("treat", 1.0), ("abrupt", abrupt_weight)):
             if k in p:
                 logp, n = logp + wk * p[k], n + wk * p[f"{k}_n"].to(logp.dtype)
         return logp, n
@@ -378,6 +404,19 @@ class ProFITi(nn.Module):
         return self.states.sample(self._expand(self.states.context(mem, valid), n_samples), u)
 
     @torch.no_grad()
+    def sample_treats(self, batch: ForecastBatch, path: torch.Tensor, n_samples: int,
+                      generator: torch.Generator | None = None, cond: dict | None = None) -> torch.Tensor:
+        """상태 경로 path [n·B, 24](표본 우선)를 조건으로 처치 경로 [n·B, 24]를 뽑는다(사망 뒤 −1)."""
+        c = cond if cond is not None else self.condition(batch)
+        mem, valid = self._state_memory(batch, c)
+        B = mem.shape[0]
+        u = torch.rand(n_samples * B, N_HOURS, generator=generator).to(mem.device, mem.dtype)
+        sp = path.reshape(n_samples, B, N_HOURS).transpose(0, 1)
+        t = self.treats.sample(mem, valid, u.reshape(n_samples, B, N_HOURS).transpose(0, 1), batch.treat0, sp,
+                               self.fixed_treat)
+        return t.transpose(0, 1).reshape(n_samples * B, N_HOURS)
+
+    @torch.no_grad()
     def first_state_probs(self, batch: ForecastBatch) -> torch.Tensor:
         """첫 시각(+1h) 상태 분포 [B, 6](0..4 support_state, 5 사망). decoder 상태 사슬 전용."""
         if not isinstance(self.states, StateDecoder):
@@ -392,6 +431,12 @@ class ProFITi(nn.Module):
         path = self.sample_paths(batch, n, generator, cond=c, s=s, first_allowed=first_allowed)
         time, var = self._expand(c["time"], n), self._expand(c["var"], n)
         fmask = self.flow_mask(var, mask)
+        B = batch.batch_size
+        self.last_path = path.reshape(n, B, N_HOURS)
+        if self.treats is not None:
+            tpath = self.sample_treats(batch, path, n, generator, cond=c)
+            self.last_treat = tpath.reshape(n, B, N_HOURS)
+            h = self._with_treat(h, time, tpath)
         y = self.flow.inverse(z, self.path_cond(h, time, path, s), fmask)
         idx = hour_index(time)
         dead = (path.gather(1, idx) == DEAD).to(y.dtype)

@@ -378,7 +378,22 @@ class CaseAssembler:
             state_path=state_path(self.hourly_ss[i], self.hourly_death[i]),
             abrupt=self.abrupt_score(i),
             abrupt_pre=self.abrupt_pre(i),
+            **self.treat_target(i),
         )
+
+    def treat_target(self, i: int) -> dict:
+        """사례 i의 처치 경로 [24](진정제 + 2·승압제, 사망·관측 끝 뒤 −1)와 t₀ 직전 창의 처치. 자료가 없으면 빈 dict."""
+        c = self.cases
+        if "tx_sedation_bits" not in c:
+            return {}
+        from ventflow.data.treatments import unpack_bits
+
+        sed = unpack_bits(int(c["tx_sedation_bits"].iat[i]))
+        vas = unpack_bits(int(c["tx_vasopressor_bits"].iat[i]))
+        cls = (sed + 2 * vas).astype(np.int64)  # [25] 0…24시
+        sp = state_path(self.hourly_ss[i], self.hourly_death[i])
+        tp = np.where((sp >= 0) & (sp != 5), cls[1:25], -1)
+        return {"treat_path": tp, "treat0": int(cls[0])}
 
 
 def state_path(ss: np.ndarray, death: np.ndarray) -> np.ndarray:

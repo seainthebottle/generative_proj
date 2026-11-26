@@ -29,6 +29,9 @@ N_STATES = 6  # 0..4 support_state, 5 사망
 DEAD = 5
 UNKNOWN = 6  # 입력 전용
 START = 4  # t₀ 직전 상태
+# 처치 사슬(strategy_v9): 시간별 진정제·승압제 on/off의 결합 범주 = 진정제 + 2·승압제
+N_TX = 4  # 0 없음, 1 진정제만, 2 승압제만, 3 둘 다
+TX_UNKNOWN = 4  # 입력 전용
 
 
 def hour_index(t: torch.Tensor) -> torch.Tensor:
@@ -312,3 +315,73 @@ class StateDecoder(nn.Module):
         prev = torch.full((B, 1, 1), START, dtype=torch.long, device=memory.device)
         sb = None if s is None else s[:, :1]
         return torch.softmax(self.logits(memory, memory_valid, prev, sb)[:, 0, 0], dim=-1)
+
+
+class TreatDecoder(nn.Module):
+    """처치 사슬 p(T_h | T_<h, S, H, a): 시간별 처치 범주(진정제 + 2·승압제)를 인과 decoder로 낸다(strategy_v9).
+
+    시각 h의 입력은 시각 임베딩 + 직전 처치(h = 1이면 t₀ 직전 1시간 창의 처치, 이력) + 그 시각의 상태 S_h다.
+    상태 경로를 먼저 뽑고 그 경로를 조건으로 처치 경로를 뽑는다. 층마다 이력 memory를 다시 읽는다(StateDecoder와 같은 층).
+    사망 뒤와 관측 끝 뒤(상태 −1) 시각은 학습에서 뺀다.
+    """
+
+    def __init__(self, cfg: ProFITiConfig):
+        super().__init__()
+        d = cfg.d_model
+        self.time_enc = TimeEncoding(d, cfg.horizon_hours)
+        self.prev_emb = nn.Embedding(N_TX + 1, d)
+        self.state_emb = nn.Embedding(N_STATES + 1, d)
+        self.layers = nn.ModuleList(ChainLayer(d, cfg.n_heads, cfg.dim_ff, cfg.dropout) for _ in range(cfg.n_path_layers))
+        self.head = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, N_TX))
+        self.register_buffer("hours", torch.arange(1, N_HOURS + 1, dtype=torch.float32), persistent=False)
+        self.register_buffer("causal", torch.triu(torch.ones(N_HOURS, N_HOURS, dtype=torch.bool), 1), persistent=False)
+
+    def logits(self, memory, memory_valid, prev: torch.Tensor, cur_state: torch.Tensor) -> torch.Tensor:
+        """prev [B, n, L](0..3, 4 모름), cur_state [B, n, L](0..5, 6 모름) → [B, n, L, 4]."""
+        L = prev.shape[-1]
+        x = self.time_enc(self.hours[:L]) + self.prev_emb(prev) + self.state_emb(cur_state)
+        for layer in self.layers:
+            x = layer(x, memory, memory_valid, self.causal[:L, :L])
+        return self.head(x)
+
+    @staticmethod
+    def previous(tpath: torch.Tensor, t0: torch.Tensor) -> torch.Tensor:
+        """[..., 24] 처치 경로, t0 [...] t₀ 직전 창의 처치 → 시각별 직전 처치(모름 4)."""
+        first = torch.where(t0 < 0, torch.full_like(t0, TX_UNKNOWN), t0).unsqueeze(-1)
+        prev = torch.cat([first, tpath[..., :-1]], dim=-1)
+        return torch.where(prev < 0, torch.full_like(prev, TX_UNKNOWN), prev)
+
+    @staticmethod
+    def _state_in(spath: torch.Tensor) -> torch.Tensor:
+        return torch.where(spath < 0, torch.full_like(spath, UNKNOWN), spath)
+
+    def log_prob(self, memory, memory_valid, tpath, t0, spath) -> tuple[torch.Tensor, torch.Tensor]:
+        """tpath [B, 24](−1 모름), t0 [B], spath [B, 24] → 사례별 로그우도 [B], 항 수 [B]."""
+        prev = self.previous(tpath, t0)
+        lp = F.log_softmax(self.logits(memory, memory_valid, prev.unsqueeze(1), self._state_in(spath).unsqueeze(1))[:, 0], dim=-1)
+        ll = lp.gather(-1, tpath.clamp(min=0).unsqueeze(-1)).squeeze(-1)
+        free = (tpath >= 0) & (spath >= 0) & (spath != DEAD)
+        return torch.where(free, ll, torch.zeros_like(ll)).sum(-1), free.sum(-1)
+
+    @torch.no_grad()
+    def sample(self, memory, memory_valid, u: torch.Tensor, t0: torch.Tensor, spath: torch.Tensor,
+               fixed: torch.Tensor | None = None) -> torch.Tensor:
+        """u [B, n, 24] 균일 난수, t0 [B], spath [B, n, 24] → 처치 경로 [B, n, 24](사망 뒤 −1).
+
+        fixed [B, 24](−1 = 자유): 주면 그 시각의 처치를 그 값으로 둔다(처치를 지정한 생성, 해석은 보고서 한계 참고)."""
+        B, n, _ = u.shape
+        first = torch.where(t0 < 0, torch.full_like(t0, TX_UNKNOWN), t0)
+        prev = torch.full((B, n, N_HOURS), TX_UNKNOWN, dtype=torch.long, device=u.device)
+        prev[..., 0] = first.unsqueeze(1)
+        cur = self._state_in(spath)
+        out = torch.empty((B, n, N_HOURS), dtype=torch.long, device=u.device)
+        for h in range(N_HOURS):
+            p = torch.softmax(self.logits(memory, memory_valid, prev[..., : h + 1], cur[..., : h + 1])[..., h, :], dim=-1)
+            st = (torch.cumsum(p, -1) < u[..., h : h + 1]).sum(-1).clamp(max=N_TX - 1)
+            if fixed is not None:
+                fh = fixed[:, h].unsqueeze(1).expand_as(st)
+                st = torch.where(fh >= 0, fh, st)
+            out[..., h] = st
+            if h + 1 < N_HOURS:
+                prev[..., h + 1] = st
+        return torch.where(spath == DEAD, torch.full_like(out, -1), out)
