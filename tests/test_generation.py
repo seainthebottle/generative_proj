@@ -196,9 +196,30 @@ def test_grid_only_scoring(discrete):
         met, ev_rows, hs = score_grid_case(e, x, smp, fs)
         if hs is None:
             continue
-        assert len(ev_rows) == len(EVENTS) + 4
+        assert len(ev_rows) == len(EVENTS) + 4 + 4  # + 실제 ABG 시각 판정(_abgobs) 4개
+        by = {r["event"]: r for r in ev_rows}
+        assert by["rf_hypercapnic_abgobs"]["observed"] is by["rf_hypercapnic"]["observed"] or (
+            np.isnan(by["rf_hypercapnic_abgobs"]["observed"]) and np.isnan(by["rf_hypercapnic"]["observed"]))
         assert len(met) == len(e.query_time) and np.isfinite(met.crps).all()
         assert hs["st_pred"].shape == (24, 6) and np.allclose(hs["st_pred"].sum(1), 1)
         items.append(hs)
     assert items
     assert len(summarize_state_brier(items, min_cell=1)) > 0
+
+
+
+def test_actual_abg_hours_and_no_abg_means_no_abg_event():
+    from types import SimpleNamespace
+
+    from ventflow.evaluate import actual_abg_hours
+    from ventflow.evaluation.events import detect_events
+
+    fs = SimpleNamespace(out_codes={"hr": 0, "ph": 1, "paco2": 2, "pao2": 3})
+    ex = SimpleNamespace(query_time=np.array([0.5, 3.0, 3.2, 7.9, 30.0], np.float32), query_var=np.array([1, 2, 1, 0, 3]))
+    assert actual_abg_hours(ex, fs).tolist() == [1.0, 3.0, 4.0, 24.0]  # 7.9h는 hr, 30h는 24로 자름
+    # 격자 생성값이 고탄산성이어도 실제 ABG가 없는 사례는 ABG 기준으로 판정하지 않는다
+    t = np.repeat(np.arange(1, 25, dtype=float), 2)
+    names = np.tile(np.array(["ph", "paco2"]), 24)
+    v = np.tile(np.array([7.2, 60.0]), 24)[None, :]
+    assert np.isinf(detect_events(t, names, v, 1, np.array([]))["rf_hypercapnic"][0])
+    assert detect_events(t, names, v, 1, np.array([3.0]))["rf_hypercapnic"][0] == 3.0
