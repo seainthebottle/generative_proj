@@ -43,6 +43,12 @@ python -m ventflow.train --run strategy_v8 --strategy --discrete-states --abrupt
 - 급변 점수 예측기 진단(`ventflow.evaluation.abrupt_head`, 검증 분할 발관 301건): v6 순위 상관 0.316 [0.20, 0.41], AUROC 0.713 대 GBM 기준선 0.406, 0.730. v7 0.264, 0.657 대 0.371, 0.674. 모델 예측기가 GBM보다 순위 상관 약 0.09–0.11 낮다. 보정은 맞음(cover80 0.78–0.81). 예측 평균의 퍼짐 sd_mu 0.32–0.37, 평균 σ 0.86–0.98.
   - 판단: 손실 가중치와 t₀ 이전 구간 통계 직접 입력으로 GBM 수준까지 올릴 여지가 있다. 혼합분포 head는 보정이 맞아 뒤로 미룬다.
 
+### 급변 점수 폐기, guidance 재평가 (2026-11-26)
+
+- 급변 점수 조건(`--abrupt`)은 새 run에서 쓰지 않는다(계획서 5.2). 코드는 v6–v8 체크포인트용으로 남긴다.
+- guidance 재평가: 축소 설정(`--epochs 12`)에서 세 방식을 같은 격자 평가로 비교한다(계획서 11.4). 상태 제약 조건화(`evaluate --constrained`)를 새로 넣었다.
+  - 작은 시험(환자 300명, 1 epoch): 분류기 guidance는 발관 사례에서 제안 표본의 97%를 버렸고(ESS 2.5%, 실패 3건), 상태 제약 조건화는 버리는 표본이 없다.
+
 ## 주 지표: 격자 상태 Brier skill (`heldout_state_brier_val_grid.csv`)
 
 관측 비율 기준선 대비 skill. 높을수록 좋다. 유지 0–1h는 모든 버전이 −0.02로 같아 뺐다.

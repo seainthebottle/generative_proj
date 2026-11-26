@@ -284,16 +284,31 @@ class StateDecoder(nn.Module):
         return torch.where(free, ll, torch.zeros_like(ll)).sum(-1), free.sum(-1)
 
     @torch.no_grad()
-    def sample(self, memory, memory_valid, u: torch.Tensor, s: torch.Tensor | None = None) -> torch.Tensor:
-        """u [B, n, 24] 균일 난수, s [B, n] 급변 점수 → 경로 [B, n, 24]."""
+    def sample(self, memory, memory_valid, u: torch.Tensor, s: torch.Tensor | None = None,
+               first_allowed: torch.Tensor | None = None) -> torch.Tensor:
+        """u [B, n, 24] 균일 난수, s [B, n] 급변 점수 → 경로 [B, n, 24].
+
+        first_allowed [B, 6] bool: 주면 첫 시각(+1h) 상태를 이 집합으로 제한해 다시 정규화한다. 사슬이 자기회귀라
+        이후 시각은 그대로 이어 뽑으므로 p(S | H, S_1 ∈ 집합)에서 정확히 뽑는다(버리는 표본 없음)."""
         B, n, _ = u.shape
         prev = torch.full((B, n, N_HOURS), UNKNOWN, dtype=torch.long, device=u.device)
         prev[..., 0] = START
         path = torch.empty((B, n, N_HOURS), dtype=torch.long, device=u.device)
         for h in range(N_HOURS):
             p = torch.softmax(self.logits(memory, memory_valid, prev[..., : h + 1], s)[..., h, :], dim=-1)
+            if h == 0 and first_allowed is not None:
+                p = p * first_allowed.unsqueeze(1).to(p.dtype)
+                p = p / p.sum(-1, keepdim=True).clamp(min=1e-12)
             st = (torch.cumsum(p, -1) < u[..., h : h + 1]).sum(-1).clamp(max=N_STATES - 1)
             path[..., h] = st
             if h + 1 < N_HOURS:
                 prev[..., h + 1] = st
         return path
+
+    @torch.no_grad()
+    def first_probs(self, memory, memory_valid, s: torch.Tensor | None = None) -> torch.Tensor:
+        """첫 시각(+1h) 상태 분포 [B, 6]. 상태 제약 조건화에서 p(S_1 ∈ 집합 | H)(전략의 확률) 진단에 쓴다."""
+        B = memory.shape[0]
+        prev = torch.full((B, 1, 1), START, dtype=torch.long, device=memory.device)
+        sb = None if s is None else s[:, :1]
+        return torch.softmax(self.logits(memory, memory_valid, prev, sb)[:, 0, 0], dim=-1)

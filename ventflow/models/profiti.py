@@ -304,18 +304,23 @@ class ProFITi(nn.Module):
         batch: ForecastBatch,
         n_samples: int,
         generator: torch.Generator | None = None,
+        first_allowed: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """[n_samples, B, Q] 정규화 값. 입력 질의 순서를 따르며 padding 질의는 NaN.
 
         잡음은 CPU에서 만들어 장치로 옮기므로, 같은 seed면 장치가 달라도 같은 잡음을 쓴다.
+        first_allowed [B, 6] bool: 상태 사슬의 첫 시각 상태를 제한한다(상태 제약 조건화, guidance/sampler.py).
         """
+        if first_allowed is not None and not self.cfg.discrete_states:
+            raise ValueError("첫 상태 제약에는 이산 상태 사슬(discrete_states)이 필요합니다.")
         c = self.condition(batch)
         B, Q, d = c["h"].shape
         h = c["h"].unsqueeze(0).expand(n_samples, B, Q, d).reshape(n_samples * B, Q, d)
         mask = c["mask"].unsqueeze(0).expand(n_samples, B, Q).reshape(n_samples * B, Q)
         z = torch.randn(n_samples * B, Q, generator=generator).to(h.device, h.dtype)
         if self.cfg.discrete_states:
-            y_sorted = self._sample_with_states(batch, c, z, h, mask, n_samples, generator).reshape(n_samples, B, Q)
+            y_sorted = self._sample_with_states(batch, c, z, h, mask, n_samples, generator,
+                                                first_allowed).reshape(n_samples, B, Q)
         else:
             y_sorted = self.flow.inverse(z, h, mask).reshape(n_samples, B, Q)
 
@@ -356,7 +361,8 @@ class ProFITi(nn.Module):
         return s.reshape(-1)
 
     def sample_paths(self, batch: ForecastBatch, n_samples: int, generator: torch.Generator | None = None,
-                     cond: dict | None = None, s: torch.Tensor | None = None) -> torch.Tensor:
+                     cond: dict | None = None, s: torch.Tensor | None = None,
+                     first_allowed: torch.Tensor | None = None) -> torch.Tensor:
         """상태 경로만 [n_samples·B, 24](표본 우선 순서). 0..4 support_state, 5 사망. s: 급변 점수 [n·B]."""
         c = cond if cond is not None else self.condition(batch)
         mem, valid = self._state_memory(batch, c)
@@ -364,14 +370,26 @@ class ProFITi(nn.Module):
         u = torch.rand(n_samples * B, N_HOURS, generator=generator).to(mem.device, mem.dtype)
         if isinstance(self.states, StateDecoder):
             sb = None if s is None else s.reshape(n_samples, B).transpose(0, 1)  # [B, n]
-            p = self.states.sample(mem, valid, u.reshape(n_samples, B, N_HOURS).transpose(0, 1), sb)  # [B, n, 24]
+            p = self.states.sample(mem, valid, u.reshape(n_samples, B, N_HOURS).transpose(0, 1), sb,
+                                   first_allowed)  # [B, n, 24]
             return p.transpose(0, 1).reshape(n_samples * B, N_HOURS)
+        if first_allowed is not None:
+            raise ValueError("첫 상태 제약(first_allowed)에는 path_arch='decoder' 상태 사슬이 필요합니다.")
         return self.states.sample(self._expand(self.states.context(mem, valid), n_samples), u)
 
-    def _sample_with_states(self, batch, c, z, h, mask, n, generator) -> torch.Tensor:
+    @torch.no_grad()
+    def first_state_probs(self, batch: ForecastBatch) -> torch.Tensor:
+        """첫 시각(+1h) 상태 분포 [B, 6](0..4 support_state, 5 사망). decoder 상태 사슬 전용."""
+        if not isinstance(self.states, StateDecoder):
+            raise ValueError("path_arch='decoder' 상태 사슬이 필요합니다.")
+        c = self.condition(batch) if self.state_encoder is None else None
+        mem, valid = self._state_memory(batch, c)
+        return self.states.first_probs(mem, valid)
+
+    def _sample_with_states(self, batch, c, z, h, mask, n, generator, first_allowed=None) -> torch.Tensor:
         """경로를 뽑고, 그 경로를 조건으로 연속 질의를 흐름에서 뽑은 뒤 상태 질의 자리를 채운다. [n·B, Q]"""
         s = self.draw_abrupt(batch, n, generator, cond=c) if self.cfg.abrupt_cond else None
-        path = self.sample_paths(batch, n, generator, cond=c, s=s)
+        path = self.sample_paths(batch, n, generator, cond=c, s=s, first_allowed=first_allowed)
         time, var = self._expand(c["time"], n), self._expand(c["var"], n)
         fmask = self.flow_mask(var, mask)
         y = self.flow.inverse(z, self.path_cond(h, time, path, s), fmask)

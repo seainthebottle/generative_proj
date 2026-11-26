@@ -410,6 +410,8 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="ProFITi 채점")
     ap.add_argument("--run", default="profiti_base")
     ap.add_argument("--classifier", default=None, help="전략 분류기 실행 이름. 주면 기반 모델 + guidance로 채점")
+    ap.add_argument("--constrained", action="store_true",
+                    help="--run의 p(Y|H) 모델(이산 상태 사슬)을 첫 시각 상태 제약으로 전략별 조건화해 채점(파일 이름 _constrained)")
     ap.add_argument("--proposals", type=int, default=200, help="guidance 제안 표본 수(M)")
     ap.add_argument("--w", type=float, default=1.0, help="guidance 강도. 1이 Bayes 규칙(평가 기본값)")
     ap.add_argument("--no-filter", action="store_true", help="전략 조건 모델의 정합성 필터를 끈다(버린 비율은 그대로 기록)")
@@ -452,6 +454,12 @@ def main(argv=None) -> int:
         run = PROJECT_ROOT / "outputs" / args.run
         model, extra = load_checkpoint(run / "model.pt", device)
         fs = FeatureSpace.from_dict(extra["feature_space"])
+        if args.constrained:
+            from ventflow.guidance.sampler import ConstrainedSampler
+
+            sampler = ConstrainedSampler(model, fs, device, n_out=args.samples, batch_size=args.batch_size,
+                                         max_history=args.max_history)
+            print(f"상태 제약 조건화: 기반 {args.run}(p(Y|H)), 첫 시각 상태를 관찰된 전략으로 제한")
     model.eval()
 
     cases, hourly, stays, obs, fio2, vent, text = load_inputs(Path(args.m1), Path(args.m2), extra.get("limit_patients"), args.seed)
@@ -522,7 +530,10 @@ def main(argv=None) -> int:
         else:  # 전략 조건 모델은 관찰된 전략으로 생성 + 정합성 필터. p(Y|H)는 그대로
             strategies = [ex.strategy for ex in chunk] if cond.conditional else None
             per_ex, d = cond.sample(chunk, strategies, args.samples, seed=args.seed + s)
-        diags += [dict(x, case=int(pos[s + b]), observed=int(ex.strategy), p_extubation_given_H=float(p_ext[s + b]),
+        # p(발관|H): positivity 분류기(--propensity)가 있으면 그 값, 없으면 표집기가 낸 값(guidance·상태 제약)
+        diags += [dict(x, case=int(pos[s + b]), observed=int(ex.strategy),
+                       p_extubation_given_H=float(p_ext[s + b]) if np.isfinite(p_ext[s + b])
+                       else float(x.get("p_extubation_given_H", np.nan)),
                        in_scope=bool(in_scope[s + b])) for b, (x, ex) in enumerate(zip(d, orig))]
         for b, ex in enumerate(orig):
             if not in_scope[s + b]:
@@ -541,7 +552,8 @@ def main(argv=None) -> int:
                 hourly_items.append(hs)
         bar.update(len(orig))  # 이 묶음의 생성·채점이 끝난 뒤
     bar.close()
-    suffix = f"_w{args.w:g}" if sampler is not None and args.w != 1.0 else ""
+    suffix = f"_w{args.w:g}" if sampler is not None and args.w != 1.0 and not args.constrained else ""
+    suffix += "_constrained" if args.constrained else ""
     suffix += "_nofilter" if args.no_filter and sampler is None else ""
     suffix += f"_pos{args.positivity_min:g}" if args.positivity_min is not None else ""
     suffix += "_grid" if args.grid else ""
