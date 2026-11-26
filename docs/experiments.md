@@ -58,14 +58,31 @@ python -m ventflow.evaluate --run q_fm --grid --batch-size 8 --samples 50 --max-
 
 FM 평가의 진행 속도가 너무 느리면 `--fm-steps`·`--samples`를 줄인다.
 
-## 4단계. 최종 모델 (11/29, 시간이 되면)
+## 4단계. 최종 모델 (전체 크기, 결정 2026-11-26: 안 A = FM 최종)
 
-1–3단계 결과로 고른 구성(생성기, 처치 사슬, guidance 형식)을 전체 크기(`--epochs 80`)로 다시 학습하고 같은 평가를 한다. 명령은 결과를 본 뒤 정한다.
+1–3단계 결과(처치 사슬은 넣음, NF가 축소 설정에서 약 2% 나음, CFG w = 2는 나쁨)로 FM + 처치 사슬 + CFG를 최종으로 하고,
+같은 크기의 NF를 함께 학습해 전체 크기 기준 NF 대 FM을 비교한다.
+
+```powershell
+python -m ventflow.train --run strategy_v10 --strategy --discrete-states --derived-inputs all --treat-chain --generator fm --cfg-drop 0.1 --epochs 80
+python -m ventflow.train --run strategy_v9 --strategy --discrete-states --derived-inputs all --treat-chain --epochs 80
+python -m ventflow.evaluate --run strategy_v9 --grid --batch-size 8 --samples 100
+python -m ventflow.evaluate --run strategy_v10 --grid --batch-size 8 --samples 100 --fm-steps 16
+python -m ventflow.evaluate --run strategy_v9 --grid --batch-size 8 --samples 50 --max-maintain 1000
+python -m ventflow.evaluate --run strategy_v10 --grid --batch-size 8 --samples 50 --max-maintain 1000 --fm-steps 16
+python -m ventflow.evaluate --run strategy_v10 --grid --batch-size 8 --samples 50 --max-maintain 1000 --fm-steps 16 --cfg-w 1.5
+```
+
+| 결과 | 내용 |
+|---|---|
+| `strategy_v9/*_val_grid.csv`, `strategy_v10/*_val_grid.csv` | 전체 검증 분할: NF 대 FM |
+| `*_val_mm1000_grid.csv` | 빠른 표본: CFG 세기 비교의 기준 |
+| `strategy_v10/*_val_cfgw1.5_mm1000_grid.csv` | FM + CFG w = 1.5 |
 
 ## 5단계. 화면 생성
 
 ```powershell
-python -m ventflow.review.export --runs <최종 모델> q_strat
+python -m ventflow.review.export --runs strategy_v10 strategy_v9
 ```
 
 결과 요약 화면 명령은 구현 뒤 추가한다.
