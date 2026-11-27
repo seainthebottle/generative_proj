@@ -47,3 +47,43 @@ def test_summarize_state_brier_skill_and_patient_average():
     assert set(sb.band) == {"0-1h", "0-6h", "6-12h", "12-24h"}
     assert (sb.brier == 0).all() and (sb.brier_base > 0).all() and (sb.skill == 1).all()
     assert (sb.patients == 15).all()
+
+
+def test_residual_locf_crps_matches_bruteforce_and_beats_point_locf():
+    from ventflow.evaluation.forecast import ResidualLOCF, crps_samples
+
+    rng = np.random.default_rng(1)
+    n = 6000
+    names = np.array(["hr"] * n)
+    last = rng.normal(80, 10, n)
+    gap = rng.uniform(0, 30, n)
+    y = last + rng.normal(0, 1 + gap / 5, n)  # 경과 시간이 길수록 잔차가 넓다
+    lvr = ResidualLOCF.fit(names, y, last, gap)
+    c = lvr.crps(names, y, last, gap)
+    b = ResidualLOCF.gap_bin(gap[:5])
+    ref = [crps_samples((last[i] + lvr.quantiles[("hr", int(b[i]))])[:, None], y[i : i + 1])[0] for i in range(5)]
+    assert np.allclose(c[:5], ref)
+    assert c.mean() < np.abs(y - last).mean()  # 분포를 내면 점 LOCF(MAE)보다 CRPS가 작다
+    assert np.isnan(lvr.crps(names[:2], y[:2], np.array([np.nan, 80.0]), gap[:2])[0])
+
+
+def test_summarize_bootstrap_interval_and_geomean():
+    import pandas as pd
+
+    from ventflow.evaluation.forecast import summarize
+
+    rng = np.random.default_rng(2)
+    rows = []
+    for v in ("hr", "map", "death"):
+        for s in range(60):
+            t = rng.uniform(0.01, 24, 20)
+            lv = rng.uniform(1, 2, 20)
+            rows.append(pd.DataFrame({"subject_id": s, "var": v, "time": t, "lv_abs_err": lv, "crps": 0.5 * lv,
+                                      "lvr_crps": 0.8 * lv, **{k: 0.0 for k in ("abs_err", "bias", "bias_mean", "below_med",
+                                      "covered", "below_q10", "above_q90", "exact", "within1", "lv_exact")}}))
+    table, geo = summarize(pd.concat(rows), n_boot=200, seed=0)
+    hr = table[(table["var"] == "hr") & (table.band == "12-24h")].iloc[0]
+    assert hr.crps_vs_lv == 0.5 and hr.crps_vs_lv_lo == 0.5 and hr.crps_vs_lv_hi == 0.5
+    assert hr.crps_vs_lvr == 0.625
+    g = geo[(geo.baseline == "crps_vs_lv") & (geo.band == "all")].iloc[0]
+    assert g.geomean == 0.5 and g.vars == 2  # death는 연속 생리값 기하평균에서 빠진다

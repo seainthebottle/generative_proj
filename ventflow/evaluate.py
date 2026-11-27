@@ -50,7 +50,7 @@ from ventflow.evaluation.events import (
 N_STATES = 5
 N_STATES6 = 6  # 0..4 support_state, 5 사망
 STATE_BANDS = [("0-1h", 0, 1), ("0-6h", 0, 6), ("6-12h", 6, 12), ("12-24h", 12, 24)]  # 시각 h ∈ (lo, hi]
-from ventflow.evaluation.forecast import query_metrics, summarize
+from ventflow.evaluation.forecast import GAP_EDGES, ResidualLOCF, query_metrics, summarize
 from ventflow.guidance.grid import ensure_queries
 from ventflow.features.dataset import CaseAssembler, FeatureSpace, build_target_obs, sample_cases
 from ventflow.models.training import load_checkpoint
@@ -88,13 +88,20 @@ def _observed(ex, fs):
     """실제 관측(원래 단위)과 anchor(마지막 값)."""
     names = np.array(fs.out_vars)
     q = len(ex.query_time)
-    raw_y, last = np.empty(q), np.full(q, np.nan)
+    raw_y, last, gap = np.empty(q), np.full(q, np.nan), np.full(q, np.nan)
+    t = ex.query_time.astype(float)
     for code in np.unique(ex.query_var):
         m = ex.query_var == code
         raw_y[m] = fs.to_raw(names[code], ex.query_value[m])
         if ex.anchor[code, 2] > 0:
             last[m] = fs.to_raw(names[code], np.array([ex.anchor[code, 0]]))[0]
-    return {"t": ex.query_time.astype(float), "names": names[ex.query_var], "raw": raw_y, "last": last}
+            gap[m] = t[m] + np.expm1(float(ex.anchor[code, 1]))  # 마지막 관측 → 질의 시각(h)
+    return {"t": t, "names": names[ex.query_var], "raw": raw_y, "last": last, "gap": gap}
+
+
+def _lvr(o: dict, lvr) -> np.ndarray | None:
+    """확률적 LOCF 기준선의 질의별 CRPS(기준선이 없으면 None)."""
+    return None if lvr is None else lvr.crps(o["names"], o["raw"], o["last"], o["gap"])
 
 
 def _events_states(ex, g: dict, o: dict, abg_times=None) -> tuple[list[dict], dict]:
@@ -129,7 +136,7 @@ def _events_states(ex, g: dict, o: dict, abg_times=None) -> tuple[list[dict], di
     return ev_rows, hs
 
 
-def score_case(ex, ext, samples: np.ndarray, fs) -> tuple[pd.DataFrame | None, list[dict], dict | None]:
+def score_case(ex, ext, samples: np.ndarray, fs, lvr=None) -> tuple[pd.DataFrame | None, list[dict], dict | None]:
     """사례 하나의 1차 지표(원래 질의), event 행, 시간별 상태(예측 대 관측).
 
     ex: 원래 사례(실제 관측), ext: 생성에 쓴 사례(ex의 질의 뒤에 support_state·death 격자를 더한 것),
@@ -141,9 +148,9 @@ def score_case(ex, ext, samples: np.ndarray, fs) -> tuple[pd.DataFrame | None, l
     o = _observed(ex, fs)
     q = len(ex.query_time)
     ev_rows, hs = _events_states(ex, g, o)
-    met = query_metrics(g["keep"][:, :q], o["raw"], o["last"])
+    met = query_metrics(g["keep"][:, :q], o["raw"], o["last"], _lvr(o, lvr))
     met_df = pd.DataFrame({"subject_id": ex.group_id, "action": ex.strategy, "var": o["names"],
-                           "time": ex.query_time, **met})
+                           "time": ex.query_time, "gap": o["gap"], **met})
     return met_df, ev_rows, hs
 
 
@@ -296,7 +303,7 @@ def actual_abg_hours(ex, fs) -> np.ndarray:
     return np.unique(np.clip(np.ceil(t - 1e-6), 1, HOURS))
 
 
-def score_grid_case(ex, grid, samples: np.ndarray, fs, abg_every: float | None = 6.0, abrupt_info=None
+def score_grid_case(ex, grid, samples: np.ndarray, fs, abg_every: float | None = 6.0, abrupt_info=None, lvr=None
                     ) -> tuple[pd.DataFrame | None, list[dict], dict | None]:
     """격자 전용 채점: grid_example(ex)로 생성한 표본으로 채점한다.
 
@@ -318,9 +325,9 @@ def score_grid_case(ex, grid, samples: np.ndarray, fs, abg_every: float | None =
         gt = ev_alt[e]
         ev_rows.append({"subject_id": ex.group_id, "action": ex.strategy, "event": e + ABGOBS,
                         "p": float(np.mean(gt <= HOURS)) if not np.isnan(gt).all() else np.nan, "observed": obs_of[e]})
-    met = query_metrics(g["keep"][:, grid_index(ex, len(fs.out_vars))], o["raw"], o["last"])
+    met = query_metrics(g["keep"][:, grid_index(ex, len(fs.out_vars))], o["raw"], o["last"], _lvr(o, lvr))
     met_df = pd.DataFrame({"subject_id": ex.group_id, "action": ex.strategy, "var": o["names"],
-                           "time": ex.query_time, **met})
+                           "time": ex.query_time, "gap": o["gap"], **met})
     if abrupt_info is not None:  # (기준, 이전 값 [V, 2], 실제 s[, 실제 특성 [2V]])
         feat = abrupt_info[3] if len(abrupt_info) > 3 else None
         hs["abrupt"] = abrupt_compare(g, ex.strategy, abrupt_info[1], abrupt_info[2], abrupt_info[0], feat, o)
@@ -432,6 +439,10 @@ def main(argv=None) -> int:
     ap.add_argument("--grid", action="store_true",
                     help="격자 전용 채점: 실제 질의 없이 1시간 격자로 생성해 event·상태만 채점(파일 이름 _grid)")
     ap.add_argument("--split", default="val", choices=["val", "test"])
+    ap.add_argument("--n-boot", type=int, default=1000,
+                    help="CRPS/기준선 비율의 환자 단위 bootstrap 횟수(0이면 구간을 내지 않음)")
+    ap.add_argument("--lvr-cases", type=int, default=20000,
+                    help="확률적 LOCF 기준선(잔차 분포)을 맞출 학습 분할 사례 수(0이면 기준선을 만들지 않음)")
     ap.add_argument("--samples", type=int, default=100)
     ap.add_argument("--batch-size", type=int, default=16)
     ap.add_argument("--k", type=int, default=4)
@@ -493,6 +504,8 @@ def main(argv=None) -> int:
         keep = np.random.default_rng(args.seed + 3).choice(len(mnt), size=min(args.max_maintain, len(mnt)), replace=False)
         pos = np.sort(np.r_[pos[act == 0], mnt[keep]])
         print(f"빠른 비교: 발관 {int((act == 0).sum())}개 + 유지 {len(keep)}개(--max-maintain)")
+    from tqdm import tqdm
+
     abrupt_ref = None
     if args.grid:  # 급변 점수 비례도: 모델의 기준을 쓰고, 없으면 학습 분할에서 같은 규칙으로 맞춘다
         from ventflow.features.abrupt import AbruptReference
@@ -510,6 +523,17 @@ def main(argv=None) -> int:
         print("주의: 실제 급변 점수로 생성합니다(구조 점검용, 예측 성능 아님)")
     examples = [asm.example(i, rng=None) for i in pos]
     names = np.array(fs.out_vars)
+    lvr = None
+    if args.lvr_cases > 0:  # 확률적 LOCF: 학습 분할의 y − 마지막 값을 변수 × 경과 시간 구간별로 모은다
+        tr = sample_cases(cases, "train", args.k, np.random.default_rng(args.seed + 11))
+        tr = np.sort(np.random.default_rng(args.seed + 12).choice(tr, size=min(args.lvr_cases, len(tr)), replace=False))
+        parts_o = [_observed(asm.example(i, rng=None), fs) for i in tqdm(tr, desc="확률적 LOCF 기준선(학습 분할)", unit="사례")]
+        cat = lambda k: np.concatenate([o[k] for o in parts_o])  # noqa: E731
+        lvr = ResidualLOCF.fit(cat("names"), cat("raw"), cat("last"), cat("gap"))
+        (run / "baseline_locf_residual.json").write_text(json.dumps(
+            {"cases": len(tr), "gap_edges_h": [float(x) for x in GAP_EDGES],
+             "quantiles": lvr.to_dict()}), encoding="utf-8")
+        print(f"확률적 LOCF 기준선: 학습 분할 사례 {len(tr):,}개의 잔차 분포(변수 × 경과 시간 구간)")
     print(f"{args.split} 사례 {len(examples):,}, 장치 {device}")
 
     # positivity: 사례별 p(발관 | H)와 대상 범위
@@ -542,7 +566,6 @@ def main(argv=None) -> int:
     # event 판정·사후 제약용 support_state·death 1시간 격자(이미 있는 질의는 그대로 쓴다)
     evt_pairs = [(float(h), fs.out_codes[v]) for h in range(1, HOURS + 1) for v in ("support_state", "death")]
     rows, diags, event_rows, hourly_items = [], [], [], []
-    from tqdm import tqdm
 
     bar = tqdm(total=len(examples), desc="생성·채점" + (" (격자)" if args.grid else ""), unit="사례")
     for s in range(0, len(examples), args.batch_size):
@@ -568,9 +591,9 @@ def main(argv=None) -> int:
                 p_i = int(pos[s + b])
                 pre_i, feat_i = asm.abrupt_parts(p_i, abrupt_ref.hours, abrupt_ref.vars)
                 info = (abrupt_ref, pre_i, asm.abrupt_score(p_i), feat_i)
-                met_df, ev_rows, hs = score_grid_case(ex, chunk[b], per_ex[b], fs, args.abg_every or None, info)
+                met_df, ev_rows, hs = score_grid_case(ex, chunk[b], per_ex[b], fs, args.abg_every or None, info, lvr)
             else:
-                met_df, ev_rows, hs = score_case(ex, chunk[b], per_ex[b], fs)
+                met_df, ev_rows, hs = score_case(ex, chunk[b], per_ex[b], fs, lvr)
             if hs is not None:  # 표본이 하나도 없으면 실패 사례(진단에 기록)
                 if met_df is not None:
                     rows.append(met_df)
@@ -603,12 +626,21 @@ def main(argv=None) -> int:
         print("  실제 ABG(pH) 측정 수 / 24h (관찰된 전략별):")
         print(q.round(2).to_string())
     df = pd.concat(rows, ignore_index=True)
+    # 질의별 원자료: 구간·층화 분석을 다시 생성하지 않고 할 수 있게 남긴다
+    df[["subject_id", "action", "var", "time", "gap", "crps", "lv_abs_err", "lvr_crps", "covered", "bias"]].to_csv(
+        run / f"heldout_queries_{args.split}{suffix}.csv.gz", index=False)
     # 관찰된 전략별(7장: 실제 관측된 전략에서 채점)과 전체
-    parts = [summarize(df).assign(action="all")]
-    for a, name in ((0, "extubation"), (1, "maintain")):
-        parts.append(summarize(df[df.action == a]).assign(action=name))
+    parts, geos = [], []
+    for name, sub in (("all", df), ("extubation", df[df.action == 0]), ("maintain", df[df.action == 1])):
+        out = summarize(sub, n_boot=args.n_boot, seed=args.seed)
+        t_, g_ = out if isinstance(out, tuple) else (out, pd.DataFrame())
+        parts.append(t_.assign(action=name))
+        geos.append(g_.assign(action=name))
     table = pd.concat(parts, ignore_index=True)
     table.to_csv(run / f"heldout_forecast_{args.split}{suffix}.csv", index=False)
+    geo = pd.concat(geos, ignore_index=True)
+    if len(geo):
+        geo.to_csv(run / f"heldout_forecast_geomean_{args.split}{suffix}.csv", index=False)
     if args.grid:
         rows_ab = [dict(h["abrupt"], action=h["action"], subject_id=h["subject_id"]) for h in hourly_items if "abrupt" in h]
         ab = summarize_abrupt(rows_ab)
@@ -690,6 +722,13 @@ def main(argv=None) -> int:
         piv = table.pivot_table(index="var", columns=["action", "band"], values="crps_vs_lv", aggfunc="first")
         print("CRPS / 마지막 값 유지 MAE (1보다 작으면 기준선보다 좋음)")
         print(piv.round(3).to_string())
+        if table.get("crps_vs_lvr") is not None and table.crps_vs_lvr.notna().any():
+            piv2 = table.pivot_table(index="var", columns=["action", "band"], values="crps_vs_lvr", aggfunc="first")
+            print("CRPS / 확률적 LOCF(마지막 값 + 경과 시간별 잔차 분포) CRPS")
+            print(piv2.round(3).to_string())
+        if len(geo):
+            print(f"연속 생리값 기하평균(환자 단위 bootstrap {args.n_boot}회 95% 구간)")
+            print(geo.to_string(index=False))
     print(f"저장: {run} (파일 이름 접미사 '{args.split}{suffix}')")
     return 0
 
