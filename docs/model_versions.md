@@ -168,3 +168,39 @@ v5부터 질의 수 구성이 같아 전체 NLL 비교가 가능하다(v3·v4와
 - **v7 원인 분리:** 현재 코드에서 `--abrupt --no-abrupt-film`(= v6 구조 + RR)로 학습해 v6·v7과 비교한다.
 - **seed 반복:** v6·v7을 seed 2–3개 더 돌려 차이가 잡음인지 확인한다.
 - **고탄산성 과대 예측:** 모든 버전 공통. PaCO₂ 생성 분포나 ABG 판정 간격(`--abg-every`) 점검.
+
+---
+
+## 실험 브랜치 기록 (`exp-extubation-sofa-abrupt`, 2026-11-27)
+
+### 추가 입력 및 구조 변경 요약
+1. **발관 전 맥락 추출 (`ventflow.data.sofa`, `--sofa-inputs`):**
+   - `mimiciv_derived.sofa`의 6개 subscore(`sofa_resp`, `sofa_coag`, `sofa_liver`, `sofa_cv`, `sofa_cns`, `sofa_renal`) 변화점 이력 토큰 + $t_0$ 스냅샷(`available_time = endtime + 1h` 누출 차단), 총점(`sofa_total`), 24시간 변화량(`sofa_delta_24h`), 48시간 최고점(`sofa_max_48h`).
+   - 중환자실 입실 기간(`icu_elapsed_log1p_h`), 삽관 지속 시간(`intub_elapsed_log1p_h`, `storetime <= t0` 삽관 시술 시각 우선), 입실 내 누적 침습환기 시간(`cum_imv_log1p_h`), 입실 후 삽관 지연(`pre_intub_icu_log1p_h`), 삽관·판단 시각대(`sin/cos`).
+2. **분포형 연속 급변·악화 분류기 (`ventflow.guidance.abrupt_classifier`, `--abrupt-clf`):**
+   - 연속 급변 점수 $s \in [-3, 3]$의 다중 분위수 문턱 누적 분류기 + 발관 악화(`reintub`, `rescue`, `death24`) 분류기 학습(학습 분할 환자 단위 5-fold OOF 조건화 + 생성 시 계층화 역CDF 연속 점수 표집).
+   - 사후 Classifier Guidance 재표집(`evaluate --abrupt-guidance`)도 함께 지원.
+3. **발관 예측 보강 (`--ext-boost`):**
+   - 질의별 직전 `anchor`·전략 직접 주입(`query_anchor_cond`), `StateDecoder` 전략별 전용 출력 head 분리(`head_ext` / `head`) + 분류기 악화 위험 잔차 연결(`clf_skip`), 변수·anchor·전략 결합 `VarAbruptFiLM`, 발관 손실 가중(`ext_weight=5.0`).
+
+### 검증 분할 실험 수치
+
+1. **분류기 단독 평가 (`exp_abrupt_clf`, 발관 사례):**
+   - 급변 점수 탐지: **Spearman `0.453` [0.346, 0.541]**, 상위 20% **AUROC `0.756`**, 상위 10% **AUROC `0.784`** (맥락 제외 시 `0.444` / `0.744` / `0.778`, 기존 `v8` `0.378` / `0.739`).
+   - 발관 악화 예측: `reintub` **AUROC `0.592`** (맥락 제외 `0.559`, 예측률 `0.1214` 대 관측 `0.1151`), `rescue` **AUROC `0.620`** (맥락 제외 `0.600`), 24h 사망 Brier skill **`0.5830`** (맥락 제외 `0.5552`).
+
+2. **축소 학습(`q_exp_v1`, 12 epoch, 커밋 `3ddad76`) 격자 평가 비교 (`q_tx` 12 ep 및 `strategy_v9` 49 ep 대비):**
+   - **발관 event 예측률 (실제 관측):**
+     - `reintubation` (관측 `0.1055`): `strategy_v9` `0.0366` / `q_tx` `0.0720` → **`q_exp_v1` `0.1007`**
+     - `rescue_ventilation` (관측 `0.1171`): `strategy_v9` `0.0586` / `q_tx` `0.0817` → **`q_exp_v1` `0.1112`**
+     - `death` (관측 `0.0177`): `q_tx` `0.0282`(Brier `0.0060`) → **`q_exp_v1` `0.0183`(Brier `0.0050`)**
+   - **상태 Brier skill:** 발관 `0–1h / 0–6h` `q_tx` `−0.048 / +0.012` → **`q_exp_v1` `+0.061 / +0.045`**; 유지 `0–6h / 6–12h / 12–24h` `q_tx` `0.089 / 0.136 / 0.156` → **`0.121 / 0.162 / 0.163`**.
+   - **급변 생성 비례도 (발관):** **Spearman `0.509`**, **slope `0.238`**, 급변 꼬리 생성률 `0.110`(관측 `0.123`, `q_tx` `0.087`). 실제 $s$ 대입(`--abrupt-actual`) 시 Spearman `0.860`, slope `0.602`, 꼬리 구분 AUROC `0.973`.
+
+```powershell
+python -m ventflow.data.sofa
+python -m ventflow.guidance.abrupt_classifier --run exp_abrupt_clf --ablate-context
+python -m ventflow.train --run q_exp_v1 --strategy --discrete-states --derived-inputs all --treat-chain --sofa-inputs --ext-boost --abrupt-clf --epochs 12
+python -m ventflow.evaluate --run q_exp_v1 --grid --batch-size 8 --samples 100
+```
+
