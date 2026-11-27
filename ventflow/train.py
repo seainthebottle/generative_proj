@@ -207,8 +207,10 @@ def main(argv=None) -> int:
     print(f"장치: {device}")
 
     t = time.time()
-    print("자료 적재 중…", flush=True)
+    log_step = lambda msg: print(f"[{time.time() - t:5.1f}s] {msg}", flush=True)  # noqa: E731
+    log_step("1/4 원자료(cases, obs, 처치, SOFA·삽관 맥락) 적재 중…")
     cases, hourly, stays, obs, fio2, vent, text = load_inputs(Path(args.m1), Path(args.m2), args.limit_patients, args.seed)
+    log_step("2/4 목표 변수(build_target_obs) 조립 중…")
     target_obs = build_target_obs(obs, fio2, vent, text)
     if args.treat_inputs:
         if not obs["var"].isin(TREAT_VARS).any():
@@ -229,6 +231,7 @@ def main(argv=None) -> int:
         obs = pd.concat([obs, d_obs], ignore_index=True)
         print("유도 지표 관측: " + ", ".join(f"{v} {n:,}" for v, n in d_obs["var"].value_counts().items()))
     train_stays = set(cases.loc[cases.split == "train", "stay_id"].tolist())
+    log_step("3/4 특성 공간 정규화 및 CaseAssembler 인덱스 구성 중…")
     fs = fit_feature_space(obs, target_obs, hourly, cases, stays, train_stays, use_pre_context=args.sofa_inputs)
     asm = CaseAssembler(fs, obs, target_obs, hourly, cases, stays)
     asm.state_queries = not args.discrete_states  # 이산 사슬은 state_path로 배우므로 상태 질의가 필요 없다
@@ -252,6 +255,7 @@ def main(argv=None) -> int:
             from ventflow.guidance.abrupt_classifier import AbruptClassifierSuite, evaluate_suite
 
             t_clf = time.time()
+            log_step("4/4 분포형 급변·악화 분류기 적합 시작…")
             clf_pos = sample_cases(cases, "train", args.abrupt_clf_k, np.random.default_rng(args.seed + 11))
             suite = AbruptClassifierSuite.fit(
                 asm, clf_pos, n_folds=5, n_seeds=3, seed=args.seed, include_context=("sofa_total" in cases.columns)

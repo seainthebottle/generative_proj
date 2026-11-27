@@ -484,9 +484,13 @@ def main(argv=None) -> int:
         print(f"NF classifier-free guidance: w = {args.cfg_w:g}, 제안 표본 {sampler.n_proposals}개를 "
               f"밀도 비^(w−1)로 재표집해 {args.samples}개")
 
+    import time as _time
+    _t_eval0 = _time.time()
+    print(f"[  0.0s] 원자료 적재 및 CaseAssembler 구성 중…", flush=True)
     cases, hourly, stays, obs, fio2, vent, text = load_inputs(Path(args.m1), Path(args.m2), extra.get("limit_patients"), args.seed)
     target_obs = build_target_obs(obs, fio2, vent, text)
     asm = CaseAssembler(fs, obs, target_obs, hourly, cases, stays)
+    print(f"[{_time.time() - _t_eval0:5.1f}s] 자료 적재 완료.", flush=True)
     if args.abrupt_guidance:
         import pickle
         from ventflow.features.abrupt import AbruptReference
@@ -528,7 +532,8 @@ def main(argv=None) -> int:
             ap.error("--abrupt-actual은 급변 조건 모델(--abrupt로 학습)에만 쓴다.")
         model.abrupt_mode = "actual"
         print("주의: 실제 급변 점수로 생성합니다(구조 점검용, 예측 성능 아님)")
-    examples = [asm.example(i, rng=None) for i in pos]
+    from tqdm import tqdm as _tqdm_asm
+    examples = [asm.example(i, rng=None) for i in _tqdm_asm(pos, desc="평가 사례 조립", unit="사례")]
     names = np.array(fs.out_vars)
     print(f"{args.split} 사례 {len(examples):,}, 장치 {device}")
 
