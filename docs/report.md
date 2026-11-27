@@ -30,24 +30,21 @@ Observational data만으로 이런 counterfactual 비교를 시도하는 고전�
 
 ## 2. 이론
 
+이 절에서는 각 방법의 핵심만 소개하고, 수식과 세부 설명은 [보충 자료](appendix_theory.md)에 정리했다.
+
 ### 2.1 g-computation
 
-Conditional exchangeability($Y^a \perp A \mid H$), positivity($p(A = a \mid H) > 0$), consistency($Y = Y^A$)의 세 가정이 성립하면 $p(Y^a \mid H) = p(Y \mid H, A = a)$가 된다(g-formula; Robins, 1986). 이 조건 아래에서는 conditional generative model $p(Y \mid H, a)$에 두 결정을 각각 대입해 표본을 뽑는 것만으로 환자별 counterfactual 시나리오를 얻을 수 있다.
-
-여기에 time-varying treatment까지 intervention하려면 causal generative order가 추가로 필요하다. 각 시각 $h$의 생리 상태 $L_h$를 오직 그 이전까지의 상태와 treatment만으로 생성하고, 그다음에 treatment를 정하는 sequential 구조 $\prod_h p(L_h \mid \bar L_{h-1}, \bar T_{h-1} = \bar t_{h-1})$를 따라야 한다. 이 순서를 지키지 않으면 특정 treatment를 입력하더라도 그 treatment를 강제로 시행했을 때의 효과(intervention, do)가 아니라, 실제로 그 treatment를 받았던 환자 집단으로의 단순 conditioning(seeing)에 그치게 된다.
+이 연구의 counterfactual 시나리오는 환자의 이력 $H$를 고정한 채 결정만 바꾸어 생성한 경과이다. 결정을 $A = a$로 정했다면 관찰되었을 경과를 $Y(a)$라 하면, 실제로는 내려진 결정의 경과만 관찰되고 나머지 결정의 $Y(a)$가 counterfactual이다. Consistency($A = a$이면 $Y(a) = Y$), positivity($P\{A = a \mid H\} > 0$), conditional exchangeability($Y(a) \perp A \mid H$, 즉 unmeasured confounder 없음)가 성립하면 $p(Y(a) \mid H) = p(Y \mid H, A = a)$이므로(g-formula; Robins, 1986; Wu et al., 2024), conditional generative model $p(Y \mid H, a)$에 같은 이력과 두 결정을 각각 넣으면 환자별 counterfactual 시나리오를 얻는다. 시간별 treatment까지 지정하려면 같은 가정이 매 시각 성립해야 하고(sequential exchangeability), 모델도 각 시각의 생리 상태를 그 이전의 상태와 treatment만으로 생성한 뒤 treatment를 정하는 순서를 따라야 한다. 그렇지 않으면 treatment를 입력해도 그것을 시행한 효과(intervention)가 아니라 그 treatment를 받은 환자 집단으로의 conditioning에 그친다.
 
 ### 2.2 Conditional normalizing flow(ProFITi)와 Flow Matching
 
-ProFITi는 과거 이력과 '어떤 시각에 어떤 변수를 예측할지'를 나타내는 query $((t_k, c_k))_{k=1:K}$가 주어졌을 때, 해당 측정값 $y \in \mathbb{R}^K$의 joint density를 change-of-variables 공식 $\hat p(y) = p_Z(f^{-1}(y))\,|\det \partial f^{-1}(y)/\partial y|$(논문 식 3)로 정확히 계산한다. 학습은 query 수로 정규화한 negative log-likelihood(NLL; 식 1, 17)를 최소화하는 방식으로 진행된다. Invertible transformation $f^{-1}$은 정렬된 query에 lower-triangular attention을 적용하는 SITA(식 8–10), invertible activation인 Shiesh(식 12), 그리고 조건별 element-wise affine 변환(식 14)을 쌓아 구성한다.
+ProFITi(Yalavarthi et al., 2025)는 irregularly sampled time series의 probabilistic forecasting을 위한 conditional normalizing flow(NF) 모델이다. 과거 관측 $x^{\text{OBS}}$와 예측할 '시각–변수' 쌍의 목록인 query $x^{\text{QRY}}$를 받아, 그 answer $y \in \mathbb{R}^K$의 joint density $\hat p(y \mid x^{\text{OBS}}, x^{\text{QRY}})$를 출력하므로 결측이 많은 자료도 보간 없이 다룰 수 있다. NF는 Gaussian noise $z$를 invertible map $f$로 $y$로 바꾸는 density model이어서 $\hat p$를 정확히 계산할 수 있고, query 수로 정규화한 joint negative log-likelihood(njNLL)를 직접 최소화해 학습한다. ProFITi의 $f^{-1}$은 query 간 상관을 표현하는 sorted triangular attention(SITA), invertible activation(Shiesh), 조건별 elementwise linear transformation(EL)을 묶은 block을 쌓아 만든다.
 
-반면 Flow Matching(FM; Lipman et al., 2023)은 Gaussian noise $z$에서 실제 데이터 $y$로 이어지는 linear path $y_\tau = (1-\tau)z + \tau y$의 target velocity $u = y - z$를 regression loss $\mathbb{E}\sum_k \|v_\theta(y_\tau, \tau; h)_k - u_k\|^2$로 학습한다. 생성할 때는 학습된 velocity field $dy/d\tau = v_\theta$를 numerical integration해 표본을 얻는다. Invertibility 제약이 없어 구조가 유연하지만, NF와 달리 exact likelihood를 직접 계산해 최적화하지는 않는다.
+Flow Matching(FM; Lipman et al., 2023)은 noise에서 데이터로 흘러가는 velocity field를 학습하는 생성 모델이다. Noise와 데이터를 잇는 직선 경로 위에서 속도를 맞히는 regression loss로 학습하고, 생성할 때는 이 velocity field를 numerical integration한다. Invertibility 제약이 없어 구조가 유연한 대신 exact likelihood를 최적화하지는 않는다.
 
-### 2.3 결정 $a$를 conditioning하는 네 가지 방법
+### 2.3 결정 $a$를 conditioning하는 방법
 
-1. Direct conditioning: 학습 단계부터 결정 $a$를 모델 입력에 넣어 $p(Y \mid H, a)$를 직접 학습한다.
-2. Classifier guidance: 결정 없이 학습한 모델 $p(Y \mid H)$에서 proposal 표본을 뽑은 뒤, 별도로 학습한 classifier $p_\phi(a \mid H, Y)$의 확률로 importance resampling을 수행해 $p(Y \mid H, a) \propto p(Y \mid H)\,p_\phi(a \mid H, Y)$를 근사한다. Target distribution은 g-computation과 같지만, proposal distribution $p(Y \mid H)$가 target 영역을 충분히 덮어 주어야 제대로 작동한다.
-3. State-constrained conditioning: 이 문제에서 결정 $a$는 extubation 직후 첫 시각의 respiratory support state로 정의된다($a = 0 \Leftrightarrow S_1 \in A_0$). 따라서 $p(Y \mid H, a) = p(Y \mid H)\,\mathbf{1}[S_1 \in A_a]/p(S_1 \in A_a \mid H)$가 정확히 성립하며, autoregressive state model의 첫 시각 분포를 admissible set $A_a$로 truncate해 renormalize하면 rejection 없이 exact conditional 표본을 뽑을 수 있다. 경과 $Y$가 주어지면 결정 $a$는 이미 확정되므로 이론상 true classifier는 indicator function $\mathbf{1}[S_1 \in A_a]$와 같다. 결국 classifier guidance는 이론적으로 이 방법과 같은 분포를 겨냥하며, 별도로 학습한 classifier는 approximation error만 더하는 셈이 된다.
-4. Classifier-free guidance(CFG; Ho & Salimans, 2022): 학습 때 확률 0.1로 조건을 가려 conditional·unconditional 분포를 함께 배운 뒤, 생성 시 $p(Y \mid H, c)^w p(Y \mid H)^{1-w} = p(Y \mid H, c)\,[p(c \mid H, Y)/p(c \mid H)]^{w-1}$에서 표본을 뽑는다. $w = 1$이면 direct conditioning과 같지만, $w > 1$은 조건의 영향을 인위적으로 과장한 분포이므로 g-computation이 요구하는 true conditional distribution이 아니며, 분포를 좁혀 calibration도 해친다.
+결정을 조건으로 시나리오를 생성하는 방법은 네 가지를 비교했다. Direct conditioning은 학습 단계부터 $a$를 입력에 넣어 $p(Y \mid H, a)$를 직접 학습한다. Classifier guidance는 결정 없이 학습한 $p(Y \mid H)$에서 표본을 뽑은 뒤 classifier $p_\phi(a \mid H, Y)$로 importance resampling해 $p(Y \mid H, a)$를 근사하며, 기반 분포가 그 결정의 경과를 충분히 덮어야 작동한다. 이 문제에서는 결정이 첫 시각의 respiratory support state로 정해지므로, state model의 첫 시각 분포를 그 결정에 맞는 state로 제한하는 state-constrained conditioning이 같은 분포를 정확히 뽑는다. 따라서 classifier guidance는 이론적으로 이 '첫 state filter'와 같고 classifier의 오차만 더한다. Classifier-free guidance(CFG; Ho & Salimans, 2022)는 조건부·무조건부 분포를 함께 학습한 뒤 가중치 $w$로 섞는데, $w = 1$이면 direct conditioning과 같고 $w > 1$은 조건의 영향을 과장한 분포여서 g-computation이 요구하는 $p(Y(a) \mid H)$가 아니다.
 
 ## 3. 구현과 평가
 
@@ -57,7 +54,7 @@ ProFITi는 과거 이력과 '어떤 시각에 어떤 변수를 예측할지'를 
 |---|---|
 | Respiratory support state·death를 flow 밖의 autoregressive categorical model로 분리 | Continuous flow와 dequantization으로 이산 state를 다루자 grid 생성에서 확률이 category 경계 밖으로 새어 나가 예측이 무너짐(state skill −0.8 ~ −1.9) |
 | Query 간 self-attention 제거 | 측정 빈도 패턴("자주 재는 환자 = 중증")을 학습해 생성 결과가 중증 쪽으로 치우침 |
-| SITA의 off-diagonal 항을 row diagonal dominance($\sum_j \lvert A_{kj}\rvert < 0.9\,A_{kk}$)로 제한 | 학습 때보다 긴 grid query($K = 336$)를 생성할 때 inverse가 수치적으로 발산함 |
+| SITA의 off-diagonal 항을 row diagonal dominance($\sum_{j<k} \lvert A^{\text{tri}}_{kj}\rvert < 0.9\,A^{\text{tri}}_{kk}$)로 제한 | 학습 때보다 긴 grid query($K = 336$)를 생성할 때 inverse가 수치적으로 발산함 |
 | 결정 $a$와 시간별 treatment model 추가 | 기존 구조에는 counterfactual 조건을 넣을 경로가 없음 |
 
 전체 모델은 $p(Y \mid H, a) = p(S \mid H, a)\,p(T \mid S, H, a)\,p(Y_{\text{cont}} \mid S, T, H, a)$로 분해해 구현했다. Respiratory support state $S$와 treatment $T$는 시간별 autoregressive categorical model로, 연속 생리값 $Y_{\text{cont}}$는 NF 또는 FM으로 생성한다. 생성 시 실제 측정 시각을 그대로 query로 주면 측정 패턴 자체가 미래 정보를 누출(leakage)하게 되므로(예: FiO₂가 기록되었다는 사실만으로 산소 치료 중임을 알 수 있음), 시나리오 생성과 평가는 1시간 간격의 grid 위에 모든 변수를 올려놓고 수행했다.
@@ -106,6 +103,8 @@ Observational data만으로 counterfactual 경과를 얻으려던 두 번째 목
 
 ---
 
+[보충 자료. 이론의 세부 설명과 g-computation의 VentFlow 적용](appendix_theory.md)
+
 ## 부록 A. 핵심 코드 (각주 포함)
 
 별도 문서(appendix_code.md)로 첨부한다. 핵심 소스를 그대로 옮기고 묶음마다 본문과 연결되는 각주를 달았다. 수록 항목은 A.1 element-wise conditional affine(논문 식 14), A.2 SITA와 row diagonal dominance(식 8–10), A.3 Shiesh(식 12–13), A.4 conditional triangular flow(식 15), A.5 log-likelihood의 분해와 flow density(식 3), A.6 generative order(state → treatment → 생리값, §4.2), A.7 첫 state 제약, A.8 treatment 지정, A.9 conditional Flow Matching과 classifier-free guidance, A.10 classifier guidance, A.11 state-constrained conditioning, A.12 grid 생성과 실제 ABG 시각 판정, A.13 treatment를 지정한 생성이다.
@@ -114,6 +113,8 @@ Observational data만으로 counterfactual 경과를 얻으려던 두 번째 목
 
 - Yalavarthi, V. K., Scholz, R., Born, S., & Schmidt-Thieme, L. (2025). Probabilistic Forecasting of Irregularly Sampled Time Series with Missing Values via Conditional Normalizing Flows. *AAAI-25*, 21877–21885.
 - Robins, J. (1986). A new approach to causal inference in mortality studies with a sustained exposure period—application to control of the healthy worker survivor effect. *Mathematical Modelling*, 7(9–12), 1393–1512. https://doi.org/10.1016/0270-0255(86)90088-6
+- Wu, S., Zhou, W., Chen, M., & Zhu, S. (2024). Counterfactual Generative Models for Time-Varying Treatments. arXiv:2305.15742.
+- Wang, F., Yang, Y., Balzarotti, C., & Kamaleswaran, R. (2026). Intervention Granularity Matters: Coherent Treatment Bundles in Counterfactual Simulation with Clinical World Models. arXiv:2609.21906.
 - Villani, C. (2009). *Optimal Transport*. Springer. (Knothe–Rosenblatt rearrangement; 위 논문 §4에서 인용)
 - Ho, J., & Salimans, T. (2022). Classifier-Free Diffusion Guidance. arXiv:2207.12598 (NeurIPS 2021 Workshop on Deep Generative Models and Downstream Applications).
 - Lipman, Y., Chen, R. T. Q., Ben-Hamu, H., Nickel, M., & Le, M. (2023). Flow Matching for Generative Modeling. *ICLR 2023*. arXiv:2210.02747.
