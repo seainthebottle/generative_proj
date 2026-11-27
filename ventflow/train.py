@@ -273,6 +273,7 @@ def main(argv=None) -> int:
     val_rng = np.random.default_rng(args.seed + 2)
     from tqdm import tqdm
 
+    asm.prewarm_clf(val_pos)
     val_examples = [asm.example(i, val_rng) for i in tqdm(val_pos, desc="검증 사례 조립", unit="사례")]
 
     ratios = []
@@ -281,6 +282,7 @@ def main(argv=None) -> int:
         t1 = time.time()
         pos = sample_cases(cases, "train", args.k, np.random.default_rng(args.seed + 100 + epoch))
         rng = np.random.default_rng(args.seed + 10_000 + epoch)
+        asm.prewarm_clf(pos)
         ex = [asm.example(i, rng) for i in tqdm(pos, desc=f"epoch {epoch + 1} 사례 조립", unit="사례", leave=False)]
         n_ext = int((cases.action.to_numpy()[pos] == 0).sum())
         ratios.append({"extubation": n_ext, "maintain": len(pos) - n_ext})

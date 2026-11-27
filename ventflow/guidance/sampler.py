@@ -295,6 +295,19 @@ class AbruptGuidedSampler:
         n_bins = len(knots) - 1
         H_win = self.ref.hours
         V_ab = len(self.ab_vars)
+        # 사후 guidance 대상 전체 사례의 분류기 예측을 행렬 한 번으로 미리 계산
+        if positions is not None and len(positions) > 0:
+            from ventflow.guidance.abrupt_classifier import extract_matrix
+
+            X_all = extract_matrix(
+                self.asm, np.asarray(positions, dtype=np.int64),
+                strategies=np.asarray(strategies, dtype=np.int64),
+                include_context=self.suite.include_context, desc="사후 guidance 분류기 예측",
+            )
+            pred_all = self.suite.predict_from_matrix(X_all)
+            pre_cf_all, pre_bp_all = pred_all["clf_feat"], pred_all["bin_probs"]
+        else:
+            pre_cf_all = pre_bp_all = None
 
         for s in range(0, len(examples), self.batch_size):
             chunk = examples[s : s + self.batch_size]
@@ -304,9 +317,10 @@ class AbruptGuidedSampler:
             exs = []
             target_bins = []
             pres = []
-            for (ex_p, _), ab, p_idx in zip(prep, a_list, pos_chunk):
+            for local_i, ((ex_p, _), ab, p_idx) in enumerate(zip(prep, a_list, pos_chunk)):
                 if p_idx is not None:
-                    cf, bp = self.suite.case_arrays(self.asm, int(p_idx), ab, use_oof=False)
+                    cf = pre_cf_all[s + local_i]
+                    bp = pre_bp_all[s + local_i]
                     pre_i, _ = self.asm.abrupt_parts(int(p_idx), H_win, self.ab_vars)
                     ex_p = replace(ex_p, strategy=ab, clf_feat=cf, abrupt_cdf=bp)
                 else:

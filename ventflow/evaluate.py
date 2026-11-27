@@ -492,16 +492,14 @@ def main(argv=None) -> int:
     asm = CaseAssembler(fs, obs, target_obs, hourly, cases, stays)
     print(f"[{_time.time() - _t_eval0:5.1f}s] 자료 적재 완료.", flush=True)
     if args.abrupt_guidance:
-        import pickle
         from ventflow.features.abrupt import AbruptReference
-        from ventflow.guidance.abrupt_classifier import AbruptClassifierSuite
+        from ventflow.guidance.abrupt_classifier import AbruptClassifierSuite, load_abrupt_Threads_or_artifact
         from ventflow.guidance.sampler import AbruptGuidedSampler
 
         if sampler is not None:
             ap.error("--abrupt-guidance는 --classifier·--constrained·--cfg-w와 함께 쓰지 않습니다.")
         g_path = PROJECT_ROOT / "outputs" / args.abrupt_guidance / "abrupt_classifier.pkl"
-        with open(g_path, "rb") as fp:
-            g_pay = pickle.load(fp)
+        g_pay = load_abrupt_Threads_or_artifact(g_path)
         g_suite = AbruptClassifierSuite.from_bytes(g_pay["suite_bytes"])
         g_ref = AbruptReference.from_dict(g_pay["abrupt_ref"])
         sampler = AbruptGuidedSampler(
@@ -533,6 +531,7 @@ def main(argv=None) -> int:
         model.abrupt_mode = "actual"
         print("주의: 실제 급변 점수로 생성합니다(구조 점검용, 예측 성능 아님)")
     from tqdm import tqdm as _tqdm_asm
+    asm.prewarm_clf(pos)
     examples = [asm.example(i, rng=None) for i in _tqdm_asm(pos, desc="평가 사례 조립", unit="사례")]
     names = np.array(fs.out_vars)
     print(f"{args.split} 사례 {len(examples):,}, 장치 {device}")

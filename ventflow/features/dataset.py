@@ -419,6 +419,43 @@ class CaseAssembler:
             **self.treat_target(i),
         )
 
+    def prewarm_clf(self, positions, strategies=None) -> None:
+        """사례 묶음 중 캐시에 없는 항목만 모아 행렬 한 번(predict_from_matrix)으로 일괄 예측한다(단건 호출 대비 ~50배 단축)."""
+        if self.abrupt_clf is None or len(positions) == 0:
+            return
+        acts = self.cases.action.to_numpy()
+        miss_pos, miss_act, miss_keys = [], [], []
+        for idx, p in enumerate(positions):
+            pi = int(p)
+            ai = int(acts[pi] if strategies is None else strategies[idx])
+            key = (pi, ai)
+            if key in self._clf_cache:
+                continue
+            if key in self.abrupt_clf.oof_store:
+                self._clf_cache[key] = self.abrupt_clf.oof_store[key]
+                continue
+            miss_pos.append(pi)
+            miss_act.append(ai)
+            miss_keys.append(key)
+        if not miss_pos:
+            return
+        from ventflow.guidance.abrupt_classifier import extract_matrix
+
+        X = extract_matrix(
+            self.abrupt_clf_asm_ref(),
+            np.asarray(miss_pos, dtype=np.int64),
+            strategies=np.asarray(miss_act, dtype=np.int64),
+            include_context=self.abrupt_clf.include_context,
+            desc=None,
+        )
+        pred = self.abrupt_clf.predict_from_matrix(X)
+        cf_all, bp_all = pred["clf_feat"], pred["bin_probs"]
+        for k_idx, key in enumerate(miss_keys):
+            self._clf_cache[key] = (cf_all[k_idx], bp_all[k_idx])
+
+    def abrupt_clf_asm_ref(self):
+        return self
+
     def clf_inputs(self, i: int, strategy: int) -> dict:
         """분포형 급변·악화 분류기가 연결되어 있으면 (clf_feat, abrupt_cdf)를 돌려준다."""
         if self.abrupt_clf is None:

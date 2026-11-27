@@ -695,7 +695,39 @@ class AbruptClassifierSuite:
 
     @staticmethod
     def from_bytes(data: bytes | None) -> "AbruptClassifierSuite | None":
-        return pickle.loads(data) if data else None
+        if not data:
+            return None
+        import io
+        import ventflow.guidance.abrupt_classifier as _mod
+
+        class _CompatUnpickler(pickle.Unpickler):
+            def find_class(self, module: str, name: str):
+                if module == "__main__" and hasattr(_mod, name):
+                    return getattr(_mod, name)
+                return super().find_class(module, name)
+
+        suite = _CompatUnpickler(io.BytesIO(data)).load()
+        # 구버전(commit 9ff5cb1) 피클에 새 필드가 없을 때 기본값 보완
+        if not hasattr(suite, "dist_model"):
+            suite.dist_model = None
+        if not hasattr(suite, "ord_models"):
+            suite.ord_models = []
+        return suite
+
+
+def load_abrupt_Threads_or_artifact(path: str | Path) -> dict:
+    """abrupt_classifier.pkl 파일을 __main__ 이름공간과 무관하게 안전하게 읽는다."""
+    import io
+    import ventflow.guidance.abrupt_classifier as _mod
+
+    class _CompatUnpickler(pickle.Unpickler):
+        def find_class(self, module: str, name: str):
+            if module == "__main__" and hasattr(_mod, name):
+                return getattr(_mod, name)
+            return super().find_class(module, name)
+
+    with open(path, "rb") as fp:
+        return _CompatUnpickler(io.BytesIO(fp.read())).load()
 
 
 def sample_continuous_from_bins_torch(bin_probs, u, knots=KNOTS):
@@ -923,4 +955,7 @@ def main(argv=None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    # __main__으로 실행할 때도 피클에 정식 모듈 경로(ventflow.guidance.abrupt_classifier)가 기록되게 한다
+    from ventflow.guidance.abrupt_classifier import main as _entry_main
+
+    raise SystemExit(_entry_main())
