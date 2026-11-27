@@ -11,9 +11,9 @@
 
 ## 1. 서론
 
-ICU에서 invasive mechanical ventilation을 언제 끝낼지(extubation)는 의료진에게는 매우 까다로운 결정 중 하나이다. Ventilator를 너무 일찍 extubation하면 reintubation 위험이 커지고, 반대로 시기를 늦추면 ventilator 관련 합병증과 재원 기간이 늘어난다. 같은 환자에게 "지금 발관했을 때"와 "유지했을 때"의 경과를 나란히 비교하는 것은 불가능하며, 현실에서는 한 환자에게 두 선택 중 하나만 관찰할 수 있다.
+ICU에서 invasive mechanical ventilation을 언제 끝낼지(extubation)는 의료진에게는 까다로운 결정 중 하나이다. Ventilator를 너무 일찍 extubation하면 reintubation 위험이 커지고, 반대로 시기를 늦추면 ventilator 관련 합병증과 재원 기간이 늘어난다. 같은 환자에게 "지금 발관했을 때"와 "유지했을 때"의 경과를 나란히 비교하는 것은 불가능하며, 현실에서는 한 환자에게 두 선택 중 하나만 관찰할 수 있다.
 
-Observational data만으로 이런 counterfactual 비교를 시도하는 고전적인 방법이 g-computation이다(Robins, 1986). 결정에 따른 결과의 조건부 분포를 모형화한 뒤, 같은 환자의 이력에 서로 다른 결정을 대입해 경과를 시뮬레이션하는 접근이다. 이때 conditional generative model을 사용하면 평균적인 추세뿐만 아니라 향후 경과 전체의 분포와 불확실성까지 함께 표현할 수 있어 outcome model로 잘 맞는다. 다만 ICU 자료는 변수마다 측정 시점이 불규칙하고, 각 변수마다 측정 빈도와 결측의 빈도 차이도 커서 일반적인 시계열 모델을 그대로 적용하기에는 어려움이 있다.
+Observational data만으로 이런 counterfactual 비교를 시도하는 고전적인 방법이 g-computation이다(Robins, 1986). 이는 결정에 따른 결과의 조건부 분포를 모형화한 뒤, 같은 환자의 이력에 서로 다른 결정을 대입해 경과를 시뮬레이션하는 접근이다. 이때 conditional generative model을 사용하면 평균적인 추세뿐만 아니라 향후 경과 전체의 분포와 불확실성까지 함께 표현할 수 있어 outcome model로 잘 맞는다. 다만 ICU 자료는 변수마다 측정 시점이 불규칙하고, 각 변수마다 측정 빈도와 결측의 빈도 차이도 커서 일반적인 시계열 모델을 그대로 적용하기에는 어려움이 있다.
 
 이 연구에서는 irregularly sampled time series용 conditional normalizing flow(NF) model인 ProFITi(Yalavarthi et al., 2025)를 출발점이자 비교 기준으로 삼고, 다음 네 가지 목표와 가설을 검증했다.
 
