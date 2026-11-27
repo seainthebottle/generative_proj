@@ -455,6 +455,7 @@ class AbruptClassifierSuite:
     dist_model: MultiBinDistModel | None = None
     ord_models: list[ThresholdEnsemble] = field(default_factory=list)  # 구버전 직렬화 호환용
     event_models: dict[str, ThresholdEnsemble] = field(default_factory=dict)
+    logit_scale: float = 3.0
     oof_store: dict[tuple[int, int], tuple[np.ndarray, np.ndarray]] = field(default_factory=dict)
 
     @classmethod
@@ -622,15 +623,16 @@ class AbruptClassifierSuite:
         widths = np.diff(self.knots)
         var = var + (bin_probs * (np.square(widths)[None, :] / 12.0)).sum(axis=1)
         sd = np.sqrt(np.clip(var, 1e-4, None))
+        scale = float(getattr(self, "logit_scale", 1.0))
         cf = np.stack(
             [
                 mu,
                 sd,
-                _logit(ex_mono[:, IDX_TOP20], eps=1e-3) / 3.0,
-                _logit(ex_mono[:, IDX_TOP10], eps=1e-3) / 3.0,
-                _logit(ev_probs["reintub"], eps=1e-3) / 3.0,
-                _logit(ev_probs["rescue"], eps=1e-3) / 3.0,
-                _logit(ev_probs["death24"], eps=1e-3) / 3.0,
+                _logit(ex_mono[:, IDX_TOP20], eps=1e-3) / scale,
+                _logit(ex_mono[:, IDX_TOP10], eps=1e-3) / scale,
+                _logit(ev_probs["reintub"], eps=1e-3) / scale,
+                _logit(ev_probs["rescue"], eps=1e-3) / scale,
+                _logit(ev_probs["death24"], eps=1e-3) / scale,
                 (action == 0).astype(np.float64),
             ],
             axis=1,
@@ -689,6 +691,7 @@ class AbruptClassifierSuite:
             dist_model=self.dist_model,
             ord_models=self.ord_models,
             event_models=self.event_models,
+            logit_scale=float(getattr(self, "logit_scale", 1.0)),
             oof_store={},
         )
         return pickle.dumps(slim, protocol=pickle.HIGHEST_PROTOCOL)
@@ -712,6 +715,8 @@ class AbruptClassifierSuite:
             suite.dist_model = None
         if not hasattr(suite, "ord_models"):
             suite.ord_models = []
+        if not hasattr(suite, "logit_scale"):
+            suite.logit_scale = 1.0
         return suite
 
 
