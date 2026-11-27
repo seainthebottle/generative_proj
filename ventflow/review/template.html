@@ -112,10 +112,13 @@ thead th { color: var(--ink-2); font-weight: 600; position: sticky; top: 0; back
 <div class="controls" id="controls" role="toolbar" aria-label="표시 설정"></div>
 <div class="layout">
   <aside aria-label="사례 목록">
-    <label class="note" for="filter">관찰된 전략</label>
+    <label class="note" for="filter">사례 필터</label>
     <select id="filter">
       <option value="all">전체</option>
-      <option value="0">발관 관찰</option>
+      <option value="0">발관 관찰 (전체)</option>
+      <option value="ext_fail">발관 · 실제 재삽관/구조환기 발생</option>
+      <option value="ext_abrupt">발관 · 실제 급변 (▲ 유지95% 초과)</option>
+      <option value="ext_calm">발관 · 평탄 성공</option>
       <option value="1">유지 관찰</option>
     </select>
     <div id="cases" role="list"></div>
@@ -266,7 +269,17 @@ function infoText(s) {
 
 // ------------------------------------------------------------------ 사례 목록
 function visibleCases() {
-  return CASES.map((c, i) => [c, i]).filter(([c]) => S.filter === "all" || String(c.observed) === S.filter);
+  return CASES.map((c, i) => [c, i]).filter(([c]) => {
+    if (S.filter === "all") return true;
+    if (S.filter === "0" || S.filter === "1") return String(c.observed) === S.filter;
+    const oe = c.observed_events || {};
+    const fail = oe.reintubation === 1 || oe.rescue_ventilation === 1 || oe.death === 1;
+    const ab = !!(c.abrupt && c.abrupt.over_mnt_p95);
+    if (S.filter === "ext_fail") return c.observed === 0 && fail;
+    if (S.filter === "ext_abrupt") return c.observed === 0 && ab;
+    if (S.filter === "ext_calm") return c.observed === 0 && !fail && !ab;
+    return true;
+  });
 }
 function lowPos(c) {
   const m = META.positivity_min;
@@ -287,7 +300,10 @@ function buildList() {
     if (c.p_extubation !== undefined) el("small", { text: ` · p ${c.p_extubation < 0.01 ? "<0.01" : c.p_extubation.toFixed(2)}${lowPos(c) ? " ⚠" : ""}` }, left);
     if (c.abrupt && c.abrupt.A !== null) el("small", { text: ` · 급변 ${c.abrupt.A.toFixed(1)}${c.abrupt.pct !== null ? ` (${c.abrupt.pct}%)` : ""}${c.abrupt.over_mnt_p95 ? " ▲" : ""}`,
       title: "실제 급변 지수 A (같은 전략 학습 사례 중 백분위). ▲ 유지 사례 95백분위 초과" }, left);
-    el("span", { class: "badge" + (c.split === "train" ? " warn" : ""), text: STRAT[c.observed] + " 관찰" + (c.split && c.split !== META.split ? ` · ${c.split}` : ""),
+    const oe = c.observed_events || {};
+    const evTag = oe.death === 1 ? " · 사망" : oe.reintubation === 1 ? " · 재삽관" : oe.rescue_ventilation === 1 ? " · 구조환기" : "";
+    el("span", { class: "badge" + ((c.split === "train" || evTag) ? " warn" : ""),
+      text: STRAT[c.observed] + evTag + (c.split && c.split !== META.split ? ` · ${c.split}` : ""),
       title: c.split === "train" ? "학습 분할: 모델이 학습에 본 환자" : "" }, b);
     b.onclick = () => { S.idx = i; buildList(); render(); };
   }
@@ -576,7 +592,7 @@ function abruptPanel(main, c) {
   if (!ss.length) return;
   const w2 = el("div", { class: "tablewrap" }, main), t2 = el("table", { class: "evt" }, w2);
   const h2 = el("tr", {}, el("thead", {}, t2));
-  for (const h of ["생성", "예측 s (이력만)", "생성 경로 s 평균 ± SD", "생성 경로 A 중앙값", "생성 경로 A 90%"]) el("th", { text: h }, h2);
+  for (const h of ["생성", "예측 s (이력만)", "분류기 상위20% 급변 / 재삽관", "생성 경로 s 평균 ± SD", "생성 경로 A 중앙값", "생성 경로 A 90%"]) el("th", { text: h }, h2);
   const tb2 = el("tbody", {}, t2);
   for (const s of ss) {
     const g = c.abrupt_gen[s.id], p = ((c.abrupt_pred || {})[s.model] || {})[s.condition];
@@ -584,6 +600,10 @@ function abruptPanel(main, c) {
     el("span", { class: "sw line", style: `background:${color(sIndex[s.id])};display:inline-block;width:12px;margin-right:6px;vertical-align:middle` }, td);
     el("span", { text: s.label }, td);
     el("td", { class: "num", text: p ? `${fmtA(p.mu)} ± ${fmtA(p.sd)}` : "–", title: "급변 조건 모델이 이력만으로 예측한 급변 점수 분포. 생성은 여기서 뽑은 s로 한다" }, tr);
+    const clfTxt = p && p.p_top20 !== undefined && p.p_top20 !== null
+      ? `급변 ${(p.p_top20 * 100).toFixed(0)}%` + (p.p_reintub !== null && p.p_reintub !== undefined ? ` · 재삽관 ${(p.p_reintub * 100).toFixed(1)}%` : "")
+      : "–";
+    el("td", { class: "num", text: clfTxt }, tr);
     el("td", { class: "num", text: `${fmtA(g.s_mean)} ± ${fmtA(g.s_sd)}` }, tr);
     el("td", { class: "num", text: fmtA(g.A_med) }, tr);
     el("td", { class: "num", text: fmtA(g.A_q90) }, tr);
@@ -626,6 +646,16 @@ function render() {
   el("span", { text: "이탈 준비 표시", style: "border:0;padding-left:0" }, rd);
   const RL = { fio2: "FiO₂ ≤ 0.5", peep: "PEEP ≤ 8", spo2: "SpO₂ ≥ 90", map: "MAP ≥ 65", vasopressor: "승압제 ≤ 0.05", consciousness: "의식" };
   for (const [k, v] of Object.entries(c.ready || {})) el("span", { class: v === true ? "y" : v === false ? "n" : "u", text: RL[k] || k }, rd);
+  if (c.pre_context) {
+    const pc = c.pre_context, sub = pc.subscores || {};
+    const pcBox = el("div", { class: "ready", "aria-label": "발관 전 SOFA 및 재원·삽관 맥락" }, main);
+    el("span", { text: "발관 전 맥락(t₀)", style: "border:0;padding-left:0" }, pcBox);
+    const dStr = pc.sofa_delta_24h > 0 ? `+${pc.sofa_delta_24h} 악화` : pc.sofa_delta_24h < 0 ? `${pc.sofa_delta_24h} 호전` : "변화 없음";
+    el("span", { text: `SOFA 총점 ${pc.sofa_total} (24h ${dStr}, 48h 최고 ${pc.sofa_max_48h})` }, pcBox);
+    el("span", { text: `호흡 ${sub.resp ?? 0} · 심혈관 ${sub.cv ?? 0} · 신장 ${sub.renal ?? 0} · 신경 ${sub.cns ?? 0} · 응고 ${sub.coag ?? 0} · 간 ${sub.liver ?? 0}` }, pcBox);
+    el("span", { text: `ICU 입실 ${pc.icu_los_h}h (${(pc.icu_los_h / 24).toFixed(1)}d)` }, pcBox);
+    el("span", { text: `현재 삽관 ${pc.intub_h}h · 누적 환기 ${pc.cum_imv_h}h · 입실→삽관 ${pc.pre_intub_h}h` + (pc.prior_imv > 0 ? ` · 이전 재삽관 ${pc.prior_imv}회` : "") }, pcBox);
+  }
 
   const lg = el("div", { class: "legend" }, main);
   for (const s of active()) { const e = el("span", {}, lg); el("span", { class: "sw line", style: `background:${color(sIndex[s.id])}` }, e); el("span", { text: `${s.label} 중앙값 · 음영 10–90%` }, e); }

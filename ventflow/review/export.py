@@ -123,6 +123,36 @@ def select_subjects(cases, subjects: Sequence[int], max_per: int, rng: np.random
     return np.asarray(pos, dtype=int), names
 
 
+def select_balanced_clinical_cases(cases, hourly_ss, split: str, n_cases: int, rng: np.random.Generator) -> np.ndarray:
+    """재삽관/구조환기 발생 발관 사례, 평탄 발관 사례, 유지 사례를 고르게 뽑아 임상 비교가 한눈에 되게 한다."""
+    pos = np.flatnonzero((cases.split == split).to_numpy())
+    act = cases.action.to_numpy()
+    subj = cases.subject_id.to_numpy()
+
+    def _one_per_pt(cands):
+        if not len(cands):
+            return cands
+        cands = cands[rng.permutation(len(cands))]
+        _, first = np.unique(subj[cands], return_index=True)
+        return cands[np.sort(first)]
+
+    ext_all = _one_per_pt(pos[act[pos] == 0])
+    mnt_all = _one_per_pt(pos[act[pos] == 1])
+    # 2..24h 중 재삽관(4) 또는 NIV(3) 발생 발관 사례 우선 확보
+    late_ss = hourly_ss[ext_all, 2:25]
+    is_fail = ((late_ss == 4) | (late_ss == 3)).any(axis=1)
+    ext_fail = ext_all[is_fail]
+    ext_ok = ext_all[~is_fail]
+
+    n_ext_target = max(1, int(round(n_cases * 0.7)))  # 발관 사례 70%, 유지 30%
+    pick_fail = ext_fail[: min(len(ext_fail), max(10, n_ext_target // 2))]
+    rem_ext = n_ext_target - len(pick_fail)
+    pick_ok = ext_ok[: min(len(ext_ok), max(0, rem_ext))]
+    pick_mnt = mnt_all[: min(len(mnt_all), max(0, n_cases - len(pick_fail) - len(pick_ok)))]
+    merged = np.concatenate([pick_fail, pick_ok, pick_mnt])
+    return merged[rng.permutation(len(merged))]
+
+
 def select_cases(cases, split: str, n_cases: int, rng: np.random.Generator, only: int | None = None) -> np.ndarray:
     """분할 안에서 환자당 사례 하나, 발관·유지 반반(only를 주면 그 전략 관찰만). cases의 위치 배열(표시 순서)."""
     pos = np.flatnonzero((cases.split == split).to_numpy())
@@ -306,6 +336,8 @@ def main(argv=None) -> int:
     ap.add_argument("--abg-every", type=float, default=6.0, help="event 확률의 ABG 기준 판정 간격(h). 0이면 매시간")
     ap.add_argument("--only", default="all", choices=["all", "extubation", "maintain"],
                     help="이 전략을 관찰한 사례만(--n-cases개 모두). --subjects와 함께 쓰지 않는다")
+    ap.add_argument("--balanced-events", action="store_true",
+                    help="재삽관·구조환기 발생 발관 사례와 성공 발관 사례, 유지 사례를 고르게 포함해 비교하기 좋게 구성")
     ap.add_argument("--sort-abrupt", action="store_true", help="실제 급변 지수가 큰 사례부터 표시(급변 기준이 있는 모델이 필요)")
     ap.add_argument("--out", default=None, help="기본: outputs/review/review_<split>.html (--subjects면 review_subjects.html)")
     ap.add_argument("--m1", default=str(PROJECT_ROOT / "data" / "m1"))
@@ -335,7 +367,10 @@ def main(argv=None) -> int:
             print(f"  주의: {n_train}개 사례가 학습 분할입니다(모델이 학습에 본 환자). 화면에 표시됩니다.")
     else:
         only = {"all": None, "extubation": 0, "maintain": 1}[args.only]
-        pos = select_cases(ctx.cases, args.split, args.n_cases, rng, only)
+        if args.balanced_events and only is None:
+            pos = select_balanced_clinical_cases(ctx.cases, ctx.hourly_ss, args.split, args.n_cases, rng)
+        else:
+            pos = select_cases(ctx.cases, args.split, args.n_cases, rng, only)
         from tqdm import tqdm
 
         displays = [dict(ctx.display(int(p)), split=args.split) for p in tqdm(pos, desc="사례 표시 자료", unit="사례")]
@@ -358,13 +393,27 @@ def main(argv=None) -> int:
             if not hasattr(f, "abrupt_prediction"):
                 continue
             fasm = ctx.assembler(f.fs)
+            if fasm.abrupt_clf is not None:
+                fasm.prewarm_clf(pos)
             exs = [fasm.example(int(p), rng=None) for p in pos]
             for key, strat in (("extubation", 0), ("maintain", 1)):
-                pred = f.abrupt_prediction(exs, strat)
+                pred = f.abrupt_prediction(exs, strat, ctx=ctx, positions=pos)
                 if pred is None:
                     break
-                for d, (mu, sd) in zip(displays, pred):
-                    d.setdefault("abrupt_pred", {}).setdefault(f.name, {})[key] = {"mu": _num(mu, 2), "sd": _num(sd, 2)}
+                clf_extra = None
+                if fasm.abrupt_clf is not None:
+                    from ventflow.guidance.abrupt_classifier import extract_matrix
+
+                    X_c = extract_matrix(fasm, pos, strategies=np.full(len(pos), strat, dtype=int),
+                                         include_context=fasm.abrupt_clf.include_context)
+                    clf_extra = fasm.abrupt_clf.predict_from_matrix(X_c)
+                for idx_d, (d, (mu, sd)) in enumerate(zip(displays, pred)):
+                    entry = {"mu": _num(mu, 2), "sd": _num(sd, 2)}
+                    if clf_extra is not None:
+                        entry["p_top20"] = _num(clf_extra["p_top20"][idx_d], 3)
+                        entry["p_reintub"] = _num(clf_extra["p_reintub"][idx_d], 3) if strat == 0 else None
+                        entry["p_rescue"] = _num(clf_extra["p_rescue"][idx_d], 3) if strat == 0 else None
+                    d.setdefault("abrupt_pred", {}).setdefault(f.name, {})[key] = entry
     if args.propensity:
         from ventflow.features.dataset import FeatureSpace
         from ventflow.guidance.classifier import load_classifier, propensity_extubation

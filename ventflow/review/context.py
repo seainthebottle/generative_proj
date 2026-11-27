@@ -66,7 +66,23 @@ class ReviewContext:
         ss, dth = self.hourly_ss[pos], self.hourly_death[pos]
         obs_end = float(end - t0)
         ready = {k.removeprefix("ready_"): (None if pd.isna(c[k]) else bool(c[k])) for k in READY_COLS if k in c.index}
-        return {
+        pre_ctx = None
+        if "sofa_total" in c.index and pd.notna(c["sofa_total"]):
+            pre_ctx = {
+                "sofa_total": int(round(float(c["sofa_total"]))),
+                "sofa_delta_24h": int(round(float(c.get("sofa_delta_24h", 0.0)))),
+                "sofa_max_48h": int(round(float(c.get("sofa_max_48h", c["sofa_total"])))),
+                "subscores": {
+                    k: int(round(float(c.get(f"sofa_{k}", 0.0))))
+                    for k in ("resp", "cv", "renal", "cns", "coag", "liver")
+                },
+                "icu_los_h": round(float(c.get("icu_los_h", (c.t0 - c.intime) / pd.Timedelta(hours=1))), 1),
+                "intub_h": round(float(c.get("intub_elapsed_h", (c.t0 - c.vent_start) / pd.Timedelta(hours=1))), 1),
+                "cum_imv_h": round(float(c.get("cum_imv_h", (c.t0 - c.vent_start) / pd.Timedelta(hours=1))), 1),
+                "pre_intub_h": round(float(c.get("pre_intub_icu_h", max(0.0, (c.vent_start - c.intime) / pd.Timedelta(hours=1)))), 1),
+                "prior_imv": int(c.get("prior_imv_episodes", 0)),
+            }
+        out_disp = {
             "observed": int(c.action),
             "history": history,
             "actual": actual,
@@ -76,3 +92,6 @@ class ReviewContext:
             "obs_end_reason": ("사망" if self.died[pos] else "ICU 퇴실") if obs_end < HORIZON_H else None,
             "ready": ready,
         }
+        if pre_ctx is not None:
+            out_disp["pre_context"] = pre_ctx
+        return out_disp

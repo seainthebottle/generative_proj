@@ -139,15 +139,24 @@ class ProFITiForecaster:
         self.abrupt_ref = AbruptReference.from_dict(getattr(fs, "abrupt", None))
 
     @torch.no_grad()
-    def abrupt_prediction(self, examples: list["CaseExample"], strategy: int) -> np.ndarray | None:
+    def abrupt_prediction(self, examples: list["CaseExample"], strategy: int, ctx=None, positions=None) -> np.ndarray | None:
         """급변 조건 모델이 이력만으로 예측한 급변 점수 분포 [B, 2](평균, SD). 그런 모델이 아니면 None."""
         if not getattr(self.model.cfg, "abrupt_cond", False):
             return None
         from ventflow.models import collate_examples
 
+        asm = ctx.assembler(self.fs) if (ctx is not None and positions is not None) else None
+        if asm is not None and asm.abrupt_clf is not None:
+            asm.prewarm_clf(positions, [int(strategy)] * len(positions))
         out = []
         for s in range(0, len(examples), self.batch_size):
-            chunk = [replace(ex, strategy=strategy) for ex in examples[s : s + self.batch_size]]
+            if asm is not None and asm.abrupt_clf is not None:
+                chunk = [
+                    replace(ex, strategy=strategy, **asm.clf_inputs(int(positions[s + k]), int(strategy)))
+                    for k, ex in enumerate(examples[s : s + self.batch_size])
+                ]
+            else:
+                chunk = [replace(ex, strategy=strategy) for ex in examples[s : s + self.batch_size]]
             batch = collate_examples(chunk, max_queries=None, max_history=self.max_history, pad_multiple=64).to(self.device)
             mu, sd = self.model.predict_abrupt(batch)
             out.append(np.stack([mu.float().cpu().numpy(), sd.float().cpu().numpy()], axis=1))
@@ -156,6 +165,12 @@ class ProFITiForecaster:
     # 실제 자료 → 사례 → 생성
     def sample(self, ctx, positions, grid, condition, n_samples, seed):
         asm = ctx.assembler(self.fs)
+        if asm.abrupt_clf is not None:
+            acts = [
+                int(condition.strategy) if condition.strategy is not None else int(asm.cases.action.iat[int(p)])
+                for p in positions
+            ]
+            asm.prewarm_clf(positions, acts)
         examples = []
         for p in positions:
             ex = asm.example(int(p), rng=None)
