@@ -1,4 +1,4 @@
-"""조건부 Flow Matching 연속 생성기(project_plan.md 5.2의 3단계, 11.4의 3).
+"""Conditional Flow Matching Model
 
 ProFITi(정규화 흐름)와 같은 이력 인코더·질의별 조건 h_k·(시각, 변수) 정렬·상태/처치 사슬을 쓰고, 연속 질의를
 내는 부분만 바꾼다. 흐름 f 대신 질의 집합 위의 velocity 네트워크 v_θ(y_τ, τ; h)를 학습한다.
