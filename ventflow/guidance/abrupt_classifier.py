@@ -512,53 +512,51 @@ class AbruptClassifierSuite:
         subj_to_fold = {int(s): int(idx % K_folds) for idx, s in enumerate(perm_subj)}
         folds = np.array([subj_to_fold[int(s)] for s in subj], dtype=int)
 
-        # 전체 GBM 학습 횟수 = (다중구간 OOF K_folds + 앙상블 n_seeds) + 3개 악화 이벤트 × (OOF K_folds + 앙상블 n_seeds)
-        total_fits = 4 * (K_folds + n_seeds)
-        bar = tqdm(total=total_fits, desc=f"{label}: GBM 교차검증·앙상블 학습", unit="모델", leave=True)
+        # 전체 GBM 학습 횟수 = (7개 누적 문턱 + 3개 악화 이벤트) × (OOF K_folds × 1 seed + 최종 앙상블 n_final_seeds)
+        n_final = max(1, min(n_seeds, 2))
+        n_targets = len(suite.thresholds) + 3
+        total_fits = n_targets * (K_folds + n_final)
+        bar = tqdm(total=total_fits, desc=f"{label}: 순서형 누적 GBM 학습", unit="모델", leave=True)
 
-        # 1) 8개 분위 구간 다중 범주 급변 분류기 (OOF는 fold당 1개 모델, 최종 추론은 n_seeds 앙상블)
+        # 1) 누적 급변 문턱 이진 분류기 P(s > τ_k | H, a): 순서(s > τ_k)를 직접 학습해 순위 상관·상위 꼬리 AUROC 극대화
         valid_s = np.isfinite(s_true)
-        y_bins = np.clip(np.searchsorted(suite.thresholds, np.nan_to_num(s_true, nan=0.0), side="left"), 0, N_BINS - 1)
         w_all = _balanced_action_weights(act)
-        oof_raw_ex = np.zeros((len(train_pos), len(suite.thresholds)), dtype=np.float64)
-        fallback_ex = 1.0 - np.asarray(QUANTILES, dtype=np.float64)
+        oof_exceed = np.zeros((len(train_pos), len(suite.thresholds)), dtype=np.float64)
 
-        for f in range(K_folds):
-            tr = valid_s & (folds != f)
-            va = folds == f
-            if tr.sum() < 20 or len(np.unique(y_bins[tr])) < 2:
-                oof_raw_ex[va] = fallback_ex
-                bar.update(1)
-                continue
-            ms, cols = _fit_ensemble_models(X[tr], y_bins[tr], w_all[tr], 1, seed + 10 * f, bar=bar)
-            if ms:
-                oof_raw_ex[va] = _multiclass_exceed(ms, [m.classes_ for m in ms], X[va][:, cols])
+        for k_idx, tau in enumerate(suite.thresholds):
+            y_bin = (s_true > tau).astype(np.float64)
+            oof_lg = np.full(len(train_pos), np.nan)
+            p_default = float(y_bin[valid_s].mean()) if valid_s.any() else float(1.0 - QUANTILES[k_idx])
+            for f in range(K_folds):
+                tr = valid_s & (folds != f)
+                va = folds == f
+                if tr.sum() < 20 or len(np.unique(y_bin[tr])) < 2:
+                    oof_lg[va] = _logit(p_default)
+                    bar.update(1)
+                    continue
+                ms, cols = _fit_ensemble_models(X[tr], y_bin[tr], w_all[tr], 1, seed + 100 * k_idx + 10 * f, bar=bar)
+                if ms:
+                    oof_lg[va] = _logit(ms[0].predict_proba(X[va][:, cols])[:, 1])
+                else:
+                    oof_lg[va] = _logit(p_default)
+
+            temps = {}
+            for a in (0, 1):
+                ma = valid_s & (act == a)
+                temps[a] = _fit_temp(oof_lg[ma], y_bin[ma]) if ma.sum() >= 20 else 1.0
+                oof_exceed[act == a, k_idx] = _sigmoid(oof_lg[act == a] / temps[a])
+
+            if valid_s.sum() >= 20 and len(np.unique(y_bin[valid_s])) == 2:
+                full_ms, cols = _fit_ensemble_models(
+                    X[valid_s], y_bin[valid_s], w_all[valid_s], n_final, seed + 1000 + 100 * k_idx, bar=bar
+                )
+                ens = ThresholdEnsemble(models=full_ms, active_cols=cols, temp_by_action=temps) if full_ms else (
+                    ThresholdEnsemble(const_prob=p_default)
+                )
             else:
-                oof_raw_ex[va] = fallback_ex
-
-        oof_lg_ex = _logit(oof_raw_ex)
-        oof_exceed = np.zeros_like(oof_raw_ex)
-        temps_by_act: dict[int, np.ndarray] = {0: np.ones(len(suite.thresholds)), 1: np.ones(len(suite.thresholds))}
-        for a in (0, 1):
-            ma = valid_s & (act == a)
-            for k_idx, tau in enumerate(suite.thresholds):
-                yk = (s_true[ma] > tau).astype(np.float64)
-                T_ak = _fit_temp(oof_lg_ex[ma, k_idx], yk) if ma.sum() >= 20 else 1.0
-                temps_by_act[a][k_idx] = T_ak
-            oof_exceed[act == a] = _sigmoid(oof_lg_ex[act == a] / temps_by_act[a][None, :])
-
-        if valid_s.sum() >= 20 and len(np.unique(y_bins[valid_s])) >= 2:
-            full_ms, cols = _fit_ensemble_models(X[valid_s], y_bins[valid_s], w_all[valid_s], n_seeds, seed + 1000, bar=bar)
-            suite.dist_model = MultiBinDistModel(
-                models=full_ms,
-                classes_list=[m.classes_ for m in full_ms],
-                active_cols=cols,
-                temps_by_action=temps_by_act,
-                fallback_exceed=fallback_ex,
-            )
-        else:
-            bar.update(n_seeds)
-            suite.dist_model = MultiBinDistModel(fallback_exceed=fallback_ex)
+                bar.update(n_final)
+                ens = ThresholdEnsemble(const_prob=p_default)
+            suite.ord_models.append(ens)
 
         # 2) 임상 악화 분류기 (재삽관, 구조 환기, 24h 사망)
         oof_ev: dict[str, np.ndarray] = {}
@@ -591,14 +589,14 @@ class AbruptClassifierSuite:
 
             if ok.sum() >= 15 and len(np.unique(y_ev[ok])) == 2:
                 full_ms, cols = _fit_ensemble_models(
-                    X[ok], y_ev[ok], w_ev[ok], n_seeds, seed + 8000 + 100 * ev_idx, bar=bar
+                    X[ok], y_ev[ok], w_ev[ok], n_final, seed + 8000 + 100 * ev_idx, bar=bar
                 )
                 suite.event_models[ev_name] = (
                     ThresholdEnsemble(models=full_ms, active_cols=cols, temp_by_action=temps)
                     if full_ms else ThresholdEnsemble(const_prob=base_rate)
                 )
             else:
-                bar.update(n_seeds)
+                bar.update(n_final)
                 suite.event_models[ev_name] = ThresholdEnsemble(const_prob=base_rate)
 
         bar.close()
@@ -628,11 +626,11 @@ class AbruptClassifierSuite:
             [
                 mu,
                 sd,
-                _logit(ex_mono[:, IDX_TOP20]),
-                _logit(ex_mono[:, IDX_TOP10]),
-                _logit(ev_probs["reintub"]),
-                _logit(ev_probs["rescue"]),
-                _logit(ev_probs["death24"]),
+                _logit(ex_mono[:, IDX_TOP20], eps=1e-3) / 3.0,
+                _logit(ex_mono[:, IDX_TOP10], eps=1e-3) / 3.0,
+                _logit(ev_probs["reintub"], eps=1e-3) / 3.0,
+                _logit(ev_probs["rescue"], eps=1e-3) / 3.0,
+                _logit(ev_probs["death24"], eps=1e-3) / 3.0,
                 (action == 0).astype(np.float64),
             ],
             axis=1,
