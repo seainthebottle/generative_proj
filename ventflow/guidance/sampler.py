@@ -248,3 +248,124 @@ class CFGSampler:
         finally:
             self.model.cfg_w = 1.0
         return outs, diags
+
+
+class AbruptGuidedSampler:
+    """분포형 급변·악화 분류기 p_φ(s | H, a)를 이용한 사후 Classifier Guidance(importance resampling).
+
+    제안 분포(기반 생성 모델 p(Y | H, a))에서 M개 격자 표본을 뽑고, 각 표본이 실제로 보인 연속 급변 점수
+    s(Y^(m))을 계산한 뒤, 분류기 목표 구간 확률 대 제안 표본의 경험적 구간 확률 비
+    [p_φ(b(Y^(m)) | H, a) / q_prop(b(Y^(m)))]^w로 N개를 재표집한다.
+    """
+
+    def __init__(
+        self,
+        model: ProFITi,
+        suite,
+        abrupt_ref,
+        asm,
+        fs,
+        device: torch.device,
+        w: float = 1.0,
+        n_out: int = 100,
+        n_proposals: int = 200,
+        batch_size: int = 4,
+        max_history: int | None = 1024,
+        ess_min_frac: float = 0.1,
+    ):
+        self.model, self.suite, self.ref, self.asm, self.fs = model.eval(), suite, abrupt_ref, asm, fs
+        self.device, self.w = device, float(w)
+        self.n_out, self.n_proposals = n_out, max(n_proposals, n_out)
+        self.batch_size, self.max_history, self.ess_min_frac = batch_size, max_history, ess_min_frac
+        self.ab_vars = tuple(abrupt_ref.vars)
+        self.req_pairs = (
+            [(float(h), fs.out_codes[v]) for h in range(1, abrupt_ref.hours + 1) for v in self.ab_vars]
+            + [(1.0, fs.out_codes["support_state"])]
+        )
+
+    @torch.no_grad()
+    def sample(self, examples: list[CaseExample], strategies, seed: int, positions=None) -> tuple[list[np.ndarray], list[dict]]:
+        from dataclasses import replace
+        from ventflow.features import abrupt as AB
+        from ventflow.generation import consistent_first_hour
+
+        gen = torch.Generator().manual_seed(seed)
+        outs, diags = [], []
+        knots = self.suite.knots
+        n_bins = len(knots) - 1
+        H_win = self.ref.hours
+        V_ab = len(self.ab_vars)
+
+        for s in range(0, len(examples), self.batch_size):
+            chunk = examples[s : s + self.batch_size]
+            a_list = [int(x) for x in strategies[s : s + len(chunk)]]
+            pos_chunk = positions[s : s + len(chunk)] if positions is not None else [None] * len(chunk)
+            prep = [ensure_queries(ex, self.req_pairs) for ex in chunk]
+            exs = []
+            target_bins = []
+            pres = []
+            for (ex_p, _), ab, p_idx in zip(prep, a_list, pos_chunk):
+                if p_idx is not None:
+                    cf, bp = self.suite.case_arrays(self.asm, int(p_idx), ab, use_oof=False)
+                    pre_i, _ = self.asm.abrupt_parts(int(p_idx), H_win, self.ab_vars)
+                    ex_p = replace(ex_p, strategy=ab, clf_feat=cf, abrupt_cdf=bp)
+                else:
+                    bp = np.diff([0.0, *self.suite.thresholds * 0 + np.linspace(0.1, 0.9, n_bins - 1), 1.0])
+                    pre_i = np.full((V_ab, 2), np.nan)
+                    ex_p = replace(ex_p, strategy=ab)
+                exs.append(ex_p)
+                target_bins.append(bp)
+                pres.append(pre_i)
+
+            batch = collate_examples(exs, max_queries=None, max_history=self.max_history, pad_multiple=64).to(self.device)
+            samp_chunks = [
+                self.model.sample(batch, min(self.n_out, self.n_proposals - k), generator=gen).cpu()
+                for k in range(0, self.n_proposals, self.n_out)
+            ]
+            samp = torch.cat(samp_chunks, dim=0).numpy()  # [M, B, Q_ext]
+            M = samp.shape[0]
+
+            for b, ex in enumerate(chunk):
+                idx_map = prep[b][1]
+                ss1 = self.fs.to_raw("support_state", samp[:, b, idx_map[-1]])
+                ok = consistent_first_hour(ss1, a_list[b]) if self.model.cfg.n_strategies > 0 else np.ones(M, dtype=bool)
+                grid_dict = {}
+                for j, vname in enumerate(self.ab_vars):
+                    cols = [idx_map[h * V_ab + j] for h in range(H_win)]
+                    grid_dict[vname] = self.fs.to_raw(vname, samp[:, b, cols])
+                F_gen = AB.features_grid(pres[b], grid_dict, H_win, self.ab_vars)
+                s_gen = self.ref.score(F_gen, a_list[b])
+
+                wts = np.zeros(M, dtype=np.float64)
+                if ok.any():
+                    valid_s = ok & np.isfinite(s_gen)
+                    if valid_s.sum() >= 5:
+                        sc = np.clip(s_gen[valid_s], -3.0 + 1e-6, 3.0 - 1e-6)
+                        bin_idx = np.clip(np.searchsorted(knots[1:-1], sc, side="left"), 0, n_bins - 1)
+                        cnt = np.bincount(bin_idx, minlength=n_bins).astype(np.float64)
+                        q_prop = (cnt + 1.0) / (cnt.sum() + float(n_bins))
+                        p_targ = np.clip(np.asarray(target_bins[b], dtype=np.float64), 1e-5, 1.0)
+                        p_targ = p_targ / p_targ.sum()
+                        ratio = np.power(p_targ[bin_idx] / q_prop[bin_idx], self.w)
+                        wts[valid_s] = np.clip(ratio, 1e-4, 50.0)
+                    else:
+                        wts[ok] = 1.0
+
+                ess = effective_sample_size(wts)
+                q = len(ex.query_time)
+                if wts.sum() > 0:
+                    out = samp[resample(wts, self.n_out, gen), b, :q]
+                else:
+                    out = np.full((self.n_out, q), np.nan, dtype=np.float32)
+                outs.append(out)
+                diags.append({
+                    "strategy": a_list[b],
+                    "p_extubation_given_H": float("nan"),
+                    "discard_frac": float(1.0 - ok.mean()),
+                    "ess": ess,
+                    "ess_frac": ess / M,
+                    "low_ess": ess < self.ess_min_frac * M,
+                    "positivity_flag": False,
+                    "failed": bool(wts.sum() <= 0),
+                })
+        return outs, diags

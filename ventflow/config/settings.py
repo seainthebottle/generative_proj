@@ -11,7 +11,17 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
+def _resolve_project_root() -> Path:
+    here = Path(__file__).resolve().parents[2]
+    if (here / "data").exists():
+        return here
+    for anc in here.parents:
+        if (anc / "data").exists() and (anc / "outputs").exists():
+            return anc
+    return here
+
+
+PROJECT_ROOT = _resolve_project_root()
 
 
 @dataclass(frozen=True)

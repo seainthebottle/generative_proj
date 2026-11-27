@@ -37,6 +37,7 @@ NS = "datetime64[ns]"
 
 
 TREAT_VARS = ("tx_sedation", "tx_vasopressor")  # data/treatments.py의 이력 관측 변수
+from ventflow.data.sofa import CONTEXT_NUM_COLS, SOFA_SUBSCORES
 
 
 def load_inputs(m1: Path, m2: Path, limit_patients: int | None, seed: int):
@@ -52,6 +53,16 @@ def load_inputs(m1: Path, m2: Path, limit_patients: int | None, seed: int):
             raise RuntimeError("treat_case_hourly가 cases와 맞지 않습니다. ventflow.data.treatments를 다시 실행하세요.")
         for v in TREAT_VARS:
             cases[f"{v}_bits"] = tx[f"{v}_bits"].to_numpy()
+    ctx_path = m2 / "case_pre_context.parquet"
+    if ctx_path.exists():  # 발관 전 SOFA subscore 및 삽관·재원 기간 맥락(ventflow.data.sofa)
+        ctx = pd.read_parquet(ctx_path)
+        same = len(ctx) == len(cases) and (ctx.stay_id.to_numpy() == cases.stay_id.to_numpy()).all() and (
+            ctx.t0.astype(NS).to_numpy() == cases.t0.to_numpy()).all()
+        if not same:
+            raise RuntimeError("case_pre_context가 cases와 맞지 않습니다. ventflow.data.sofa를 다시 실행하세요.")
+        for col in (*CONTEXT_NUM_COLS, "icu_los_h", "intub_elapsed_h", "cum_imv_h", "pre_intub_icu_h", "sofa_known"):
+            if col in ctx.columns:
+                cases[col] = ctx[col].to_numpy()
     hourly = pd.read_parquet(m2 / "hourly_states.parquet")
     if len(hourly) != len(cases) * 25:
         raise RuntimeError("hourly_states가 cases와 맞지 않습니다. ventflow.data.support를 다시 실행하세요.")
@@ -79,6 +90,8 @@ def load_inputs(m1: Path, m2: Path, limit_patients: int | None, seed: int):
     )
     if (m2 / "treat_obs.parquet").exists():  # 처치 이력 관측. 특성 공간에 넣을지는 train --treat-inputs가 정한다
         obs = pd.concat([obs, pd.read_parquet(m2 / "treat_obs.parquet", filters=filt)], ignore_index=True)
+    if (m2 / "sofa_obs.parquet").exists():  # SOFA subscore 이력 관측. 특성 공간에 넣을지는 train --sofa-inputs가 정한다
+        obs = pd.concat([obs, pd.read_parquet(m2 / "sofa_obs.parquet", filters=filt)], ignore_index=True)
     for c in ("charttime", "available_time"):
         obs[c] = obs[c].astype(NS)
     fio2 = pd.read_parquet(m2 / "fio2_effective.parquet", filters=filt)
@@ -143,9 +156,24 @@ def main(argv=None) -> int:
     ap.add_argument("--fm-steps", type=int, default=16, help="FM 생성의 중점법 적분 단계 수")
     ap.add_argument("--cfg-drop", type=float, default=0.0,
                     help="classifier-free guidance 학습: 흐름 쪽 조건(전략·상태·처치 경로)을 통째로 뺄 확률(전략 조건 모델, NF·FM, 예 0.1)")
+    ap.add_argument("--sofa-inputs", action="store_true",
+                    help="발관 전 SOFA subscore 6종·총점·24h 변화량, 중환자실 입실 기간, 삽관 시간/지속시간 맥락을 입력에 추가(ventflow.data.sofa 필요)")
+    ap.add_argument("--ext-boost", action="store_true",
+                    help="발관 예측 보강: 질의별 직전 anchor·전략 직접 조건화 + StateDecoder 전략별 전용 head + 발관 가중치 보강(기본 ext_weight=5)")
+    ap.add_argument("--abrupt-clf", action="store_true",
+                    help="분포형 급변·악화 분류기(AbruptClassifierSuite)를 학습해 연속 급변 점수 역CDF 표집 + 변수별 강화 FiLM + 악화 위험 조건화 결합")
+    ap.add_argument("--abrupt-clf-k", type=int, default=8,
+                    help="--abrupt-clf 학습에 사용할 환자당 유지 사례 표집 수")
     ap.add_argument("--m1", default=str(PROJECT_ROOT / "data" / "m1"))
     ap.add_argument("--m2", default=str(PROJECT_ROOT / "data" / "m2"))
     args = ap.parse_args(argv)
+    if args.abrupt_clf:
+        args.abrupt = True
+    if args.ext_boost:
+        if not args.strategy or not args.discrete_states:
+            ap.error("--ext-boost에는 --strategy --discrete-states가 필요합니다.")
+        if args.ext_weight == 1.0:
+            args.ext_weight = 5.0
     if args.cfg_drop > 0 and (not args.strategy or not args.discrete_states):
         ap.error("--cfg-drop은 --strategy --discrete-states에서만 쓴다.")
     if args.treat_chain:
@@ -189,6 +217,11 @@ def main(argv=None) -> int:
         obs = obs[~obs["var"].isin(TREAT_VARS)]
     if args.treat_chain and "tx_sedation_bits" not in cases:
         ap.error("처치 경로가 없습니다. 먼저 python -m ventflow.data.treatments 를 실행하세요.")
+    if args.sofa_inputs:
+        if "sofa_total" not in cases.columns or not obs["var"].isin(SOFA_SUBSCORES).any():
+            ap.error("SOFA·삽관 맥락 자료가 없습니다. 먼저 python -m ventflow.data.sofa 를 실행하세요.")
+    else:
+        obs = obs[~obs["var"].isin(SOFA_SUBSCORES)]
     if derived:  # 유도 지표를 이력 관측에 붙여 특성 공간(hist_vars, 중심/척도)에 넣는다
         from ventflow.features.derived import derived_obs
 
@@ -196,7 +229,7 @@ def main(argv=None) -> int:
         obs = pd.concat([obs, d_obs], ignore_index=True)
         print("유도 지표 관측: " + ", ".join(f"{v} {n:,}" for v, n in d_obs["var"].value_counts().items()))
     train_stays = set(cases.loc[cases.split == "train", "stay_id"].tolist())
-    fs = fit_feature_space(obs, target_obs, hourly, cases, stays, train_stays)
+    fs = fit_feature_space(obs, target_obs, hourly, cases, stays, train_stays, use_pre_context=args.sofa_inputs)
     asm = CaseAssembler(fs, obs, target_obs, hourly, cases, stays)
     asm.state_queries = not args.discrete_states  # 이산 사슬은 state_path로 배우므로 상태 질의가 필요 없다
     if args.abrupt:
@@ -210,10 +243,26 @@ def main(argv=None) -> int:
         fs.abrupt = ref.to_dict()
         asm.abrupt_ref = ref
         print(f"급변 점수 기준({', '.join(abrupt_vars)}): 학습 분할 사례 {len(ref_pos):,}개, {time.time() - t1:.0f}s")
-        if args.abrupt_pre:
+        if args.abrupt_pre and not args.abrupt_clf:
             from ventflow.features.dataset import fit_abrupt_pre
 
             fs.abrupt_pre = fit_abrupt_pre(asm, ref_pos, ("hr", "map", "spo2", "rr"), 6.0)
+        if args.abrupt_clf:
+            import base64
+            from ventflow.guidance.abrupt_classifier import AbruptClassifierSuite, evaluate_suite
+
+            t_clf = time.time()
+            clf_pos = sample_cases(cases, "train", args.abrupt_clf_k, np.random.default_rng(args.seed + 11))
+            suite = AbruptClassifierSuite.fit(
+                asm, clf_pos, n_folds=5, n_seeds=3, seed=args.seed, include_context=("sofa_total" in cases.columns)
+            )
+            fs.abrupt_clf_b64 = base64.b64encode(suite.to_bytes()).decode("ascii")
+            asm.abrupt_clf = suite  # train 분할 사례는 OOF 예측을, val/test 사례는 앙상블 예측을 반환
+            val_preview = evaluate_suite(suite, asm, sample_cases(cases, "val", args.k, np.random.default_rng(args.seed + 1)),
+                                         n_boot=0, seed=args.seed)
+            print(f"분포형 급변·악화 분류기 적합 완료 ({len(clf_pos):,}개 학습 사례, {time.time() - t_clf:.0f}s)")
+            print("  검증 급변 분류기 요약:", json.dumps(val_preview["abrupt"], ensure_ascii=False))
+            print("  검증 악화 분류기 요약:", json.dumps(val_preview["events"], ensure_ascii=False))
     print(f"입력 준비 {time.time() - t:.0f}s")
 
     val_pos = sample_cases(cases, "val", args.k, np.random.default_rng(args.seed + 1))
@@ -260,6 +309,14 @@ def main(argv=None) -> int:
         cfg_model.abrupt_film = args.abrupt and not args.no_abrupt_film
         cfg_model.abrupt_pre_dim = 5 * len(fs.abrupt_pre["vars"]) if fs.abrupt_pre else 0
         cfg_model.treat_chain = args.treat_chain
+        cfg_model.query_anchor_cond = bool(args.ext_boost)
+        cfg_model.strategy_heads = bool(args.ext_boost)
+        if args.abrupt_clf:
+            from ventflow.guidance.abrupt_classifier import CLF_FEAT_DIM, KNOTS
+
+            cfg_model.clf_cond_dim = CLF_FEAT_DIM
+            cfg_model.abrupt_clf_bins = len(KNOTS) - 1
+            cfg_model.abrupt_var_film = not args.no_abrupt_film
     model = ProFITi(cfg_model)
     cfg = TrainConfig(
         epochs=args.epochs, batch_size=args.batch_size, lr=args.lr, patience=args.patience,
@@ -282,6 +339,9 @@ def main(argv=None) -> int:
         "derived_inputs": list(derived),
         "treat_inputs": bool(args.treat_inputs),
         "treat_chain": bool(args.treat_chain),
+        "sofa_inputs": bool(args.sofa_inputs),
+        "ext_boost": bool(args.ext_boost),
+        "abrupt_clf": bool(args.abrupt_clf),
         "generator": args.generator,
         "cfg_drop": args.cfg_drop,
         "cases": {sp: int((cases.split == sp).sum()) for sp in ("train", "val", "test")},

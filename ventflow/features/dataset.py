@@ -93,6 +93,26 @@ def build_target_obs(obs: pd.DataFrame, fio2_eff: pd.DataFrame, vent, text) -> p
 STATIC_NUM_LEGACY = ("age", "vent_elapsed_log1p_h", "icu_elapsed_log1p_h")
 # prior_imv_log1p: 이번 입실에서 현재 환기 구간 이전의 침습 환기 구간 수(= 이전 발관 실패·재삽관 횟수), log1p
 STATIC_NUM_DEFAULT = STATIC_NUM_LEGACY + ("prior_imv_log1p",)
+# SOFA subscore 6종 + 총점·변화·최고점 + 삽관 경과/누적 시간·입실 후 삽관 지연·삽관/판단 시각대(data/sofa.py)
+STATIC_NUM_CONTEXT = (
+    "sofa_resp",
+    "sofa_coag",
+    "sofa_liver",
+    "sofa_cv",
+    "sofa_cns",
+    "sofa_renal",
+    "sofa_total",
+    "sofa_delta_24h",
+    "sofa_max_48h",
+    "intub_elapsed_log1p_h",
+    "cum_imv_log1p_h",
+    "pre_intub_icu_log1p_h",
+    "intub_hour_sin",
+    "intub_hour_cos",
+    "t0_hour_sin",
+    "t0_hour_cos",
+)
+STATIC_NUM_EXTENDED = STATIC_NUM_DEFAULT + STATIC_NUM_CONTEXT
 
 
 @dataclass
@@ -109,6 +129,8 @@ class FeatureSpace:
     abrupt: dict | None = None
     # 급변 점수 예측기에 직접 넣는 t₀ 이전 구간 통계의 정의와 중심/척도(fit_abrupt_pre, strategy_v8). 없으면 넣지 않는다.
     abrupt_pre: dict | None = None
+    # 분포형 급변·악화 분류기 직렬화 문자열(base64, guidance/abrupt_classifier.py). 없으면 쓰지 않는다.
+    abrupt_clf_b64: str | None = None
 
     STATIC_CAT = ("gender", "first_careunit", "admission_type")
 
@@ -137,6 +159,7 @@ class FeatureSpace:
             static_num=tuple(d.get("static_num", STATIC_NUM_LEGACY)),  # 키가 없으면 도입 전 체크포인트
             abrupt=d.get("abrupt"),
             abrupt_pre=d.get("abrupt_pre"),
+            abrupt_clf_b64=d.get("abrupt_clf_b64"),
         )
 
     def to_raw(self, var: str, y: np.ndarray) -> np.ndarray:
@@ -156,17 +179,19 @@ class FeatureSpace:
             "static_num": list(self.static_num),
             "abrupt": self.abrupt,
             "abrupt_pre": self.abrupt_pre,
+            "abrupt_clf_b64": self.abrupt_clf_b64,
             "logit_eps": TR.LOGIT_EPS,
         }
 
 
 def fit_feature_space(
     hist_obs: pd.DataFrame, target_obs: pd.DataFrame, hourly: pd.DataFrame, cases: pd.DataFrame,
-    stays: pd.DataFrame, train_stays: set[int],
+    stays: pd.DataFrame, train_stays: set[int], use_pre_context: bool = False,
 ) -> FeatureSpace:
     """중심/척도와 범주 사전을 학습 분할 자료로만 정한다(4.1)."""
     hist_vars = sorted(hist_obs["var"].unique())
-    fs = FeatureSpace(hist_vars=hist_vars)
+    static_num = STATIC_NUM_EXTENDED if use_pre_context else STATIC_NUM_DEFAULT
+    fs = FeatureSpace(hist_vars=hist_vars, static_num=static_num)
     h = hist_obs[hist_obs.stay_id.isin(train_stays)]
     for v, g in h.groupby("var"):
         fs.hist_scalers[v] = TR.Scaler.fit(TR.hist_transform(v).forward(g.value.to_numpy()))
@@ -209,6 +234,9 @@ def static_frame(cases: pd.DataFrame, stays: pd.DataFrame) -> pd.DataFrame:
     out["icu_elapsed_log1p_h"] = np.log1p((cases.t0 - cases.intime) / pd.Timedelta(hours=1))
     if "prior_imv_episodes" in cases:
         out["prior_imv_log1p"] = np.log1p(cases.prior_imv_episodes.to_numpy(dtype=float))
+    for c in STATIC_NUM_CONTEXT:
+        if c in cases.columns:
+            out[c] = cases[c].to_numpy(dtype=float)
     for c in FeatureSpace.STATIC_CAT:
         out[c] = cases.stay_id.map(s[c]).astype(str).to_numpy()
     return out
@@ -237,6 +265,13 @@ class CaseAssembler:
 
         self.abrupt_ref = AbruptReference.from_dict(fs.abrupt)
         self._abrupt_cache: dict[int, float] = {}
+        self.abrupt_clf = None  # AbruptClassifierSuite(있으면 example 조립 시 전략별 예측 부착)
+        if fs.abrupt_clf_b64:
+            import base64
+            from ventflow.guidance.abrupt_classifier import AbruptClassifierSuite
+
+            self.abrupt_clf = AbruptClassifierSuite.from_bytes(base64.b64decode(fs.abrupt_clf_b64.encode("ascii")))
+        self._clf_cache: dict[tuple[int, int], tuple[np.ndarray, np.ndarray]] = {}
         self.cases = cases
         self.state_queries = True  # False: support_state·death 질의를 만들지 않는다(이산 상태 사슬 학습)
         self.t0h = hours(cases.t0)
@@ -363,6 +398,8 @@ class CaseAssembler:
             q_var.append(np.full(ok.sum(), fs.out_codes[name]))
             q_val.append(self._out_value(name, arr[1:][ok].astype(float), rng))
 
+        act = int(c.action)
+        clf_extra = self.clf_inputs(i, act)
         return CaseExample(
             hist_var=var[m].astype(np.int64),
             hist_value=self.hist_norm[a:b][m],
@@ -373,13 +410,24 @@ class CaseAssembler:
             query_time=np.concatenate(q_time).astype(np.float32),
             query_var=np.concatenate(q_var).astype(np.int64),
             query_value=np.concatenate(q_val).astype(np.float32),
-            strategy=int(c.action),
+            strategy=act,
             group_id=int(c.subject_id),
             state_path=state_path(self.hourly_ss[i], self.hourly_death[i]),
             abrupt=self.abrupt_score(i),
             abrupt_pre=self.abrupt_pre(i),
+            **clf_extra,
             **self.treat_target(i),
         )
+
+    def clf_inputs(self, i: int, strategy: int) -> dict:
+        """분포형 급변·악화 분류기가 연결되어 있으면 (clf_feat, abrupt_cdf)를 돌려준다."""
+        if self.abrupt_clf is None:
+            return {}
+        key = (int(i), int(strategy))
+        if key not in self._clf_cache:
+            self._clf_cache[key] = self.abrupt_clf.case_arrays(self, int(i), int(strategy))
+        cf, cdf = self._clf_cache[key]
+        return {"clf_feat": cf, "abrupt_cdf": cdf}
 
     def treat_target(self, i: int) -> dict:
         """사례 i의 처치 경로 [24](진정제 + 2·승압제, 사망·관측 끝 뒤 −1)와 t₀ 직전 창의 처치. 자료가 없으면 빈 dict."""

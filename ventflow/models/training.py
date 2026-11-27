@@ -90,8 +90,9 @@ def evaluate_nll_parts(model: ProFITi, examples: list[CaseExample], cfg: TrainCo
     acc = {k: [0.0, 0.0] for k in ("weighted", "unweighted", "extubation", "maintain")}
     discrete = getattr(model.cfg, "discrete_states", False)
     if discrete:
-        acc.update(path=[0.0, 0.0], flow=[0.0, 0.0], path_weighted=[0.0, 0.0], flow_weighted=[0.0, 0.0])
-    abrupt = getattr(model.cfg, "abrupt_cond", False)
+        acc.update(path=[0.0, 0.0], flow=[0.0, 0.0], path_weighted=[0.0, 0.0], flow_weighted=[0.0, 0.0],
+                   path_ext=[0.0, 0.0])
+    abrupt = getattr(model.cfg, "abrupt_cond", False) and int(getattr(model.cfg, "abrupt_clf_bins", 0)) == 0
     treat = getattr(model.cfg, "treat_chain", False)
     if abrupt:
         acc.update(abrupt=[0.0, 0.0])
@@ -112,6 +113,10 @@ def evaluate_nll_parts(model: ProFITi, examples: list[CaseExample], cfg: TrainCo
                 nk = parts[f"{k}_n"].to(w.dtype)
                 acc[k][0] += -parts[k].sum().item(); acc[k][1] += nk.sum().item()
                 acc[f"{k}_weighted"][0] += -(w * parts[k]).sum().item(); acc[f"{k}_weighted"][1] += (w * nk).sum().item()
+            m_ext = batch.strategy == 0
+            if m_ext.any():
+                acc["path_ext"][0] += -parts["path"][m_ext].sum().item()
+                acc["path_ext"][1] += parts["path_n"][m_ext].to(w.dtype).sum().item()
         if abrupt or treat:  # 사슬 성분(상태 사슬 + 처치 사슬 + 급변 점수 예측기)의 epoch 선택 기준
             both, nb = parts["path"].clone(), parts["path_n"].to(w.dtype).clone()
             for k, wk in (("treat", 1.0), ("abrupt", cfg.abrupt_weight)):
@@ -163,9 +168,9 @@ def fit(
                "val_nll_maintain": [], "epoch_seconds": []}
     part_keys = ["unweighted", "extubation", "maintain"]
     if getattr(model.cfg, "discrete_states", False):
-        part_keys += ["path", "flow"]
-        history.update(val_nll_path=[], val_nll_flow=[])
-    if getattr(model.cfg, "abrupt_cond", False):
+        part_keys += ["path", "path_ext", "flow"]
+        history.update(val_nll_path=[], val_nll_path_ext=[], val_nll_flow=[])
+    if getattr(model.cfg, "abrupt_cond", False) and int(getattr(model.cfg, "abrupt_clf_bins", 0)) == 0:
         part_keys += ["abrupt"]
         history.update(val_nll_abrupt=[])
     if getattr(model.cfg, "treat_chain", False):
@@ -205,7 +210,8 @@ def fit(
         for k in part_keys:
             history[f"val_nll_{k}"].append(parts[k])
         history["epoch_seconds"].append(time.time() - t0)
-        extra = f", 상태 사슬 {parts['path']:.4f}/시각, 연속 {parts['flow']:.4f}/질의" if "path" in parts else ""
+        extra = (f", 상태 사슬 {parts['path']:.4f}/시각(발관 {parts['path_ext']:.4f}), 연속 {parts['flow']:.4f}/질의"
+                 if "path" in parts else "")
         if "treat" in parts:
             extra += f", 처치 사슬 {parts['treat']:.4f}/시각"
         if "abrupt" in parts:

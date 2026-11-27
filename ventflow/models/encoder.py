@@ -78,6 +78,17 @@ class ProFITiConfig:
     fm_steps: int = 16  # 생성 때 중점법 적분 단계 수(평가에서 바꿀 수 있다)
     # classifier-free guidance: 학습 때 흐름 쪽 전략 조건을 이 확률로 "모름"(학습되는 null 임베딩)으로 바꾼다.
     cfg_drop: float = 0.0
+    # 발관 예측 보강 및 분포형 급변 분류기 결합(exp-extubation-sofa-abrupt):
+    # - query_anchor_cond: 질의 조건 h_k에 해당 출력 변수의 직전 anchor [값, 경과시간, 유무]와 전략 임베딩을 직접 주입
+    # - strategy_heads: StateDecoder·TreatDecoder에 전략 임베딩을 매 시각 직접 넣고 발관/유지 전용 출력 head 분리
+    # - clf_cond_dim: 발관 전 분류기 요약 특성(clf_feat) 차원(0이면 안 씀)
+    # - abrupt_clf_bins: 분포형 급변 분류기의 구간 수(0이면 내부 정규분포 head 사용, >0이면 계층화 역CDF 표집)
+    # - abrupt_var_film: 변수별·anchor 상대 급변 FiLM 변조
+    query_anchor_cond: bool = False
+    strategy_heads: bool = False
+    clf_cond_dim: int = 0
+    abrupt_clf_bins: int = 0
+    abrupt_var_film: bool = False
 
     def to_dict(self) -> dict:
         d = asdict(self)
@@ -167,6 +178,11 @@ class ConditionEncoder(nn.Module):
 
         self.query_var_emb = nn.Embedding(cfg.n_out_vars, d)
         self.time_enc = TimeEncoding(d, cfg.horizon_hours)
+        if getattr(cfg, "query_anchor_cond", False):
+            self.query_anchor_proj = nn.Linear(3, d)
+            self.query_strat_emb = nn.Embedding(3, d) if cfg.n_strategies > 0 else None  # 0 발관, 1 유지, 2 미지정
+        else:
+            self.query_anchor_proj = self.query_strat_emb = None
         if cfg.query_self_attn:
             dec_layer = nn.TransformerDecoderLayer(
                 d, cfg.n_heads, cfg.dim_ff, cfg.dropout, batch_first=True, norm_first=True
@@ -226,9 +242,17 @@ class ConditionEncoder(nn.Module):
         query_time: torch.Tensor,
         query_var: torch.Tensor,
         query_mask: torch.Tensor,
+        anchor: torch.Tensor | None = None,
+        strategy: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """질의별 조건 h [B, Q, d]."""
         q = self.query_var_emb(query_var) + self.time_enc(query_time)
+        if self.query_anchor_proj is not None and anchor is not None:
+            idx = query_var.clamp(0, self.cfg.n_out_vars - 1).unsqueeze(-1).expand(-1, -1, 3)
+            q = q + self.query_anchor_proj(anchor.gather(1, idx))
+            if self.query_strat_emb is not None and strategy is not None:
+                st_idx = torch.where(strategy < 0, torch.full_like(strategy, 2), strategy.clamp(0, 1))
+                q = q + self.query_strat_emb(st_idx).unsqueeze(1)
         if not self.cfg.query_self_attn:
             for layer in self.decoder:
                 q = layer(q, memory, ~memory_valid)

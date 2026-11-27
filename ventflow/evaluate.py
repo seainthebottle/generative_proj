@@ -410,6 +410,8 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="ProFITi 채점")
     ap.add_argument("--run", default="profiti_base")
     ap.add_argument("--classifier", default=None, help="전략 분류기 실행 이름. 주면 기반 모델 + guidance로 채점")
+    ap.add_argument("--abrupt-guidance", default=None,
+                    help="분포형 급변 분류기 실행 이름(abrupt_classifier.py --run ...). 제안 표본을 급변 분류기 밀도 비로 사후 재표집(파일 이름 _abguide)")
     ap.add_argument("--cfg-w", type=float, default=1.0,
                     help="classifier-free guidance 세기 w(1이면 조건부 그대로). FM은 속도 결합, NF는 밀도 비 재표집"
                          "(제안 표본 --proposals개). 파일 이름 _cfgw<w>")
@@ -485,6 +487,24 @@ def main(argv=None) -> int:
     cases, hourly, stays, obs, fio2, vent, text = load_inputs(Path(args.m1), Path(args.m2), extra.get("limit_patients"), args.seed)
     target_obs = build_target_obs(obs, fio2, vent, text)
     asm = CaseAssembler(fs, obs, target_obs, hourly, cases, stays)
+    if args.abrupt_guidance:
+        import pickle
+        from ventflow.features.abrupt import AbruptReference
+        from ventflow.guidance.abrupt_classifier import AbruptClassifierSuite
+        from ventflow.guidance.sampler import AbruptGuidedSampler
+
+        if sampler is not None:
+            ap.error("--abrupt-guidance는 --classifier·--constrained·--cfg-w와 함께 쓰지 않습니다.")
+        g_path = PROJECT_ROOT / "outputs" / args.abrupt_guidance / "abrupt_classifier.pkl"
+        with open(g_path, "rb") as fp:
+            g_pay = pickle.load(fp)
+        g_suite = AbruptClassifierSuite.from_bytes(g_pay["suite_bytes"])
+        g_ref = AbruptReference.from_dict(g_pay["abrupt_ref"])
+        sampler = AbruptGuidedSampler(
+            model, g_suite, g_ref, asm, fs, device, w=args.w, n_out=args.samples,
+            n_proposals=args.proposals, batch_size=args.batch_size, max_history=args.max_history,
+        )
+        print(f"사후 급변 Classifier Guidance: 모델 {args.run}, 분류기 {args.abrupt_guidance}, M={args.proposals}, w={args.w:g}")
     # 학습 때 검증 표집과 같은 규칙·seed
     pos = sample_cases(cases, args.split, args.k, np.random.default_rng(args.seed + 1))
     if args.max_maintain is not None:  # 빠른 비교: 발관 사례는 모두, 유지 사례는 무작위 N개(seed 고정이라 모델끼리 같다)
@@ -552,7 +572,11 @@ def main(argv=None) -> int:
         else:
             chunk = [ensure_queries(ex, evt_pairs)[0] for ex in orig]
         if sampler is not None:  # 관찰된 전략으로 guidance 생성(7장: 실제 관측된 전략에서 채점)
-            per_ex, d = sampler.sample(chunk, [ex.strategy for ex in chunk], seed=args.seed + s)
+            if hasattr(sampler, "suite"):
+                per_ex, d = sampler.sample(chunk, [ex.strategy for ex in chunk], seed=args.seed + s,
+                                           positions=pos[s : s + args.batch_size])
+            else:
+                per_ex, d = sampler.sample(chunk, [ex.strategy for ex in chunk], seed=args.seed + s)
         else:  # 전략 조건 모델은 관찰된 전략으로 생성 + 정합성 필터. p(Y|H)는 그대로
             strategies = [ex.strategy for ex in chunk] if cond.conditional else None
             per_ex, d = cond.sample(chunk, strategies, args.samples, seed=args.seed + s)
@@ -579,6 +603,7 @@ def main(argv=None) -> int:
         bar.update(len(orig))  # 이 묶음의 생성·채점이 끝난 뒤
     bar.close()
     suffix = f"_w{args.w:g}" if sampler is not None and args.w != 1.0 and not args.constrained else ""
+    suffix += "_abguide" if args.abrupt_guidance else ""
     suffix += "_constrained" if args.constrained else ""
     suffix += f"_cfgw{args.cfg_w:g}" if args.cfg_w != 1.0 else ""
     if args.fm_steps and args.fm_steps != int(getattr(model.cfg, "fm_steps", 16)):  # 학습 설정과 다른 적분 단계 수

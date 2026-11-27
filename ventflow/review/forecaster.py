@@ -149,16 +149,19 @@ class ProFITiForecaster:
         for s in range(0, len(examples), self.batch_size):
             chunk = [replace(ex, strategy=strategy) for ex in examples[s : s + self.batch_size]]
             batch = collate_examples(chunk, max_queries=None, max_history=self.max_history, pad_multiple=64).to(self.device)
-            c = self.model.condition(batch)
-            mem, _ = self.model._state_memory(batch, c)
-            mu, sd = self.model.states.abrupt_dist(mem, batch.abrupt_pre)
+            mu, sd = self.model.predict_abrupt(batch)
             out.append(np.stack([mu.float().cpu().numpy(), sd.float().cpu().numpy()], axis=1))
         return np.concatenate(out, axis=0)
 
     # 실제 자료 → 사례 → 생성
     def sample(self, ctx, positions, grid, condition, n_samples, seed):
         asm = ctx.assembler(self.fs)
-        examples = [asm.example(int(p), rng=None) for p in positions]
+        examples = []
+        for p in positions:
+            ex = asm.example(int(p), rng=None)
+            if condition.strategy is not None and asm.abrupt_clf is not None and int(condition.strategy) != ex.strategy:
+                ex = replace(ex, strategy=int(condition.strategy), **asm.clf_inputs(int(p), int(condition.strategy)))
+            examples.append(ex)
         return self.sample_examples(examples, grid, condition, n_samples, seed)
 
     def sample_examples(

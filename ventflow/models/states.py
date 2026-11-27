@@ -164,9 +164,72 @@ class AbruptFiLM(nn.Module):
         return h * (1 + gamma) + beta
 
 
+class VarAbruptFiLM(nn.Module):
+    """변수·시각·직전 anchor·전략·분류기 특성을 모두 반영하는 강화 급변 FiLM 변조.
+
+    s의 비선형 부호/크기 특성 [s, |s|, ReLU(s), ReLU(-s)]을 함께 넣어 평탄한 경과(s < 0)와 급격한
+    이탈/악화(s > 0)가 출력 변수별·시간대별로 비대칭적인 평균 이동(β)과 변동 폭 증폭(γ)을 직접 만들게 한다.
+    """
+
+    def __init__(self, cfg: ProFITiConfig):
+        super().__init__()
+        d = cfg.d_model
+        self.n_out_vars = cfg.n_out_vars
+        self.s_nonlinear = nn.Linear(4, d)
+        self.s_unk = nn.Parameter(torch.zeros(d))
+        self.var_emb = nn.Embedding(cfg.n_out_vars, d)
+        self.time_enc = TimeEncoding(d, cfg.horizon_hours)
+        self.anc_proj = nn.Linear(3, d)
+        self.strat_emb = nn.Embedding(3, d)
+        c_dim = int(getattr(cfg, "clf_cond_dim", 0))
+        self.clf_proj = nn.Linear(c_dim, d) if c_dim > 0 else None
+        self.net = nn.Sequential(nn.Linear(3 * d, 2 * d), nn.GELU(), nn.Linear(2 * d, 2 * d))
+        nn.init.zeros_(self.net[-1].weight)
+        nn.init.zeros_(self.net[-1].bias)
+
+    def _s_vec(self, s: torch.Tensor | None, N: int, device, dtype) -> torch.Tensor:
+        if s is None:
+            return self.s_unk.to(dtype=dtype).unsqueeze(0).expand(N, -1)
+        known = torch.isfinite(s)
+        sv = torch.nan_to_num(s, nan=0.0).to(dtype=dtype)
+        feat4 = torch.stack([sv, sv.abs(), F.relu(sv), F.relu(-sv)], dim=-1)
+        e = self.s_nonlinear(feat4)
+        return torch.where(known.unsqueeze(-1), e, self.s_unk.to(dtype=dtype).expand_as(e))
+
+    def forward(
+        self,
+        h: torch.Tensor,
+        time: torch.Tensor,
+        s: torch.Tensor | None,
+        var: torch.Tensor | None = None,
+        anchor: torch.Tensor | None = None,
+        strategy: torch.Tensor | None = None,
+        clf_feat: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        N, Q, d = h.shape
+        ctx = self._s_vec(s, N, h.device, h.dtype)
+        if strategy is not None:
+            st = torch.where(strategy < 0, torch.full_like(strategy, 2), strategy.clamp(0, 1))
+            ctx = ctx + self.strat_emb(st)
+        if self.clf_proj is not None and clf_feat is not None and clf_feat.numel() > 0:
+            ctx = ctx + self.clf_proj(clf_feat.to(h.dtype))
+        ctx_q = ctx.unsqueeze(1).expand(-1, Q, -1)
+
+        vq = self.time_enc(time)
+        if var is not None:
+            vc = var.clamp(0, self.n_out_vars - 1)
+            vq = vq + self.var_emb(vc)
+            if anchor is not None:
+                anc_q = anchor.gather(1, vc.unsqueeze(-1).expand(-1, -1, 3))
+                vq = vq + self.anc_proj(anc_q.to(h.dtype))
+
+        gamma, beta = self.net(torch.cat([h, ctx_q, vq], dim=-1)).chunk(2, dim=-1)
+        return h * (1.0 + gamma) + beta
+
+
 class PathConditioner(nn.Module):
     """흐름 조건 h에 상태 경로를 넣는다. 질의 시각의 상태 임베딩 + 경로 토큰(24개)에 cross-attention.
-    abrupt_film이면 마지막에 급변 점수 FiLM을 더 건다."""
+    abrupt_film / abrupt_var_film이면 마지막에 급변 점수 FiLM을 더 건다."""
 
     def __init__(self, cfg: ProFITiConfig):
         super().__init__()
@@ -177,18 +240,39 @@ class PathConditioner(nn.Module):
         self.block = CrossBlock(d, cfg.n_heads, cfg.dim_ff, cfg.dropout)
         self.norm = nn.LayerNorm(d)
         self.s_emb = AbruptEmbed(d) if getattr(cfg, "abrupt_cond", False) else None
-        self.film = AbruptFiLM(d, cfg.horizon_hours) if getattr(cfg, "abrupt_film", False) else None
+        self.var_film = VarAbruptFiLM(cfg) if getattr(cfg, "abrupt_var_film", False) else None
+        self.film = (
+            AbruptFiLM(d, cfg.horizon_hours)
+            if getattr(cfg, "abrupt_film", False) and self.var_film is None
+            else None
+        )
+        c_dim = int(getattr(cfg, "clf_cond_dim", 0))
+        self.clf_proj = nn.Linear(c_dim, d) if c_dim > 0 else None
         self.register_buffer("hours", torch.arange(1, N_HOURS + 1, dtype=torch.float32), persistent=False)
 
-    def forward(self, h: torch.Tensor, time: torch.Tensor, path: torch.Tensor, s: torch.Tensor | None = None) -> torch.Tensor:
+    def forward(
+        self,
+        h: torch.Tensor,
+        time: torch.Tensor,
+        path: torch.Tensor,
+        s: torch.Tensor | None = None,
+        var: torch.Tensor | None = None,
+        anchor: torch.Tensor | None = None,
+        strategy: torch.Tensor | None = None,
+        clf_feat: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         """h [N, Q, d], time [N, Q], path [N, 24](-1 = 모름), s [N] 급변 점수 → [N, Q, d]."""
         p = torch.where(path < 0, torch.full_like(path, UNKNOWN), path)
         x = h + self.cur(p.gather(1, hour_index(time)))
         if self.s_emb is not None and s is not None:
             x = x + self.s_emb(s).unsqueeze(1)
+        if self.clf_proj is not None and clf_feat is not None and clf_feat.numel() > 0:
+            x = x + self.clf_proj(clf_feat.to(h.dtype)).unsqueeze(1)
         tok = self.tok(p) + self.time_enc(self.hours)
         out = self.norm(self.block(x, tok, path >= 0))
-        if self.film is not None and s is not None:
+        if self.var_film is not None:
+            out = self.var_film(out, time, s, var=var, anchor=anchor, strategy=strategy, clf_feat=clf_feat)
+        elif self.film is not None and s is not None:
             out = self.film(out, time, s)
         return out
 
@@ -235,13 +319,28 @@ class StateDecoder(nn.Module):
         self.prev_emb = nn.Embedding(N_STATES + 1, d)
         self.layers = nn.ModuleList(ChainLayer(d, cfg.n_heads, cfg.dim_ff, cfg.dropout) for _ in range(cfg.n_path_layers))
         self.head = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, N_STATES))
+        self.strategy_heads = bool(getattr(cfg, "strategy_heads", False))
+        if self.strategy_heads:
+            self.strat_emb = nn.Embedding(3, d)
+            self.head_ext = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, N_STATES))
+        else:
+            self.strat_emb = self.head_ext = None
+        self.clf_dim = int(getattr(cfg, "clf_cond_dim", 0))
+        if self.clf_dim > 0:
+            self.clf_proj = nn.Sequential(nn.Linear(self.clf_dim, d), nn.GELU(), nn.Linear(d, d))
+            n_out_heads = 2 * N_STATES if self.strategy_heads else N_STATES
+            self.clf_skip = nn.Linear(self.clf_dim, n_out_heads)
+            nn.init.zeros_(self.clf_skip.weight)
+            nn.init.zeros_(self.clf_skip.bias)
+        else:
+            self.clf_proj = self.clf_skip = None
+        self.uses_ext_clf = int(getattr(cfg, "abrupt_clf_bins", 0)) > 0
         if getattr(cfg, "abrupt_cond", False):
             self.s_emb = AbruptEmbed(d)
-            # 급변 점수 예측기 p(s | H, a): 이력 memory의 정적 토큰(전략 포함)에서 정규분포의 평균·로그 표준편차
-            # abrupt_pre_dim > 0이면 t₀ 이전 구간 통계를 정적 토큰 표현 뒤에 이어 붙인다(strategy_v8)
-            # (없으면 예전 구조 그대로: v6·v7 체크포인트의 매개변수 이름이 같아야 읽힌다)
             self.pre_dim = int(getattr(cfg, "abrupt_pre_dim", 0))
-            if self.pre_dim:
+            if self.uses_ext_clf:
+                self.abrupt_norm = self.abrupt_head = None
+            elif self.pre_dim:
                 self.abrupt_norm = nn.LayerNorm(d)
                 self.abrupt_head = nn.Sequential(nn.Linear(d + self.pre_dim, d), nn.GELU(), nn.Linear(d, 2))
             else:
@@ -253,8 +352,17 @@ class StateDecoder(nn.Module):
         self.register_buffer("hours", torch.arange(1, N_HOURS + 1, dtype=torch.float32), persistent=False)
         self.register_buffer("causal", torch.triu(torch.ones(N_HOURS, N_HOURS, dtype=torch.bool), 1), persistent=False)
 
-    def abrupt_dist(self, memory: torch.Tensor, pre: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
-        """급변 점수 예측 분포: 평균 [B], 표준편차 [B]. pre [B, abrupt_pre_dim]: t₀ 이전 구간 통계."""
+    def abrupt_dist(
+        self,
+        memory: torch.Tensor,
+        pre: torch.Tensor | None = None,
+        clf_feat: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """급변 점수 예측 분포: 평균 [B], 표준편차 [B]. 외부 분포형 분류기 모드면 clf_feat[:, 0:2]를 돌려준다."""
+        if self.uses_ext_clf:
+            if clf_feat is None or clf_feat.shape[-1] < 2:
+                raise ValueError("분포형 급변 분류기 모델에는 batch.clf_feat가 필요합니다.")
+            return clf_feat[:, 0], clf_feat[:, 1].clamp(min=1e-3)
         x = memory[:, 0]
         if self.pre_dim:
             x = self.abrupt_norm(x)
@@ -264,41 +372,89 @@ class StateDecoder(nn.Module):
         out = self.abrupt_head(x)
         return out[:, 0], torch.exp(out[:, 1].clamp(-4, 2))
 
-    def logits(self, memory, memory_valid, prev: torch.Tensor, s: torch.Tensor | None = None) -> torch.Tensor:
+    def logits(
+        self,
+        memory,
+        memory_valid,
+        prev: torch.Tensor,
+        s: torch.Tensor | None = None,
+        strategy: torch.Tensor | None = None,
+        clf_feat: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         """prev [B, n, L], s [B, n] 급변 점수(없으면 무시) → [B, n, L, 6]."""
         L = prev.shape[-1]
         x = self.time_enc(self.hours[:L]) + self.prev_emb(prev)
         if self.s_emb is not None and s is not None:
             x = x + self.s_emb(s).unsqueeze(2)
+        if self.strat_emb is not None and strategy is not None:
+            st = torch.where(strategy < 0, torch.full_like(strategy, 2), strategy.clamp(0, 1))
+            x = x + self.strat_emb(st)[:, None, None, :]
+        if self.clf_proj is not None and clf_feat is not None and clf_feat.numel() > 0:
+            x = x + self.clf_proj(clf_feat.to(x.dtype))[:, None, None, :]
         for layer in self.layers:
             x = layer(x, memory, memory_valid, self.causal[:L, :L])
-        lg = self.head(x)
+        if self.head_ext is not None and strategy is not None:
+            lg_mnt = self.head(x)
+            lg_ext = self.head_ext(x)
+            is_ext = (strategy == 0)[:, None, None, None]
+            lg = torch.where(is_ext, lg_ext, lg_mnt)
+        else:
+            lg = self.head(x)
+        if self.clf_skip is not None and clf_feat is not None and clf_feat.numel() > 0:
+            sk = self.clf_skip(clf_feat.to(lg.dtype))
+            if self.strategy_heads and strategy is not None:
+                sk_ext, sk_mnt = sk.chunk(2, dim=-1)
+                sk = torch.where((strategy == 0).unsqueeze(-1), sk_ext, sk_mnt)
+            lg = lg + sk[:, None, None, :]
         forced = torch.full_like(lg, -1e9)
         forced[..., DEAD] = 0.0
         return torch.where((prev == DEAD).unsqueeze(-1), forced, lg)
 
-    def log_prob(self, memory, memory_valid, path: torch.Tensor, s: torch.Tensor | None = None
-                 ) -> tuple[torch.Tensor, torch.Tensor]:
+    def log_prob(
+        self,
+        memory,
+        memory_valid,
+        path: torch.Tensor,
+        s: torch.Tensor | None = None,
+        strategy: torch.Tensor | None = None,
+        clf_feat: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         prev = StatePathModel.previous(path)
-        lp = F.log_softmax(self.logits(memory, memory_valid, prev.unsqueeze(1),
-                                       None if s is None else s.unsqueeze(1))[:, 0], dim=-1)
+        lp = F.log_softmax(
+            self.logits(
+                memory, memory_valid, prev.unsqueeze(1),
+                None if s is None else s.unsqueeze(1),
+                strategy=strategy, clf_feat=clf_feat,
+            )[:, 0],
+            dim=-1,
+        )
         ll = lp.gather(-1, path.clamp(min=0).unsqueeze(-1)).squeeze(-1)
         free = (path >= 0) & (prev != DEAD)
         return torch.where(free, ll, torch.zeros_like(ll)).sum(-1), free.sum(-1)
 
     @torch.no_grad()
-    def sample(self, memory, memory_valid, u: torch.Tensor, s: torch.Tensor | None = None,
-               first_allowed: torch.Tensor | None = None) -> torch.Tensor:
+    def sample(
+        self,
+        memory,
+        memory_valid,
+        u: torch.Tensor,
+        s: torch.Tensor | None = None,
+        first_allowed: torch.Tensor | None = None,
+        strategy: torch.Tensor | None = None,
+        clf_feat: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         """u [B, n, 24] 균일 난수, s [B, n] 급변 점수 → 경로 [B, n, 24].
 
-        first_allowed [B, 6] bool: 주면 첫 시각(+1h) 상태를 이 집합으로 제한해 다시 정규화한다. 사슬이 자기회귀라
-        이후 시각은 그대로 이어 뽑으므로 p(S | H, S_1 ∈ 집합)에서 정확히 뽑는다(버리는 표본 없음)."""
+        first_allowed [B, 6] bool: 주면 첫 시각(+1h) 상태를 이 집합으로 제한해 다시 정규화한다."""
         B, n, _ = u.shape
         prev = torch.full((B, n, N_HOURS), UNKNOWN, dtype=torch.long, device=u.device)
         prev[..., 0] = START
         path = torch.empty((B, n, N_HOURS), dtype=torch.long, device=u.device)
         for h in range(N_HOURS):
-            p = torch.softmax(self.logits(memory, memory_valid, prev[..., : h + 1], s)[..., h, :], dim=-1)
+            p = torch.softmax(
+                self.logits(memory, memory_valid, prev[..., : h + 1], s, strategy=strategy, clf_feat=clf_feat)[..., h, :],
+                dim=-1,
+            )
             if h == 0 and first_allowed is not None:
                 p = p * first_allowed.unsqueeze(1).to(p.dtype)
                 p = p / p.sum(-1, keepdim=True).clamp(min=1e-12)
@@ -309,12 +465,21 @@ class StateDecoder(nn.Module):
         return path
 
     @torch.no_grad()
-    def first_probs(self, memory, memory_valid, s: torch.Tensor | None = None) -> torch.Tensor:
+    def first_probs(
+        self,
+        memory,
+        memory_valid,
+        s: torch.Tensor | None = None,
+        strategy: torch.Tensor | None = None,
+        clf_feat: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         """첫 시각(+1h) 상태 분포 [B, 6]. 상태 제약 조건화에서 p(S_1 ∈ 집합 | H)(전략의 확률) 진단에 쓴다."""
         B = memory.shape[0]
         prev = torch.full((B, 1, 1), START, dtype=torch.long, device=memory.device)
         sb = None if s is None else s[:, :1]
-        return torch.softmax(self.logits(memory, memory_valid, prev, sb)[:, 0, 0], dim=-1)
+        return torch.softmax(
+            self.logits(memory, memory_valid, prev, sb, strategy=strategy, clf_feat=clf_feat)[:, 0, 0], dim=-1
+        )
 
 
 class TreatDecoder(nn.Module):

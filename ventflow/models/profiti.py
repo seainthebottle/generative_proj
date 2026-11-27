@@ -255,9 +255,9 @@ class ProFITi(nn.Module):
             return c["memory"], c["memory_valid"]
         return self.state_encoder.encode_history(batch)
 
-    def _path_log_prob(self, mem, valid, path, s=None):
+    def _path_log_prob(self, mem, valid, path, s=None, strategy=None, clf_feat=None):
         if isinstance(self.states, StateDecoder):
-            return self.states.log_prob(mem, valid, path, s)
+            return self.states.log_prob(mem, valid, path, s, strategy=strategy, clf_feat=clf_feat)
         return self.states.log_prob(self.states.context(mem, valid), path)
 
     # ----- 질의 정렬 -----
@@ -276,7 +276,9 @@ class ProFITi(nn.Module):
         var = torch.gather(batch.query_var, 1, perm)
         mask = torch.gather(batch.query_mask, 1, perm)
         memory, memory_valid = self.encoder.encode_history(batch)
-        h = self.encoder.condition_queries(memory, memory_valid, time, var, mask)
+        h = self.encoder.condition_queries(
+            memory, memory_valid, time, var, mask, anchor=batch.anchor, strategy=batch.strategy
+        )
         return {"perm": perm, "time": time, "var": var, "mask": mask, "h": h,
                 "memory": memory, "memory_valid": memory_valid}
 
@@ -310,22 +312,34 @@ class ProFITi(nn.Module):
                 raise ValueError("이산 상태 사슬 모델에는 batch.state_path [B, 24]가 필요합니다.")
             mem, valid = self._state_memory(batch, c)
             s = None
+            uses_ext_clf = int(getattr(self.cfg, "abrupt_clf_bins", 0)) > 0
             if self.cfg.abrupt_cond:
                 s = batch.abrupt
                 if s.shape != (batch.batch_size,):
                     raise ValueError("급변 조건 모델에는 batch.abrupt [B]가 필요합니다.")
-                mu, sd = self.states.abrupt_dist(mem, batch.abrupt_pre)
-                known = torch.isfinite(s)
-                ll = -0.5 * ((torch.nan_to_num(s) - mu) / sd) ** 2 - torch.log(sd) - 0.5 * _LOG_2PI
-                out["abrupt"], out["abrupt_n"] = torch.where(known, ll, torch.zeros_like(ll)), known.long()
-            out["path"], out["path_n"] = self._path_log_prob(mem, valid, path, s)
+                if not uses_ext_clf:
+                    mu, sd = self.states.abrupt_dist(mem, batch.abrupt_pre, batch.clf_feat)
+                    known = torch.isfinite(s)
+                    ll = -0.5 * ((torch.nan_to_num(s) - mu) / sd) ** 2 - torch.log(sd) - 0.5 * _LOG_2PI
+                    out["abrupt"], out["abrupt_n"] = torch.where(known, ll, torch.zeros_like(ll)), known.long()
+            out["path"], out["path_n"] = self._path_log_prob(
+                mem, valid, path, s, strategy=batch.strategy, clf_feat=batch.clf_feat
+            )
             if self.treats is not None:
                 tp = batch.treat_path
                 if tp.shape != (batch.batch_size, N_HOURS):
                     raise ValueError("처치 사슬 모델에는 batch.treat_path [B, 24]가 필요합니다.")
                 out["treat"], out["treat_n"] = self.treats.log_prob(mem, valid, tp, batch.treat0, path)
                 h = self._with_treat(h, c["time"], unk(tp))
-            h = self.path_cond(h, c["time"], unk(path), s)
+            cf_flow = (
+                batch.clf_feat
+                if drop is None or batch.clf_feat.numel() == 0
+                else torch.where(drop.unsqueeze(-1), torch.zeros_like(batch.clf_feat), batch.clf_feat)
+            )
+            h = self.path_cond(
+                h, c["time"], unk(path), s,
+                var=c["var"], anchor=batch.anchor, strategy=fb.strategy, clf_feat=cf_flow,
+            )
         if fm:
             gen = None if self.training else torch.Generator().manual_seed(0)  # 검증 손실은 같은 τ·z로
             out["flow"] = cfm_loss(self.flow, y, h, fmask, gen)
@@ -411,23 +425,42 @@ class ProFITi(nn.Module):
         """급변 점수 예측 분포 p(s | H, a)의 평균 [B]과 표준편차 [B](진단용)."""
         if not self.cfg.abrupt_cond:
             raise ValueError("급변 조건 모델(--abrupt)이 아닙니다.")
+        if int(getattr(self.cfg, "abrupt_clf_bins", 0)) > 0:
+            return self.states.abrupt_dist(batch.static, batch.abrupt_pre, batch.clf_feat)
         c = self.condition(batch) if self.state_encoder is None else None
         mem, _ = self._state_memory(batch, c)
-        return self.states.abrupt_dist(mem, batch.abrupt_pre)
+        return self.states.abrupt_dist(mem, batch.abrupt_pre, batch.clf_feat)
 
     @torch.no_grad()
     def draw_abrupt(self, batch: ForecastBatch, n_samples: int, generator: torch.Generator | None = None,
                     cond: dict | None = None) -> torch.Tensor:
-        """생성에 쓸 급변 점수 [n_samples·B](표본 우선 순서). 예측 분포 N(μ, σ²)에서 뽑고 [−3, 3]으로 자른다.
+        """생성에 쓸 연속 급변 점수 [n_samples·B](표본 우선 순서).
 
-        abrupt_mode = "actual"이면 batch.abrupt를 쓴다(모르는 사례는 예측 분포에서). 실제 점수를 주면 생성이
-        그만큼 급격해지는지 보는 점검용이다(실제 미래 정보를 쓰므로 예측 성능 평가에는 쓰지 않는다).
+        - abrupt_clf_bins > 0이면 분포형 급변 분류기의 구간 확률(batch.abrupt_cdf)에서 계층화 역CDF 표집으로
+          연속 점수 s ∈ [-3, 3]를 뽑는다(수축 없는 꼬리 보존).
+        - 그 밖에는 내부 정규분포 N(μ, σ²)에서 뽑고 [-3, 3]으로 자른다.
+        - abrupt_mode = "actual"이면 batch.abrupt를 쓴다(구조 점검용).
         """
-        c = cond if cond is not None else self.condition(batch)
-        mem, _ = self._state_memory(batch, c)
-        mu, sd = self.states.abrupt_dist(mem, batch.abrupt_pre)
-        eps = torch.randn(n_samples, mem.shape[0], generator=generator).to(mem.device, mem.dtype)
-        s = (mu.unsqueeze(0) + sd.unsqueeze(0) * eps).clamp(-3.0, 3.0)  # [n, B]
+        B = batch.batch_size
+        n_bins = int(getattr(self.cfg, "abrupt_clf_bins", 0))
+        if n_bins > 0:
+            if batch.abrupt_cdf.shape != (B, n_bins):
+                raise ValueError(f"분포형 급변 분류기 모델에는 batch.abrupt_cdf [B, {n_bins}]가 필요합니다.")
+            from ventflow.guidance.abrupt_classifier import sample_continuous_from_bins_torch
+
+            # 사례별 계층화(stratified) 균일 난수: n_samples개 표본이 분류기 CDF 전 구간을 고르게 덮되 무작위 순열 적용
+            u_jit = torch.rand(n_samples, B, generator=generator)
+            strata = (torch.arange(n_samples, dtype=torch.float32).unsqueeze(1) + u_jit) / max(n_samples, 1)
+            perm_noise = torch.rand(n_samples, B, generator=generator)
+            order = torch.argsort(perm_noise, dim=0)
+            u = torch.gather(strata, 0, order).to(batch.abrupt_cdf.device, batch.abrupt_cdf.dtype)
+            s = sample_continuous_from_bins_torch(batch.abrupt_cdf, u)
+        else:
+            c = cond if cond is not None else self.condition(batch)
+            mem, _ = self._state_memory(batch, c)
+            mu, sd = self.states.abrupt_dist(mem, batch.abrupt_pre, batch.clf_feat)
+            eps = torch.randn(n_samples, mem.shape[0], generator=generator).to(mem.device, mem.dtype)
+            s = (mu.unsqueeze(0) + sd.unsqueeze(0) * eps).clamp(-3.0, 3.0)  # [n, B]
         if self.abrupt_mode == "actual":
             a = batch.abrupt.to(s.dtype).unsqueeze(0).expand_as(s)
             s = torch.where(torch.isfinite(a), a, s)
@@ -444,8 +477,10 @@ class ProFITi(nn.Module):
         u = torch.rand(n_samples * B, N_HOURS, generator=generator).to(mem.device, mem.dtype)
         if isinstance(self.states, StateDecoder):
             sb = None if s is None else s.reshape(n_samples, B).transpose(0, 1)  # [B, n]
-            p = self.states.sample(mem, valid, u.reshape(n_samples, B, N_HOURS).transpose(0, 1), sb,
-                                   first_allowed)  # [B, n, 24]
+            p = self.states.sample(
+                mem, valid, u.reshape(n_samples, B, N_HOURS).transpose(0, 1), sb,
+                first_allowed, strategy=batch.strategy, clf_feat=batch.clf_feat,
+            )  # [B, n, 24]
             return p.transpose(0, 1).reshape(n_samples * B, N_HOURS)
         if first_allowed is not None:
             raise ValueError("첫 상태 제약(first_allowed)에는 path_arch='decoder' 상태 사슬이 필요합니다.")
@@ -471,13 +506,16 @@ class ProFITi(nn.Module):
             raise ValueError("path_arch='decoder' 상태 사슬이 필요합니다.")
         c = self.condition(batch) if self.state_encoder is None else None
         mem, valid = self._state_memory(batch, c)
-        return self.states.first_probs(mem, valid)
+        return self.states.first_probs(mem, valid, strategy=batch.strategy, clf_feat=batch.clf_feat)
 
     def _sample_with_states(self, batch, c, z, h, mask, n, generator, first_allowed=None, h_null=None) -> torch.Tensor:
         """경로를 뽑고, 그 경로를 조건으로 연속 질의를 흐름에서 뽑은 뒤 상태 질의 자리를 채운다. [n·B, Q]"""
         s = self.draw_abrupt(batch, n, generator, cond=c) if self.cfg.abrupt_cond else None
         path = self.sample_paths(batch, n, generator, cond=c, s=s, first_allowed=first_allowed)
         time, var = self._expand(c["time"], n), self._expand(c["var"], n)
+        anc = self._expand(batch.anchor, n)
+        strat = self._expand(batch.strategy, n)
+        cf_exp = self._expand(batch.clf_feat, n) if batch.clf_feat.numel() > 0 else batch.clf_feat
         fmask = self.flow_mask(var, mask)
         B = batch.batch_size
         self.last_path = path.reshape(n, B, N_HOURS)
@@ -488,8 +526,12 @@ class ProFITi(nn.Module):
             if h_null is not None:
                 h_null = self._with_treat(h_null, time, torch.full_like(tpath, -1))
         if h_null is not None:  # 무조건 쪽: 전략·상태·처치 경로 모두 모름(학습의 cfg_drop과 같게)
-            h_null = self.path_cond(h_null, time, torch.full_like(path, -1), s)
-        hc = self.path_cond(h, time, path, s)
+            cf_zero = torch.zeros_like(cf_exp) if cf_exp.numel() > 0 else cf_exp
+            h_null = self.path_cond(
+                h_null, time, torch.full_like(path, -1), s,
+                var=var, anchor=anc, strategy=torch.full_like(strat, -1), clf_feat=cf_zero,
+            )
+        hc = self.path_cond(h, time, path, s, var=var, anchor=anc, strategy=strat, clf_feat=cf_exp)
         y = self._decode(z, hc, fmask, h_null)
         if h_null is not None and not self.is_fm:
             # NF: 정확한 밀도 비. CFGSampler가 [·]^(w−1)로 재표집해 p(Y|H,c)^w p(Y|H)^(1−w)에서 뽑는다
