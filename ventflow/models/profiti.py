@@ -1,11 +1,10 @@
 """ProFITi: 조건부 삼각 정규화 흐름(project_plan.md 5.2의 1단계).
 
-참고: Yalavarthy et al., "Probabilistic Forecasting of Irregularly Sampled Time Series with Missing
-Values via Conditional Normalizing Flows" (ProFITi). 질의 집합 Y = {(t_k, c_k, y_k)}의 공동 분포
-p(Y | H)를, 질의별 조건 h_k로 매개한 가역 변환 z = f(y; h)와 표준정규 기저 분포로 표현한다.
+출처: Yalavarthy et al., "Probabilistic Forecasting of Irregularly Sampled Time Series with Missing Values via Conditional Normalizing Flows" (ProFITi). 
+질의 집합 Y = {(t_k, c_k, y_k)}의 공동 분포 p(Y | H)를, 질의별 조건 h_k로 매개한 가역 변환 z = f(y; h)와 표준정규 기저 분포로 표현한다.
 
-흐름 한 블록 = [조건부 affine → SITA → Shiesh]. 마지막에 조건부 affine을 하나 더 둔다.
-- 조건부 affine: z_k = y_k · exp(s(h_k)) + t(h_k). 원소별.
+Flow 한 블록 = [조건부 affine --> SITA --> Shiesh]. 마지막에 조건부 affine을 하나 더 둔다.
+- Conditional affine: z_k = y_k · exp(s(h_k)) + t(h_k)
 - SITA(sorted invertible triangular attention): z = A y. A는 h로만 만든 하삼각 행렬이고 대각은 양수라
   가역이며 log|det| = Σ log A_kk. 질의를 (시각, 변수 ID) 순으로 정렬해 삼각 구조의 순서를 고정한다.
   비대각은 tanh 점수를 행마다 1 + Σ|점수|로 나누고 ρ·A_kk를 곱해 행 대각 우세(Σ_j |A_kj| < ρ·A_kk)로
@@ -117,33 +116,50 @@ class SITA(nn.Module):
         return torch.linalg.solve_triangular(A, z.unsqueeze(-1), upper=False).squeeze(-1)
 
 
+
 def _shiesh_core(x: torch.Tensor, c: float) -> torch.Tensor:
-    """asinh(e^c · sinh(x)). |x|가 크면 sign(x)·(|x| + c)로 근사해 overflow를 막는다(오차 ~e^-40)."""
-    xc = x.clamp(-_SHIESH_THRESHOLD, _SHIESH_THRESHOLD)
+    """Normalizing Flow를 사용하는 ProFiTi의 특성상 activation function은 다음 조건을 만족해야 한다.
+      - diffeomorphism (역함수를 사용하므로)
+      - f'(x) <> 0 (그래야 log|det ∂z/∂y|가 정의됨)
+      - 정의역과 치역이 모두 실수 전체 범위
+      - 비선형 (표현력 증대)
+    이를 만족하도록 설계된 함수가 Shiesh이다(논문 식 12):
+         Shiesh(u; b) = (1/b)·asinh(e^b · sinh(b·u)).
+    이 함수는 그 핵심인 g(x; c) = asinh(e^c · sinh(x))를 계산한다. Shiesh 클래스는 x = b·u, c = b로 부른 뒤
+    b로 나누며, 이 코드에서 b = 1로 고정되어 있으므로 Shiesh(u) = asinh(e · sinh(u))이다. g는 다음 성질을 가진다:
+    - 역함수: g⁻¹(x; c) = asinh(e^-c · sinh(x)) = g(x; -c). 그래서 Shiesh.inverse는 같은 함수에 c = -b를 넣는다.
+    - |x|가 작으면 g(x; c) ≈ e^c · sinh(x)이고, |x|가 크면 g(x; c) ≈ sign(x)·(|x| + c)이다.
+    - |x| > _SHIESH_THRESHOLD이면 sinh가 overflow해 엉뚱한 결과가 나오지 않도록 정확한 식 대신 sign(x)·(|x| + c)를 쓴다."""
+    xc = x.clamp(-_SHIESH_THRESHOLD, _SHIESH_THRESHOLD) # |x|가 큰 경우 overflow를 막기 위해 제한
     exact = torch.asinh(math.exp(c) * torch.sinh(xc))
     approx = torch.sign(x) * (x.abs() + c)
     return torch.where(x.abs() <= _SHIESH_THRESHOLD, exact, approx)
 
-
 def _shiesh_log_derivative(x: torch.Tensor, c: float) -> torch.Tensor:
-    """d/dx asinh(e^c sinh x)의 로그. |x|가 크면 0으로 수렴한다."""
+    """g(x; c) = asinh(e^c · sinh(x))의 로그 미분(flow의 log|det|에 들어간다).
+       g'(x) = e^c · cosh(x) / sqrt(1 + e^(2c) · sinh²(x))이므로
+       log g'(x) = c + log(cosh(x)) − 0.5·log(1 + e^(2c) · sinh²(x)).
+    |x| > _SHIESH_THRESHOLD에서는 g'(x) → 1이므로 0을 돌려준다(_shiesh_core의 근사 구간과 같다)."""
     xc = x.clamp(-_SHIESH_THRESHOLD, _SHIESH_THRESHOLD)
     exact = c + torch.log(torch.cosh(xc)) - 0.5 * torch.log1p(math.exp(2 * c) * torch.sinh(xc) ** 2)
     return torch.where(x.abs() <= _SHIESH_THRESHOLD, exact, torch.zeros_like(x))
 
-
 class Shiesh(nn.Module):
+    """Shiesh 함수를 이용한 forward와 inverse를 구현한 클래스"""
     def __init__(self, b: float = 1.0):
         super().__init__()
         self.b = b
 
     def forward(self, u, h, mask):
+        """ data  --> latent (학습)"""
         b = self.b
         v = _shiesh_core(b * u, b) / b
+        # logdet은 NF에서 change of variables 공식으로 log|det ∂z/∂y|에 들어간다. Shiesh는 원소별로 계산하므로 logdet = Σ log g'(u_k; b)이다.
         logdet = _masked(_shiesh_log_derivative(b * u, b), mask).sum(-1)
         return torch.where(mask, v, u), logdet
 
     def inverse(self, v, h, mask):
+        """ latent --> data (생성)"""
         b = self.b
         u = _shiesh_core(b * v, -b) / b
         return torch.where(mask, u, v)
