@@ -19,7 +19,7 @@ Observational data만으로 이런 counterfactual 비교를 시도하는 고전�
 
 | 목표 | 가설 (무엇으로 판정하는가) |
 |---|---|
-| (1) 불규칙·희소한 ICU 자료에 생성 모델 적용 | Irregular time series용 conditional flow를 쓰면 측정 시각이 제각각인 생리값의 24시간 경과를 LOCF(last observation carried forward)보다 정확하게 생성할 수 있다. |
+| (1) 불규칙·희소한 ICU 자료에 생성 모델 적용 | Irregular time series용 conditional flow를 쓰면 측정 시각이 제각각인 생리값의 24시간 경과를 LOCF(last observation carried forward)와, 마지막 값에 경과 시간별 잔차 분포를 더한 확률적 LOCF보다 정확하게(CRPS) 생성할 수 있다. |
 | (2) Observational data만으로 counterfactual 경과를 만드는 g-computation | 결정과 treatment를 조건으로 학습한 생성 모델에 다른 결정이나 치료를 대입하면, 그 intervention이 이루어졌을 때의 경과를 얻을 수 있다. |
 | (3) "Extubation"과 "유지" 두 결정의 24시간 시나리오 생성 | Guidance로 결정을 conditioning하면 드문 extubation 쪽도 유지 쪽처럼 관측 비율 baseline보다 정확한 시나리오를 만들 수 있다. |
 | (4) 연속 생성기로 Flow Matching(FM) 도입 | 같은 구조에서 FM을 쓰면 NF보다 유연한 분포를 표현할 수 있어 더 정확한 예측이 가능하다. |
@@ -56,21 +56,21 @@ ProFITi는 과거 이력과 '어떤 시각에 어떤 변수를 예측할지'를 
 | ProFITi에서 수정한 부분 | 원래 구조를 그대로 썼을 때 생긴 문제 |
 |---|---|
 | Respiratory support state·death를 flow 밖의 autoregressive categorical model로 분리 | Continuous flow와 dequantization으로 이산 state를 다루자 grid 생성에서 확률이 category 경계 밖으로 새어 나가 예측이 무너짐(state skill −0.8 ~ −1.9) |
-| Query 간 self-attention 제거 | 측정 빈도 패턴("자주 재는 환자 = 중증")을 학습해 생성 결과가 중증 쪽으로 치우침 |
+| Query 간 self-attention 제거 | 측정 빈도 패턴("자주 재는 환자 = 중증")을 학습해 생성 결과가 중증 쪽으로 치우침(12–24h CRPS/LOCF: FiO₂ 1.47, lactate 1.20, pH 1.05 → 제거 후 0.89, 0.94, 0.74) |
 | SITA의 off-diagonal 항을 row diagonal dominance($\sum_j \lvert A_{kj}\rvert < 0.9\,A_{kk}$)로 제한 | 학습 때보다 긴 grid query($K = 336$)를 생성할 때 inverse가 수치적으로 발산함 |
 | 결정 $a$와 시간별 treatment model 추가 | 기존 구조에는 counterfactual 조건을 넣을 경로가 없음 |
 
 전체 모델은 $p(Y \mid H, a) = p(S \mid H, a)\,p(T \mid S, H, a)\,p(Y_{\text{cont}} \mid S, T, H, a)$로 분해해 구현했다. Respiratory support state $S$와 treatment $T$는 시간별 autoregressive categorical model로, 연속 생리값 $Y_{\text{cont}}$는 NF 또는 FM으로 생성한다. 생성 시 실제 측정 시각을 그대로 query로 주면 측정 패턴 자체가 미래 정보를 누출(leakage)하게 되므로(예: FiO₂가 기록되었다는 사실만으로 산소 치료 중임을 알 수 있음), 시나리오 생성과 평가는 1시간 간격의 grid 위에 모든 변수를 올려놓고 수행했다.
 
-성능은 세 가지 지표로 평가했다. 시간별 6개 respiratory support state는 단순 관측 비율 baseline 대비 Brier score 개선 정도를 나타내는 skill score로 채점했고(0보다 크면 baseline보다 우수, 음수면 미달), reintubation·respiratory failure·death 같은 주요 event는 예측 발생 비율을 관측 비율과 비교했으며, 연속 생리값은 CRPS로 평가했다. Counterfactual 시나리오는 실제 관측값이 없어 검증할 수 없으므로, validation split(extubation 302건, 유지 4,301건)에서 실제로 관찰된 결정을 조건으로 사례당 표본 100개를 생성해 채점했다. Conditioning 방법과 treatment modeling 비교는 짧은 학습(12 epoch) 설정에서, NF 대 FM 비교와 최종 모델 평가는 early stopping까지 충분히 학습한 뒤 진행했다.
+성능은 세 가지 지표로 평가했다. 시간별 6개 respiratory support state는 단순 관측 비율 baseline 대비 Brier score 개선 정도를 나타내는 skill score로 채점했고(0보다 크면 baseline보다 우수, 음수면 미달), reintubation·respiratory failure·death 같은 주요 event는 예측 발생 비율을 관측 비율과 비교했으며, 연속 생리값은 실제 측정값을 그 시각이 속한 grid 시각의 생성 분포와 비교한 CRPS로 평가했다. 연속값 baseline은 LOCF(점 예측이므로 CRPS = 절대 오차)와, 마지막 값에 train split에서 모은 변수 × 경과 시간 구간별 잔차 분포를 더한 확률적 LOCF 두 가지이며, 48시간 이력에 해당 변수의 관측이 없는 질의(lactate 6%, 나머지 0–2%)는 비교에서 뺐다. 비율은 환자 평균의 비로 내고, 같은 환자의 decision point가 반복되므로 환자 단위 bootstrap(1,000회)으로 95% CI를 구했다. Counterfactual 시나리오는 실제 관측값이 없어 검증할 수 없으므로, 실제로 관찰된 결정을 조건으로 사례당 표본 100개를 생성해 채점했다. 평가 사례는 각 split의 extubation 전부와 환자당 유지 최대 4건이다(validation: extubation 302건, 유지 4,301건). 모델과 설정 선택은 모두 validation split에서 마쳤고, 목표 1의 최종 성능만 test split(extubation 247건, 유지 4,290건)에서 한 번 평가했다. Conditioning 방법과 treatment modeling 비교는 짧은 학습(12 epoch) 설정에서, NF 대 FM 비교와 최종 모델 평가는 early stopping까지 충분히 학습한 뒤 진행했다.
 
-## 4. 목표별 결과와 실패 원인 (validation split)
+## 4. 목표별 결과와 실패 원인 (§4.1의 연속값 성능은 test split, 나머지는 validation split)
 
 ### 4.1 목표 1: 불규칙·희소 자료의 생성
 
-첫 번째 가설은 ProFITi를 §3처럼 수정한 뒤에야, 그리고 비교적 자주 측정되는 변수들에서만 성립했다. 최종 NF 모델의 연속 생리값 CRPS는 LOCF의 절대 오차와 비교했을 때 대부분 0.60–0.81배 수준으로 개선되었다. 그러나 측정이 드문 변수일수록 개선 폭이 줄어들어 lactate는 0.87–0.92배에 그쳤고, FiO₂는 LOCF와 비슷한 약 1.0배 수준이었다.
+첫 번째 가설은 ProFITi를 §3처럼 수정한 뒤에야 성립했고, 확률적 LOCF와 비교하면 일부 변수에서만 성립했다. Test split에서 최종 NF 모델의 연속 생리값 12종 CRPS는 LOCF 절대 오차의 geometric mean 0.705배(95% CI 0.695–0.715)로 validation split(0.701배)과 같았다. 그러나 점 예측인 LOCF는 분포를 내는 어떤 모델이든 이기기 쉬운 상대다. 마지막 값에 경과 시간별 잔차 분포를 더한 확률적 LOCF 대비로는 개선이 0.895배(0.883–0.908)로 줄었고, 예측 시점이 멀수록 더 작아졌다(0–1시간 0.873배, 12–24시간 0.928배). 변수별로는 HR·MAP·RR·temperature·PaO₂·PaCO₂·RASS·GCS motor가 전 구간에서 0.72–0.95배로 앞섰다. 반면 FiO₂(6–24시간 1.12–1.22배)와 lactate(6–24시간 1.12–1.24배)는 확률적 LOCF보다 나빴고, pH와 SpO₂도 12–24시간에는 1.08–1.10배로 뒤졌다(부록 D.0). 이력을 조건으로 쓴 이득은 자주 측정되면서 시간에 따라 변하는 변수에서만 확인된 셈이다. 다만 뒤진 변수 중 lactate는 측정이 드물고 FiO₂는 의료진이 계단식으로 조정하는 설정값이어서, 원인이 sparsity인지 변수 자체의 변화 양상인지는 이 비교만으로 구분되지 않는다.
 
-Sparsity는 모델 성능뿐 아니라 평가 결과도 왜곡했다. 예를 들어 extubation 후 respiratory failure(ABG 기준)를 1시간 grid에서 6시간마다 판정하면 예측 발생률이 0.230으로 실제 관측(0.108)의 두 배가 넘었다. 반면 같은 표본을 실제 ABG가 측정된 시각(하루 평균 약 1.2회)에서만 판정하자 예측 비율이 0.131로 내려와 관측치에 훨씬 가까워졌다. 실제 임상에서는 검사를 자주 시행하지 않아 포착되지 않는 구간까지 grid 위에서 촘촘히 판정하면서 과대 예측처럼 보였던 셈이다.
+Sparsity는 모델 성능뿐 아니라 평가 결과도 왜곡했다(validation split). 예를 들어 extubation 후 respiratory failure(ABG 기준)를 1시간 grid에서 6시간마다 판정하면 예측 발생률이 0.230으로 실제 관측(0.108)의 두 배가 넘었다. 반면 같은 표본을 실제 ABG가 측정된 시각(하루 평균 약 1.2회)에서만 판정하자 예측 비율이 0.131로 내려와 관측치에 훨씬 가까워졌다. 실제 임상에서는 검사를 자주 시행하지 않아 포착되지 않는 구간까지 grid 위에서 촘촘히 판정하면서 과대 예측처럼 보였던 셈이다.
 
 ### 4.2 목표 2: g-computation
 
@@ -100,9 +100,9 @@ Observational data만으로 counterfactual 경과를 얻으려던 두 번째 목
 
 ## 5. 결론과 한계
 
-불규칙하고 희소한 ICU 자료의 경과 생성은 기존 ProFITi에서 이산 state 분리, query 간 self-attention 제거, row diagonal dominance 제약을 도입해 구현할 수 있었다. 그러나 observational data 기반의 g-computation은 positivity와 conditional exchangeability가 깨진 현실 데이터에서 extrapolation이 되었고, treatment 지정 시나리오는 generative order의 한계로 intervention이 아닌 conditioning에 머물렀다. Conditioning 기법 중 classifier guidance는 사실상 첫 state filter로 환원되었고 CFG($w > 1$)는 target distribution 자체를 왜곡했으며, extubation 시나리오는 direct conditioning을 했을 때만 baseline을 넘었다. 연속 생성기 비교에서도 FM은 velocity field의 bias로 인해 NF에 미치지 못했다. 이에 따라 최종 모델은 수정된 ProFITi(NF)에 direct conditioning과 시간별 state·treatment autoregressive categorical model을 결합한 구성으로 정리했다. 향후 treatment에 대한 진정한 intervention 효과를 추정하려면 state·treatment·생리값을 시각마다 번갈아 생성하는 sequential causal 구조가 필요하며, extubation 시나리오의 신뢰도를 높이려면 reintubation을 과소 예측하는 state model의 calibration이 뒷받침되어야 한다.
+불규칙하고 희소한 ICU 자료의 경과 생성은 기존 ProFITi에서 이산 state 분리, query 간 self-attention 제거, row diagonal dominance 제약을 도입해 구현할 수 있었다. 다만 확률적 LOCF를 넘은 것은 자주 측정되는 변수에서였고, lactate·FiO₂와 후반 pH·SpO₂에서는 넘지 못했다. 그러나 observational data 기반의 g-computation은 positivity와 conditional exchangeability가 깨진 현실 데이터에서 extrapolation이 되었고, treatment 지정 시나리오는 generative order의 한계로 intervention이 아닌 conditioning에 머물렀다. Conditioning 기법 중 classifier guidance는 사실상 첫 state filter로 환원되었고 CFG($w > 1$)는 target distribution 자체를 왜곡했으며, extubation 시나리오는 direct conditioning을 했을 때만 baseline을 넘었다. 연속 생성기 비교에서도 FM은 velocity field의 bias로 인해 NF에 미치지 못했다. 이에 따라 최종 모델은 수정된 ProFITi(NF)에 direct conditioning과 시간별 state·treatment autoregressive categorical model을 결합한 구성으로 정리했다. 향후 treatment에 대한 진정한 intervention 효과를 추정하려면 state·treatment·생리값을 시각마다 번갈아 생성하는 sequential causal 구조가 필요하며, extubation 시나리오의 신뢰도를 높이려면 reintubation을 과소 예측하는 state model의 calibration이 뒷받침되어야 한다.
 
-이 연구에는 몇 가지 한계도 남아 있다. Validation split의 extubation 사례가 302건으로 적고, 각 실험 비교를 single seed로만 수행했다. 실제로 같은 구조의 state model이라도 training seed에 따라 extubation state skill이 0.04–0.06 정도 달라졌기 때문에, 연속 생성기 비교는 이러한 변동의 영향을 받지 않는 연속 생리값 지표로 한정했다. 또한 FM은 기본 linear path 구성 하나만 시험해 다양한 변형을 비교하지 못했고, treatment 기록은 데이터셋에 저장 시각이 없어 leakage 차단이 완전하다고 보장하기 어렵다.
+이 연구에는 몇 가지 한계도 남아 있다. Validation split의 extubation 사례가 302건으로 적고, 각 실험 비교를 single seed로만 수행했다. 실제로 같은 구조의 state model이라도 training seed에 따라 extubation state skill이 0.04–0.06 정도 달라졌기 때문에, 연속 생성기 비교는 이러한 변동의 영향을 받지 않는 연속 생리값 지표로 한정했다. §3의 수정 중 row diagonal dominance 제약은 이 제약 없이 학습한 모델이 없어 효과를 수치로 비교하지 못했다. 또한 FM은 기본 linear path 구성 하나만 시험해 다양한 변형을 비교하지 못했고, treatment 기록은 데이터셋에 저장 시각이 없어 leakage 차단이 완전하다고 보장하기 어렵다.
 
 ---
 
@@ -124,6 +124,30 @@ Observational data만으로 counterfactual 경과를 얻으려던 두 번째 목
 - 전체 기록(RAW)과 AI·인간 기여 구분을 여기에 첨부한다.
 
 ## 부록 D. 세부 결과
+
+### D.0 최종 NF 모델 대 LOCF·확률적 LOCF (test split)
+
+CRPS 비율(1보다 작으면 모델이 나음). 괄호는 환자 단위 bootstrap 95% CI. 환자 수와 LOCF가 있는 질의 비율은 12–24h 기준이다.
+
+| 변수 | 환자 | LOCF 있는 질의 | LOCF 대비 0–1h / 6–12h / 12–24h | 확률적 LOCF 대비 0–1h | 6–12h | 12–24h |
+|---|---|---|---|---|---|---|
+| HR | 1071 | 100% | 0.69 / 0.66 / 0.67 | 0.90 (0.88, 0.92) | 0.89 (0.87, 0.91) | 0.92 (0.89, 0.94) |
+| MAP | 1070 | 100% | 0.62 / 0.61 / 0.63 | 0.82 (0.80, 0.85) | 0.83 (0.81, 0.85) | 0.87 (0.85, 0.89) |
+| RR | 1071 | 100% | 0.63 / 0.61 / 0.62 | 0.78 (0.76, 0.80) | 0.80 (0.78, 0.82) | 0.82 (0.81, 0.84) |
+| SpO₂ | 1070 | 100% | 0.68 / 0.71 / 0.85 | 0.84 (0.82, 0.87) | 0.91 (0.88, 0.94) | 1.10 (1.03, 1.17) |
+| Temperature | 1026 | 98% | 0.69 / 0.61 / 0.61 | 0.92 (0.89, 0.95) | 0.83 (0.80, 0.85) | 0.83 (0.81, 0.86) |
+| FiO₂ | 983 | 100% | 0.86 / 1.01 / 1.05 | 0.94 (0.87, 1.01) | 1.12 (1.08, 1.18) | 1.22 (1.16, 1.27) |
+| PaO₂ | 661 | 98% | 0.56 / 0.63 / 0.62 | 0.72 (0.62, 0.82) | 0.80 (0.76, 0.85) | 0.81 (0.76, 0.86) |
+| PaCO₂ | 661 | 98% | 0.68 / 0.68 / 0.69 | 0.91 (0.86, 0.95) | 0.93 (0.90, 0.96) | 0.95 (0.92, 0.97) |
+| pH | 665 | 98% | 0.68 / 0.73 / 0.78 | 0.92 (0.87, 0.96) | 1.00 (0.97, 1.04) | 1.08 (1.02, 1.14) |
+| Lactate | 462 | 94% | 0.89 / 1.00 / 0.90 | 1.09 (0.92, 1.30) | 1.24 (1.09, 1.41) | 1.12 (1.01, 1.24) |
+| GCS motor | 1059 | 100% | 0.82 / 0.70 / 0.67 | 0.88 (0.83, 0.93) | 0.78 (0.74, 0.82) | 0.76 (0.73, 0.80) |
+| RASS | 910 | 100% | 0.70 / 0.63 / 0.60 | 0.81 (0.76, 0.85) | 0.79 (0.76, 0.82) | 0.79 (0.77, 0.82) |
+| 12변수 geometric mean | | | 0.702 / 0.704 / 0.713 | 0.873 (0.852, 0.893) | 0.900 (0.885, 0.916) | 0.928 (0.910, 0.948) |
+
+- 전 구간 geometric mean: LOCF 대비 0.705(0.695, 0.715), 확률적 LOCF 대비 0.895(0.883, 0.908). Validation split은 각각 0.701, 0.893으로 같은 수준이다.
+- 결정별: extubation 0.598 / 0.791, 유지 0.711 / 0.900(LOCF / 확률적 LOCF 대비).
+- 확률적 LOCF의 경과 시간 구간(마지막 관측 → 질의 시각): 0–1, 1–3, 3–6, 6–12, 12–24, 24–48, 48h 이상. 잔차 분포는 train split 20,000 사례에서 모았다.
 
 ### D.1 NF 대 FM 변수별 비교 (validation split)
 
