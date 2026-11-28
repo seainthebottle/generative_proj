@@ -1,8 +1,8 @@
-# 부록 A. 핵심 코드 (각주 포함)
+# 부록 C. 핵심 코드 (각주 포함)
 
 저장소 소스에서 그대로 옮겼다(`python scripts/build_code_appendix.py`로 다시 만든다). 각 묶음 앞의 【주】는 보고서 본문과의 연결이고, 코드 안의 주석·docstring은 구현 의도다.
 
-## A.1 Element-wise conditional affine 변환(EL)
+## C.1 Element-wise conditional affine 변환(EL)
 
 【주 1】 ProFITi 논문 식 14. Query마다 조건 embedding h로부터 scale과 shift를 만들어 값 y를 변환한다. Log scale을 tanh로 ±3 안에 묶어 inverse가 수치적으로 안정되게 했다.
 
@@ -35,9 +35,9 @@ class ConditionalAffine(nn.Module):
         return (z - t) * torch.exp(-s)
 ```
 
-## A.2 SITA와 row diagonal dominance
+## C.2 SITA와 row diagonal dominance
 
-【주 2】 ProFITi 논문 식 8–10. Lower-triangular 행렬이므로 determinant는 대각 원소의 곱이고, inverse는 전진 대입으로 구한다. 이 연구는 각 행의 off-diagonal 절댓값 합을 대각 원소의 ρ = 0.9배 미만으로 묶어(row diagonal dominance), 학습 때보다 긴 grid query 목록을 생성할 때도 inverse가 발산하지 않게 했다(보고서 3.3절 표).
+【주 2】 ProFITi 논문 식 8–10. Lower-triangular 행렬이므로 determinant는 대각 원소의 곱이고, inverse는 전진 대입으로 구한다. 이 연구는 각 행의 off-diagonal 절댓값 합을 대각 원소의 ρ = 0.9배 미만으로 묶어(row diagonal dominance), 학습 때보다 긴 grid query 목록을 생성할 때도 inverse가 발산하지 않게 했다(보고서 부록 A.3 표).
 
 파일: `ventflow/models/profiti.py`
 
@@ -87,7 +87,7 @@ class SITA(nn.Module):
         return torch.linalg.solve_triangular(A, z.unsqueeze(-1), upper=False).squeeze(-1)
 ```
 
-## A.3 Shiesh activation
+## C.3 Shiesh activation
 
 【주 3】 ProFITi 논문 식 12–13. ODE ∂v/∂τ = tanh(b·v)의 해로 만든, invertible하고 실수 전체를 덮는 activation이다. Inverse와 log 미분이 닫힌 형태여서 exact log-likelihood 계산에 그대로 들어간다.
 
@@ -128,7 +128,7 @@ class Shiesh(nn.Module):
         return torch.where(mask, u, v)
 ```
 
-## A.4 Conditional triangular flow(profiti-block을 쌓은 f⁻¹)
+## C.4 Conditional triangular flow(profiti-block을 쌓은 f⁻¹)
 
 【주 4】 ProFITi 논문 식 15. EL → SITA → Shiesh block을 쌓고 끝에 EL을 하나 더 둔다. forward는 데이터 y를 base noise z로 보내며 z와 log-determinant를 돌려주고, inverse는 z에서 y를 만드는 생성 방향이다.
 
@@ -165,9 +165,9 @@ class ConditionalTriangularFlow(nn.Module):
         return z
 ```
 
-## A.5 Log-likelihood의 분해와 NF의 exact density
+## C.5 Log-likelihood의 분해와 NF의 exact density
 
-【주 5】 보고서 3.2절의 분해 log p(Y|H,a) = log p(S|H,a) + log p(T|S,H,a) + log p(Y_cont|S,T,H,a)를 구현한다. 세 성분(state 경로, treatment 경로, 연속 임상 변수)의 log-likelihood를 따로 계산하므로 epoch도 성분별로 고른다. 연속 임상 변수 생성기가 FM이면 그 성분의 log-likelihood 자리에 CFM loss의 −½배를 넣는다. _flow_log_density는 ProFITi 논문 식 3의 change-of-variables 공식이다.
+【주 5】 보고서 2장과 부록 A.2의 분해 log p(Y|H,a) = log p(S|H,a) + log p(T|S,H,a) + log p(Y_cont|S,T,H,a)를 구현한다. 세 성분(state 경로, treatment 경로, 연속 임상 변수)의 log-likelihood를 따로 계산하므로 epoch도 성분별로 고른다. 연속 임상 변수 생성기가 FM이면 그 성분의 log-likelihood 자리에 CFM loss의 −½배를 넣는다. _flow_log_density는 ProFITi 논문 식 3의 change-of-variables 공식이다.
 
 파일: `ventflow/models/profiti.py`
 
@@ -226,9 +226,9 @@ def _flow_log_density(self, y, h, fmask) -> torch.Tensor:
     return _masked(-0.5 * (z**2 + _LOG_2PI), fmask).sum(-1) + logdet
 ```
 
-## A.6 Generative order: state → treatment → 연속 임상 변수
+## C.6 Generative order: state → treatment → 연속 임상 변수
 
-【주 6】 보고서 4.2절에서 treatment 지정 생성이 실패한 원인이 이 순서에 있다. 모델은 24시간 respiratory support state 경로를 먼저 뽑고, 그 경로를 조건으로 treatment 경로를 뽑은 뒤, 마지막으로 같은 시각의 treatment를 조건으로 연속 임상 변수를 생성한다. 그래서 treatment를 지정해도 state 경로는 바뀌지 않고, 연속 임상 변수는 그 treatment를 받은 환자 집단으로 conditioning될 뿐이다(intervention이 아니다).
+【주 6】 보고서 3장과 부록 B.2에서 treatment 지정 생성이 실패한 원인이 이 순서에 있다. 모델은 24시간 respiratory support state 경로를 먼저 뽑고, 그 경로를 조건으로 treatment 경로를 뽑은 뒤, 마지막으로 같은 시각의 treatment를 조건으로 연속 임상 변수를 생성한다. 그래서 treatment를 지정해도 state 경로는 바뀌지 않고, 연속 임상 변수는 그 treatment를 받은 환자 집단으로 conditioning될 뿐이다(intervention이 아니다).
 
 파일: `ventflow/models/profiti.py`
 
@@ -262,9 +262,9 @@ def _sample_with_states(self, batch, c, z, h, mask, n, generator, first_allowed=
     return torch.where(var == self.cfg.death_var, dead, y)
 ```
 
-## A.7 State model의 생성과 첫 state 제약
+## C.7 State model의 생성과 첫 state 제약
 
-【주 7】 보고서 2.3절의 state-constrained conditioning. first_allowed로 첫 시각 state 분포를 결정 a와 양립하는 state 집합 S_a로 잘라 다시 정규화한 뒤, 이후 시각은 autoregressive하게 이어 뽑는다. 그 결과 p(Y | H, S₁ ∈ S_a)에서 버리는 표본 없이 정확히 뽑는다.
+【주 7】 보고서 2장의 state-constrained conditioning. first_allowed로 첫 시각 state 분포를 결정 a와 양립하는 state 집합 S_a로 잘라 다시 정규화한 뒤, 이후 시각은 autoregressive하게 이어 뽑는다. 그 결과 p(Y | H, S₁ ∈ S_a)에서 버리는 표본 없이 정확히 뽑는다.
 
 파일: `ventflow/models/states.py`
 
@@ -292,9 +292,9 @@ def sample(self, memory, memory_valid, u: torch.Tensor, s: torch.Tensor | None =
     return path
 ```
 
-## A.8 Treatment model의 생성과 treatment 지정
+## C.8 Treatment model의 생성과 treatment 지정
 
-【주 8】 시간별 treatment를 4개 범주(sedative 지속 주입 여부 + 2 × vasopressor 사용 여부로 부호화)로 뽑는다. fixed를 주면 그 시각의 treatment를 지정한 값으로 고정한다(보고서 4.2절의 treatment 지정 생성).
+【주 8】 시간별 treatment를 4개 범주(sedative 지속 주입 여부 + 2 × vasopressor 사용 여부로 부호화)로 뽑는다. fixed를 주면 그 시각의 treatment를 지정한 값으로 고정한다(보고서 부록 B.2의 treatment 지정 생성).
 
 파일: `ventflow/models/states.py`
 
@@ -323,9 +323,9 @@ def sample(self, memory, memory_valid, u: torch.Tensor, t0: torch.Tensor, spath:
     return torch.where(spath == DEAD, torch.full_like(out, -1), out)
 ```
 
-## A.9 Conditional Flow Matching과 classifier-free guidance
+## C.9 Conditional Flow Matching과 classifier-free guidance
 
-【주 9】 보고서 2.4절과 4.4절의 FM. Noise z와 데이터 y를 잇는 직선 경로 y_τ = (1−τ)z + τy 위에서 목표 속도 y − z를 regression으로 배우고, 생성할 때는 midpoint method로 적분한다. 조건을 모두 가린 embedding h_null을 주면 classifier-free guidance로 v_∅ + w(v_c − v_∅)를 쓴다(v_c: 조건부 velocity, v_∅: 조건 없는 velocity).
+【주 9】 보고서 2장과 부록 B.4의 FM. Noise z와 데이터 y를 잇는 직선 경로 y_τ = (1−τ)z + τy 위에서 목표 속도 y − z를 regression으로 배우고, 생성할 때는 midpoint method로 적분한다. 조건을 모두 가린 embedding h_null을 주면 classifier-free guidance로 v_∅ + w(v_c − v_∅)를 쓴다(v_c: 조건부 velocity, v_∅: 조건 없는 velocity).
 
 파일: `ventflow/models/fm.py`
 
@@ -388,9 +388,9 @@ def integrate(field: VelocityField, z: torch.Tensor, h: torch.Tensor, mask: torc
     return torch.where(mask, y, torch.zeros_like(y))
 ```
 
-## A.10 Classifier guidance
+## C.10 Classifier guidance
 
-【주 10】 보고서 2.3절의 classifier guidance. 결정 없이 학습한 모델에서 뽑은 proposal 표본 중 첫 시각 state가 결정 a와 모순되는 표본을 버리고(filter), 남은 표본을 classifier 확률로 importance resampling한다. 보고서 4.3절에서 classifier guidance가 보인 개선은 대부분 이 filter에서 왔다.
+【주 10】 보고서 2장의 classifier guidance. 결정 없이 학습한 모델에서 뽑은 proposal 표본 중 첫 시각 state가 결정 a와 모순되는 표본을 버리고(filter), 남은 표본을 classifier 확률로 importance resampling한다. 보고서 부록 B.3에서 classifier guidance가 보인 개선은 대부분 이 filter에서 왔다.
 
 파일: `ventflow/guidance/sampler.py`
 
@@ -445,9 +445,9 @@ def sample(self, examples: list[CaseExample], strategies, seed: int) -> tuple[li
     return outs, diags
 ```
 
-## A.11 State-constrained conditioning
+## C.11 State-constrained conditioning
 
-【주 11】 Classifier 없이 첫 state 제약(A.7)만으로 정확히 conditioning한다. 이론적으로 올바른 classifier는 indicator 1[S₁ ∈ S_a]이므로, classifier guidance(A.10)와 같은 분포를 겨냥한다.
+【주 11】 Classifier 없이 첫 state 제약(C.7)만으로 정확히 conditioning한다. 이론적으로 올바른 classifier는 indicator 1[S₁ ∈ S_a]이므로, classifier guidance(C.10)와 같은 분포를 겨냥한다.
 
 파일: `ventflow/guidance/sampler.py`
 
@@ -476,9 +476,9 @@ def sample(self, examples: list[CaseExample], strategies, seed: int) -> tuple[li
     return outs, diags
 ```
 
-## A.12 Grid 생성과 실제 ABG 시각 판정
+## C.12 Grid 생성과 실제 ABG 시각 판정
 
-【주 12】 보고서 3.2절과 4.1절. 실제 측정 시각 대신 1시간 grid × 모든 변수를 query로 생성해, 측정 패턴을 통한 미래 정보 누출을 막는다. 또한 같은 생성 표본으로 ABG 기준 event를 그 사례에서 실제로 ABG를 잰 시각에서만 다시 판정해, 관측과 판정 기회(측정 여부와 횟수)를 맞춘 결과를 따로 낸다.
+【주 12】 보고서 부록 A.2와 B.1. 실제 측정 시각 대신 1시간 grid × 모든 변수를 query로 생성해, 측정 패턴을 통한 미래 정보 누출을 막는다. 또한 같은 생성 표본으로 ABG 기준 event를 그 사례에서 실제로 ABG를 잰 시각에서만 다시 판정해, 관측과 판정 기회(측정 여부와 횟수)를 맞춘 결과를 따로 낸다.
 
 파일: `ventflow/evaluate.py`
 
@@ -534,9 +534,9 @@ def score_grid_case(ex, grid, samples: np.ndarray, fs, abg_every: float | None =
     return met_df, ev_rows, hs
 ```
 
-## A.13 Treatment를 지정한 생성(시나리오)
+## C.13 Treatment를 지정한 생성(시나리오)
 
-【주 13】 보고서 4.2절과 부록 D.3. 같은 seed로 treatment만 바꿔 생성해 시나리오끼리 state 경로와 base noise를 공유하게 하고(common random numbers), 사례별로 treatment 중단 시나리오와 유지 시나리오의 생성값 평균 차이('중단 − 유지')와 95% CI를 낸다.
+【주 13】 보고서 부록 B.2와 B.2.1. 같은 seed로 treatment만 바꿔 생성해 시나리오끼리 state 경로와 base noise를 공유하게 하고(common random numbers), 사례별로 treatment 중단 시나리오와 유지 시나리오의 생성값 평균 차이('중단 − 유지')와 95% CI를 낸다.
 
 파일: `ventflow/review/scenarios.py`
 
