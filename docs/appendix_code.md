@@ -754,34 +754,60 @@ class MixVelocityField(nn.Module):
 
 ## C.15 GP base noise와 모수 추정
 
-【주 15】 보고서 부록 A.4·B.1.2와 보충 자료 5.3. 같은 변수의 query끼리 ρ_v + (1 − ρ_v)·exp(−|Δt|/ℓ_v), 다른 변수끼리 0, 대각 1인 공분산의 Cholesky 인수로 독립 noise를 변환한다. 공분산은 query의 시각·변수로만 정해져 학습(cfm_loss)과 생성(integrate 앞)에서 같은 함수를 쓴다. ρ_v·ℓ_v는 학습 전에 직전 모델의 평균 head 잔차에서 같은 변수 짝의 상관을 시간 차이별로 모아 맞춘다(아래 fit_curve).
+【주 15】 보고서 부록 A.4·B.1.2와 보충 자료 5.3. 변수마다 시간 커널 K_w = ρ_w + (1 − ρ_w)·exp(−|Δt|/ℓ_w)의 독립 GP를 같은 시각 변수 간 상관 행렬 R의 대칭 제곱근 M = R^½로 섞은 공분산 Σ_w M[v_k, w]·M[v_j, w]·K_w(Δt)(linear model of coregionalization)의 Cholesky 인수로 독립 noise를 변환한다. 공분산은 query의 시각·변수로만 정해져 학습(cfm_loss)과 생성(integrate 앞)에서 같은 함수를 쓴다. ρ_v·ℓ_v는 학습 전에 직전 모델의 평균 head 잔차에서 같은 변수 짝의 상관을 시간 차이별로 모아 맞춘다(아래 fit_curve).
 
 파일: `ventflow/models/fm.py`
 
 ```python
 def gp_covariance(time: torch.Tensor, var: torch.Tensor, mask: torch.Tensor, rho: torch.Tensor,
-                  ell: torch.Tensor, nugget: torch.Tensor | None = None, jitter: float = GP_JITTER) -> torch.Tensor:
+                  ell: torch.Tensor, nugget: torch.Tensor | None = None, jitter: float = GP_JITTER,
+                  mix: torch.Tensor | None = None) -> torch.Tensor:
     """상관 base noise의 공분산 [N, Q, Q].
 
     time [N, Q](h), var [N, Q](변수 번호), mask [N, Q](True = 흐름 질의), rho·ell [V](변수별 공통 성분 비율, AR(1)
     시간 척도 h), nugget [V](η_v, None이면 0). 같은 변수의 서로 다른 흐름 질의끼리
     K = (1 − η_v)·[ρ_v + (1 − ρ_v)·exp(−|Δt|/ℓ_v)], 대각 1, 그 밖의 짝은 0, mask 밖 질의는 단위 행렬 행이다.
     반환 Σ = (1 − δ)·K + δ·I(대각 1). K는 (1 − η)·(상수 커널 + 지수 커널) + η·I라 양의 준정부호다.
+    mix [V, V](M = R^½, 행 노름 1)를 주면 흐름 질의의 모든 짝에 대해 K = Σ_w M[v_k, w]·M[v_j, w]·K_w(Δt)
+    (linear model of coregionalization). K_w는 변수 w의 위 커널(nugget 포함, 대각 1)이다.
     """
     v = var.clamp(0, rho.shape[0] - 1)
-    r, l = rho[v], ell[v]  # [N, Q]
     dt = (time[:, :, None] - time[:, None, :]).abs()
-    k = r[:, :, None] + (1 - r[:, :, None]) * torch.exp(-dt / l[:, :, None])
-    eye = torch.eye(time.shape[1], dtype=k.dtype, device=k.device).expand_as(k)
-    if nugget is not None:
-        k = torch.where(eye > 0, k, k * (1 - nugget[v][:, :, None]))
-    pair = (var[:, :, None] == var[:, None, :]) & mask[:, :, None] & mask[:, None, :]
+    eye = torch.eye(time.shape[1], dtype=dt.dtype, device=dt.device).expand_as(dt)
+    both = mask[:, :, None] & mask[:, None, :]
+
+    def kernel(r, l, nug):  # r·l·nug: 짝마다 쓸 변수의 모수 [N, Q, Q] 또는 스칼라
+        k = r + (1 - r) * torch.exp(-dt / l)
+        return k if nug is None else torch.where(eye > 0, k, k * (1 - nug))
+
+    if mix is None:
+        pair = (var[:, :, None] == var[:, None, :]) & both
+        rv, lv = rho[v][:, :, None], ell[v][:, :, None]
+        k = kernel(rv, lv, None if nugget is None else nugget[v][:, :, None])
+    else:
+        pair = both
+        k = torch.zeros_like(dt)
+        for w in range(mix.shape[1]):  # Σ_w m_w m_wᵀ ∘ K_w
+            m = mix[v, w]  # [N, Q]
+            if not torch.any(m != 0):
+                continue
+            kw = kernel(rho[w], ell[w], None if nugget is None else nugget[w])
+            k = k + m[:, :, None] * m[:, None, :] * kw
+    k = torch.where(pair, k, torch.zeros_like(k))
     return torch.where(pair, (1 - jitter) * k, torch.zeros_like(k)) + jitter * eye * pair + eye * ~pair
 ```
 
 ```python
+def coregionalization_mix(R: torch.Tensor) -> torch.Tensor:
+    """변수 간 상관 행렬 R(대각 1, 대칭 양의 준정부호) → 대칭 제곱근 M = R^½. M Mᵀ = R이라 M의 행 노름은 1이다."""
+    lam, U = torch.linalg.eigh(R.double())
+    return (U @ torch.diag(lam.clamp_min(0).sqrt()) @ U.T).to(R.dtype)
+```
+
+```python
 def correlated_noise(eps: torch.Tensor, time: torch.Tensor, var: torch.Tensor, mask: torch.Tensor,
-                     rho: torch.Tensor, ell: torch.Tensor, nugget: torch.Tensor | None = None) -> torch.Tensor:
+                     rho: torch.Tensor, ell: torch.Tensor, nugget: torch.Tensor | None = None,
+                     mix: torch.Tensor | None = None) -> torch.Tensor:
     """독립 표준 정규 eps [N, Q] → z = L·eps, L은 gp_covariance의 Cholesky 인수(mask 밖은 eps 그대로).
 
     생성에서는 한 사례의 표본 n개가 같은 (time, var, mask)를 가지므로 서로 다른 행만 분해한다.
@@ -792,14 +818,14 @@ def correlated_noise(eps: torch.Tensor, time: torch.Tensor, var: torch.Tensor, m
     Q = time.shape[1]
     dt = torch.float32 if eps.device.type == "mps" else torch.float64
     sig = gp_covariance(uniq[:, :Q].to(dt), uniq[:, Q:2 * Q].long(), uniq[:, 2 * Q:] > 0.5, rho.to(dt), ell.to(dt),
-                        None if nugget is None else nugget.to(dt))
+                        None if nugget is None else nugget.to(dt), mix=None if mix is None else mix.to(dt))
     L = torch.linalg.cholesky(sig)[inv]  # [N, Q, Q]
     return (L @ eps.to(dt).unsqueeze(-1)).squeeze(-1).to(eps.dtype)
 ```
 
 ## C.16 GP base noise 모수의 맞춤
 
-【주 16】 C.15의 ρ_v·ℓ_v를 맞추는 함수. 잔차를 변수별로 표준화한 뒤 같은 사례·같은 변수 query 짝의 상관을 시간 차이 구간별로 모으고, 짝 수 가중 최소제곱 격자 탐색으로 곡선을 맞춘다(보고서 부록 A.4).
+【주 16】 C.15의 ρ_w·ℓ_w와 변수 간 상관 행렬 R을 정하는 함수. 잔차를 변수별로 표준화한 뒤 같은 사례·같은 변수 query 짝의 상관을 시간 차이 구간별로 모으고, 짝 수 가중 최소제곱 격자 탐색으로 곡선을 맞춘다. R은 같은 사례에서 0.5시간 안에 잰 서로 다른 변수 짝의 잔차 상관으로 만들고 대각 1인 양의 정부호로 고친다(보고서 부록 A.4).
 
 파일: `ventflow/fit_fm_noise.py`
 
@@ -809,13 +835,7 @@ def pair_table(cases: list[tuple[np.ndarray, np.ndarray, np.ndarray]], n_vars: i
 
     잔차는 변수마다 전체 평균·SD로 표준화한 뒤, 같은 사례·같은 변수의 서로 다른 질의 짝(순서 없는 짝)을 모은다.
     """
-    allv = np.concatenate([c[1] for c in cases]) if cases else np.zeros(0, int)
-    alle = np.concatenate([c[2] for c in cases]) if cases else np.zeros(0)
-    mean, sd = np.zeros(n_vars), np.ones(n_vars)
-    for v in range(n_vars):
-        x = alle[allv == v]
-        if len(x) > 1:
-            mean[v], sd[v] = x.mean(), x.std() or 1.0
+    mean, sd = _standardize(cases, n_vars)
     nb = len(DT_EDGES) - 1
     acc = np.zeros((n_vars, nb, 7))  # n, Σdt, Σx, Σy, Σx², Σy², Σxy
     for t, var, e in cases:
@@ -848,7 +868,7 @@ def pair_table(cases: list[tuple[np.ndarray, np.ndarray, np.ndarray]], n_vars: i
 ```
 
 ```python
-def fit_curve(rows: list[dict], min_pairs: int) -> dict:
+def fit_curve(rows: list[dict], min_pairs: int, nugget: bool = True) -> dict:
     """Δt 구간별 상관 → η, ρ, ℓ(짝 수 가중 최소제곱, 격자 탐색). 짝이 모자라면 INDEPENDENT."""
     n = np.array([r["n"] for r in rows], float)
     if not len(rows) or n.sum() < min_pairs:
@@ -856,10 +876,73 @@ def fit_curve(rows: list[dict], min_pairs: int) -> dict:
     dt = np.array([r["dt"] for r in rows])
     c = np.clip(np.array([r["corr"] for r in rows]), -0.99, 0.999)
     base = RHO_GRID[:, None, None] + (1 - RHO_GRID[:, None, None]) * np.exp(-dt[None, None, :] / ELL_GRID[None, :, None])
-    pred = (1 - NUG_GRID[:, None, None, None]) * base[None]  # [η, ρ, ℓ, 구간]
+    ng = NUG_GRID if nugget else NUG_GRID[:1]
+    pred = (1 - ng[:, None, None, None]) * base[None]  # [η, ρ, ℓ, 구간]
     sse = (n * (pred - c) ** 2).sum(-1)
     a, b, k = np.unravel_index(np.argmin(sse), sse.shape)
     rmse = float(np.sqrt(sse[a, b, k] / n.sum()))
-    return {"nugget": float(NUG_GRID[a]), "rho": float(RHO_GRID[b]), "ell": float(ELL_GRID[k]), "fallback": False,
+    return {"nugget": float(ng[a]), "rho": float(RHO_GRID[b]), "ell": float(ELL_GRID[k]), "fallback": False,
             "pairs": int(n.sum()), "rmse": round(rmse, 4)}
+```
+
+```python
+def cross_pair_table(cases: list[tuple[np.ndarray, np.ndarray, np.ndarray]], n_vars: int) -> dict[tuple[int, int], list[dict]]:
+    """사례별 (time, var, e) → 변수 짝 (v, w)(v < w) → Δt 구간별 {dt, corr, n}. 같은 사례의 서로 다른 변수 짝, Δt ≤ 6h."""
+    mean, sd = _standardize(cases, n_vars)
+    nb = len(XDT_EDGES) - 1
+    acc = np.zeros((n_vars * n_vars, nb, 7))
+    for t, var, e in cases:
+        z = (e - mean[var]) / sd[var]
+        i, j = np.nonzero((var[:, None] < var[None, :]))
+        if not len(i):
+            continue
+        dt = np.abs(t[i] - t[j])
+        b = np.searchsorted(XDT_EDGES, dt, side="left") - 1
+        ok = (b >= 0) & (b < nb)
+        i, j, dt, b = i[ok], j[ok], dt[ok], b[ok]
+        key = var[i] * n_vars + var[j]
+        x, y = z[i], z[j]
+        for col, val in ((0, np.ones_like(dt)), (1, dt), (2, x), (3, y), (4, x * x), (5, y * y), (6, x * y)):
+            np.add.at(acc[:, :, col], (key, b), val)
+    out = {}
+    for key in range(n_vars * n_vars):
+        v, w = divmod(key, n_vars)
+        if v >= w:
+            continue
+        rows = []
+        for k in range(nb):
+            n, sdt, sx, sy, sxx, syy, sxy = acc[key, k]
+            if n < 2:
+                continue
+            mx, my = sx / n, sy / n
+            vx, vy = sxx / n - mx * mx, syy / n - my * my
+            if vx <= 0 or vy <= 0:
+                continue
+            rows.append({"dt": sdt / n, "corr": (sxy / n - mx * my) / np.sqrt(vx * vy), "n": int(n)})
+        if rows:
+            out[(v, w)] = rows
+    return out
+```
+
+```python
+def fit_cross(table: dict[tuple[int, int], list[dict]], n_vars: int, min_pairs: int) -> dict:
+    """같은 시각 구간(Δt ≤ 0.5h)의 변수 간 잔차 상관 → R(대각 1, 양의 정부호). 짝이 min_pairs보다 적은 변수 짝은 0.
+
+    고유값을 MIN_EIG 아래로 내려가지 않게 고친 뒤 대각을 1로 다시 맞춘다. amp는 고치기 전의 같은 시각 상관이다.
+    """
+    C = np.eye(n_vars)
+    amp = {}
+    for (v, w), rows in table.items():
+        first = [r for r in rows if r["dt"] <= XDT_EDGES[1]]
+        if not first or first[0]["n"] < min_pairs:
+            continue
+        a = float(np.clip(first[0]["corr"], -0.95, 0.95))
+        amp[(v, w)] = a
+        C[v, w] = C[w, v] = a
+    lam, U = np.linalg.eigh(C)
+    if lam.min() < MIN_EIG:
+        C = U @ np.diag(np.maximum(lam, MIN_EIG)) @ U.T
+        d = np.sqrt(np.diag(C))
+        C = C / d[:, None] / d[None, :]
+    return {"matrix": C, "amp": amp}
 ```
