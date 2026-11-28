@@ -85,7 +85,7 @@ outputs/<run>/ (체크포인트, 지표, 화면, 버전 관리 제외)
 
 ## 7. `guidance/`: 결정을 사후에 conditioning하는 생성
 
-결정 없이 학습한 $p(Y \mid H)$ 위에서 결정별 시나리오를 만드는 방법을 모았다. 이론은 [보충 자료](../docs/appendix_theory.md) §5를 본다.
+결정 없이 학습한 $p(Y \mid H)$ 위에서 결정별 시나리오를 만드는 방법을 모았다. 이론은 [보충 자료](../docs/appendix_theory.md) 4장을 본다.
 
 | 파일 | 역할 |
 |---|---|
