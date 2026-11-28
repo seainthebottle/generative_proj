@@ -286,6 +286,11 @@ class ProFITi(nn.Module):
             raise ValueError(f"generator: {gen}")
         # 연속 생성기. 이름은 둘 다 flow로 두어 성분(흐름) 구분·체크포인트 키 규칙을 같게 한다
         self.flow = make_velocity_field(cfg) if gen == "fm" else ConditionalTriangularFlow(cfg)
+        prior = getattr(cfg, "fm_prior", "none")
+        if prior not in ("none", "locf"):
+            raise ValueError(f"fm_prior: {prior}")
+        if prior != "none" and gen != "fm":
+            raise ValueError("fm_prior는 FM 생성기(generator = 'fm')에서만 쓴다.")
         if getattr(cfg, "cfg_drop", 0.0) > 0:
             if cfg.n_strategies == 0:
                 raise ValueError("cfg_drop(classifier-free guidance)은 전략 조건 모델에서만 쓴다.")
@@ -423,7 +428,8 @@ class ProFITi(nn.Module):
             h = self.path_cond(h, c["time"], unk(path), s)
         if fm:
             gen = None if self.training else torch.Generator().manual_seed(0)  # 검증 손실은 같은 τ·z로
-            out["flow"] = cfm_loss(self.flow, y, h, fmask, gen)
+            mu = self._fm_prior_mean(batch.anchor, c["var"])
+            out["flow"] = cfm_loss(self.flow, y if mu is None else y - mu, h, fmask, gen)
         else:
             out["flow"] = self._flow_log_density(y, h, fmask)
         out["flow_n"] = fmask.sum(-1)
@@ -438,11 +444,23 @@ class ProFITi(nn.Module):
     def is_fm(self) -> bool:
         return getattr(self.cfg, "generator", "nf") == "fm"
 
-    def _decode(self, z, h, fmask, h_null=None):
-        """기저 잡음 z → 연속 질의 값. NF는 역변환, FM은 ODE 적분(h_null이면 classifier-free guidance)."""
+    def _decode(self, z, h, fmask, h_null=None, mu=None):
+        """기저 잡음 z → 연속 질의 값. NF는 역변환, FM은 ODE 적분(h_null이면 classifier-free guidance).
+        mu [N, Q]를 주면(FM의 fm_prior) 적분 결과(y − μ 공간)에 μ를 더한다."""
         if self.is_fm:
-            return integrate(self.flow, z, h, fmask, self.fm_steps, h_null, self.cfg_w)
+            y = integrate(self.flow, z, h, fmask, self.fm_steps, h_null, self.cfg_w)
+            return y if mu is None else y + torch.where(fmask, mu, torch.zeros_like(mu))
         return self.flow.inverse(z, h, fmask)
+
+    def _fm_prior_mean(self, anchor: torch.Tensor, var: torch.Tensor) -> torch.Tensor | None:
+        """FM base noise의 중심 μ [N, Q](cfg.fm_prior = "locf"): 질의 변수의 마지막 정규화 관측값.
+        anchor [N, V_out, 3] = [마지막 값, log1p(경과 h), 관측 여부], var [N, Q]. 관측이 없으면 0. "none"이면 None.
+        μ는 이력에서만 정해지므로 classifier-free guidance의 무조건 쪽에도 같은 μ를 쓴다."""
+        if not self.is_fm or getattr(self.cfg, "fm_prior", "none") == "none":
+            return None
+        idx = var.clamp(0, anchor.shape[1] - 1).unsqueeze(-1).expand(-1, -1, anchor.shape[-1])
+        a = torch.gather(anchor, 1, idx)  # [N, Q, 3]
+        return a[..., 0] * a[..., 2]
 
     def log_prob(self, batch: ForecastBatch, abrupt_weight: float = 1.0) -> tuple[torch.Tensor, torch.Tensor]:
         """사례별 log p(Y | H) [B]와 로그우도에 들어간 항 수 [B](흐름 질의 + 상태 사슬 시각 + 급변 점수).
@@ -491,7 +509,9 @@ class ProFITi(nn.Module):
             y_sorted = self._sample_with_states(batch, c, z, h, mask, n_samples, generator,
                                                 first_allowed, h_null).reshape(n_samples, B, Q)
         else:
-            y_sorted = self._decode(z, h, mask, h_null).reshape(n_samples, B, Q)
+            mu = self._fm_prior_mean(batch.anchor, c["var"])
+            mu = None if mu is None else self._expand(mu, n_samples)
+            y_sorted = self._decode(z, h, mask, h_null, mu).reshape(n_samples, B, Q)
 
         perm = c["perm"].unsqueeze(0).expand(n_samples, B, Q)
         y = torch.empty_like(y_sorted).scatter_(-1, perm, y_sorted)
@@ -585,7 +605,7 @@ class ProFITi(nn.Module):
         if h_null is not None:  # 무조건 쪽: 전략·상태·처치 경로 모두 모름(학습의 cfg_drop과 같게)
             h_null = self.path_cond(h_null, time, torch.full_like(path, -1), s)
         hc = self.path_cond(h, time, path, s)
-        y = self._decode(z, hc, fmask, h_null)
+        y = self._decode(z, hc, fmask, h_null, self._fm_prior_mean(self._expand(batch.anchor, n), var))
         if h_null is not None and not self.is_fm:
             # NF: 정확한 밀도 비. CFGSampler가 [·]^(w−1)로 재표집해 p(Y|H,c)^w p(Y|H)^(1−w)에서 뽑는다
             self.last_log_ratio = (self._flow_log_density(y, hc, fmask)

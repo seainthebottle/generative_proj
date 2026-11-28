@@ -18,7 +18,7 @@
 |---|---|---|---|
 | 0 | 진단: `strategy_v10`(FM)과 `strategy_v9`(NF)를 실제 측정 시각 질의로 채점한다. 학습과 같은 측정 패턴을 보므로, 가설 A가 맞으면 FM의 치우침이 격자 채점보다 크게 준다. | 없음(평가만) | 명령 준비됨, 실행 전 |
 | 1 | 측정 패턴 차단: 중심은 질의별 pointwise 네트워크가, 질의 사이 상관은 잔차에 거는 유계 선형 mixing이 맡는 `MixVelocityField`. | `--fm-arch mix` | 구현됨(`strategy_v12`), 실행 전 |
-| 2 | 마지막 관측값 prior: base noise의 중심을 각 질의 변수의 마지막 관측값(anchor)으로 옮긴다. FM은 y − μ를 학습하고 생성 뒤 μ를 더한다. 운반 거리가 짧아져, FM이 특히 약했던 가까운 시점의 오차와 목표 속도의 분산이 줄 것으로 기대한다. | `--fm-prior locf` | 구현 예정(`strategy_v13`) |
+| 2 | 마지막 관측값 prior: base noise의 중심을 각 질의 변수의 마지막 관측값(anchor)으로 옮긴다. FM은 y − μ를 학습하고 생성 뒤 μ를 더한다. 운반 거리가 짧아져, FM이 특히 약했던 가까운 시점의 오차와 목표 속도의 분산이 줄 것으로 기대한다. | `--fm-prior locf` | 구현됨(`strategy_v13`), 실행 전 |
 | 3 | GCS motor·RASS 처리: 상한이 있는 이산형 변수를 범주형 head나 범위 변환으로 다룬다. NF 비교 조건도 바뀌므로, 2단계까지의 결과를 보고 정한다. | 미정 | 보류 |
 | 4 | NLL fine-tuning: ODE trace 적분으로 exact likelihood를 계산해 마지막 단계만 likelihood로 학습한다. 학습이 크게 느려 마감 안에는 어렵다. | 미정 | 보류 |
 
