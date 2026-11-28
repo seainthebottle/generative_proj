@@ -147,8 +147,8 @@ class SITA(nn.Module):
         scores = torch.tanh(self.q(h) @ self.k(h).transpose(1, 2) * self.scale)
         idx = torch.arange(Q, device=h.device) 
         strict_lower = idx[:, None] > idx[None, :] 
-        pair = mask[:, :, None] & mask[:, None, :] & strict_lower # QxQ 마스크 정사각 행렬을 만들고, 하삼각행령만 남긴다(쓰인 패딩을 제외하기 위해) 
-        diag = F.softplus(self.diag(h).squeeze(-1)) + self.eps # 대각은 softplus에 통과시켜 무조건 양수를 만든다. 그럼 가역행령이 된다. eps는 0에 가까운 작은 값으로, logdet 계산에서 log(0) 방지용이다.
+        pair = mask[:, :, None] & mask[:, None, :] & strict_lower # Q×Q 마스크를 만들고 엄격한 하삼각 부분만 남긴다(padding 질의가 낀 쌍은 제외한다)
+        diag = F.softplus(self.diag(h).squeeze(-1)) + self.eps # 대각은 softplus에 통과시켜 무조건 양수를 만든다. 그러면 A가 가역행렬이 된다. eps는 0에 가까운 작은 값으로, logdet 계산에서 log(0) 방지용이다.
         diag = torch.where(mask, diag, torch.ones_like(diag)) # padding 질의는 대각 1, 비대각 0으로 두어 항등 변환이 되게 한다
         w = torch.where(pair, scores, torch.zeros_like(scores))
         # 비대각의 크기 제한(norm = "row", 기본값, 원 논문에서 바꾼 부분):
