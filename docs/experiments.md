@@ -184,6 +184,15 @@ python -m ventflow.evaluate --run strategy_v18 --grid --batch-size 8 --samples 5
 | `heldout_pairs_val_mm1000_grid.csv`(v15 대 v18) | cross pH–PaCO₂ 상관(관측 −0.39), 같은 변수 lag1 상관이 v15 수준으로 유지되는가 |
 | `heldout_events_val_mm1000_grid.csv` | extubation 고탄산성(관측 4.2%), SpO₂ 저산소(관측 1.4%), 급변 경로 비율·AUROC, CRPS |
 
+v18 결과: 변수 간 상관은 재현했으나(pH–PaCO₂ −0.38) 경로가 거칠어(MAP sd_diff 1.37배) 문턱 event가 과대였다. 흐름 검증 손실이 epoch 16 뒤로 ±0.01 안에서 출렁여 선택 epoch(24)가 고정 학습률의 출렁임으로 정해진 탓으로 본다. v19는 학습률을 cosine으로 줄이고 흐름은 마지막 epoch를 쓴다.
+
+```powershell
+python -m ventflow.train --run strategy_v19 --strategy --discrete-states --derived-inputs all --treat-chain --generator fm --fm-arch mix --fm-prior locf --fm-noise gp --fm-noise-params outputs/strategy_v13/fm_noise_cross.json --cfg-drop 0.1 --epochs 60 --patience 15 --lr-cosine
+python -m ventflow.evaluate --run strategy_v19 --grid --batch-size 8 --samples 50 --max-maintain 1000 --fm-steps 16
+```
+
+v18 대비 `heldout_pairs`의 sd_diff_ratio(1 근처로), event 비율(호흡부전 `_abgobs` 관측 10.8%, 빈호흡 4.0%), 발관 급변 AUROC(v18 0.75)를 본다.
+
 ## 5단계. 화면 생성
 
 ```powershell

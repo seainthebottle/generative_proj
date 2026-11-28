@@ -109,6 +109,17 @@ def test_fm_mix_trains_and_samples():
     assert s.shape[:2] == (5, 4) and torch.isfinite(s[:, (b.query_var < 2) & b.query_mask]).all()
 
 
+def test_lr_cosine_uses_last_flow_epoch_without_early_stopping():
+    seed_everything(0)
+    train = _shift(_examples(64, seed=1, with_state_queries=False))
+    val = _shift(_examples(16, seed=2, with_state_queries=False))
+    m = ProFITi(_cfg(fm_arch="mix", query_self_attn=False))
+    hist = fit(m, train, val, TrainConfig(epochs=4, batch_size=32, lr=3e-3, patience=1, max_queries=32, lr_cosine=True),
+               select_device("cpu"), log=lambda s: None)
+    assert len(hist["val_nll_flow"]) == 4  # patience = 1이어도 끝까지 돈다
+    assert hist["best_epoch_flow"] == 4  # 흐름은 마지막 epoch
+
+
 def test_fm_prior_locf_mean_and_decode():
     """fm_prior = "locf": μ는 질의 변수의 anchor 마지막 값(관측 없으면 0)이고, 속도가 0이면 생성값 = z + μ."""
     torch.manual_seed(0)

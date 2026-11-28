@@ -41,6 +41,10 @@ class TrainConfig:
     ext_weight: float = 1.0
     # 급변 점수 항의 학습 가중(ProFITi.log_prob). 사슬 성분의 epoch 선택(pathall_weighted)에도 같은 가중을 쓴다.
     abrupt_weight: float = 1.0
+    # 학습률을 epochs에 걸쳐 cosine으로 0까지 줄인다. 이때 흐름 성분(또는 성분을 나누지 않는 모델 전체)은
+    # 검증 손실 최저 epoch 대신 마지막 epoch를 쓰고 early stopping 없이 epochs를 다 돈다.
+    # FM 검증 손실은 일찍 평평해져 최저 epoch가 고정 학습률의 출렁임으로 정해지기 때문이다.
+    lr_cosine: bool = False
 
 
 class _Collator:
@@ -158,6 +162,7 @@ def fit(
     model.to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
     pin = device.type == "cuda"
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=cfg.epochs) if cfg.lr_cosine else None
 
     history = {"train_nll": [], "val_nll": [], "val_nll_unweighted": [], "val_nll_extubation": [],
                "val_nll_maintain": [], "epoch_seconds": []}
@@ -198,6 +203,8 @@ def fit(
             loader.set_postfix(nll=f"{total / max(count, 1):.4f}", refresh=False)
 
         train_nll = total / max(count, 1)
+        if sched is not None:
+            sched.step()
         parts = evaluate_nll_parts(model, val_examples, cfg, device)
         val_nll = parts["weighted"]
         history["train_nll"].append(train_nll)
@@ -217,7 +224,7 @@ def fit(
             sd = model.state_dict()
             for c, b in comp.items():
                 v = parts["pathall_weighted"] if c == "path" and "pathall_weighted" in parts else parts[f"{c}_weighted"]
-                if v < b["val"]:
+                if v < b["val"] or (cfg.lr_cosine and c == "flow"):
                     b.update(val=v, epoch=epoch, stale=0,
                              state={k: t.detach().cpu().clone() for k, t in sd.items() if model.component_of(k) == c})
                 else:
@@ -226,7 +233,7 @@ def fit(
                 log(f"early stopping: 상태 사슬·흐름 모두 {cfg.patience} epoch 동안 검증 NLL 개선 없음")
                 break
             continue
-        if val_nll < best_val:
+        if val_nll < best_val or cfg.lr_cosine:
             best_val, best_epoch, stale = val_nll, epoch, 0
             best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
         else:

@@ -121,6 +121,8 @@ def main(argv=None) -> int:
     ap.add_argument("--batch-size", type=int, default=32)
     ap.add_argument("--lr", type=float, default=1e-3)
     ap.add_argument("--patience", type=int, default=5)
+    ap.add_argument("--lr-cosine", action="store_true",
+                    help="학습률을 epochs에 걸쳐 cosine으로 줄이고 흐름 성분은 마지막 epoch를 쓴다(early stopping 없음)")
     ap.add_argument("--k", type=int, default=4, help="환자별 유지 사례 표집 수(2.3)")
     ap.add_argument("--max-queries", type=int, default=256)
     ap.add_argument("--max-history", type=int, default=1024)
@@ -300,7 +302,7 @@ def main(argv=None) -> int:
     cfg = TrainConfig(
         epochs=args.epochs, batch_size=args.batch_size, lr=args.lr, patience=args.patience,
         max_queries=args.max_queries, max_history=args.max_history, seed=args.seed, ext_weight=args.ext_weight,
-        abrupt_weight=args.abrupt_weight,
+        abrupt_weight=args.abrupt_weight, lr_cosine=args.lr_cosine,
     )
     hist = fit(model, train_examples, val_examples, cfg, device)
 
