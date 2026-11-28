@@ -152,7 +152,7 @@ local mixing 정규화(계획 1b단계, [fm_plan.md](fm_plan.md)): `strategy_v12
 
 ```powershell
 python -m ventflow.evaluate --run strategy_v12 --batch-size 8 --samples 50 --max-maintain 1000 --fm-steps 16
-python -m ventflow.train --run strategy_v14 --strategy --discrete-states --derived-inputs all --treat-chain --generator fm --fm-arch mix --fm-mix-norm local --cfg-drop 0.1 --epochs 80 --patience 15
+python -m ventflow.train --run strategy_v14 --strategy --discrete-states --derived-inputs all --treat-chain --generator fm --fm-arch mix --fm-mix-norm local --fm-mix-window 24 --cfg-drop 0.1 --epochs 80 --patience 15
 python -m ventflow.evaluate --run strategy_v14 --grid --batch-size 8 --samples 50 --max-maintain 1000 --fm-steps 16
 ```
 
@@ -162,6 +162,22 @@ python -m ventflow.evaluate --run strategy_v14 --grid --batch-size 8 --samples 5
 | `heldout_events_val_mm1000_grid.csv`(v12 대 v14) | extubation `rf_tachypnea`·`rf_hypoxemic_spo2`·`respiratory_failure_abgobs`가 관측에 가까워지는가, CRPS(FM/NF)는 유지되는가 |
 
 결합 구조 진단(`heldout_pairs_*.csv`)은 모든 평가에서 나오므로, 기존 실행(v9, v10, v12)도 다시 평가하면 같은 표를 얻는다.
+
+상관 base noise(계획 2b단계, [fm_plan.md](fm_plan.md)): `strategy_v13`에 `--fm-noise gp`만 더한다. 모수는 v13의 평균 head
+잔차에서 먼저 추정한다(학습 분할 5,000 사례, 수 분). 1b단계(`strategy_v14`, local mixing)는 v12 격자 재평가에서 희석의 몫이
+작아 건너뛴다.
+
+```powershell
+python -m ventflow.fit_fm_noise --run strategy_v13
+python -m ventflow.train --run strategy_v15 --strategy --discrete-states --derived-inputs all --treat-chain --generator fm --fm-arch mix --fm-prior locf --fm-noise gp --fm-noise-params outputs/strategy_v13/fm_noise.json --cfg-drop 0.1 --epochs 80 --patience 15
+python -m ventflow.evaluate --run strategy_v15 --grid --batch-size 8 --samples 50 --max-maintain 1000 --fm-steps 16
+```
+
+| 비교 | 보는 것 |
+|---|---|
+| `fit_fm_noise` 출력 | 변수별 ρ·ℓ와 Δt별 잔차 상관, 맞춤 rmse(곡선이 자료를 따르는가) |
+| `heldout_pairs_val_mm1000_grid.csv`(v13 대 v15) | lag1 `sd_diff_ratio`가 1에 가까워지는가, `gen_persist`가 `obs_persist`에 가까워지는가(넘치면 ρ·ℓ 과대) |
+| `heldout_events_val_mm1000_grid.csv`, `heldout_forecast_val_mm1000_grid.csv` | extubation `rf_tachypnea`(관측 4.1%), `rf_hypoxemic_spo2`, CRPS(FM/NF)가 0.966 근처로 유지되는가 |
 
 ## 5단계. 화면 생성
 

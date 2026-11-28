@@ -39,6 +39,16 @@ NS = "datetime64[ns]"
 TREAT_VARS = ("tx_sedation", "tx_vasopressor")  # data/treatments.py의 이력 관측 변수
 
 
+def load_fm_noise(path: str, out_vars: list[str]) -> dict:
+    """fit_fm_noise.py가 쓴 모수 파일 → ProFITiConfig의 fm_noise_rho·fm_noise_ell(변수 번호 순).
+    파일에 없는 변수(상태·사망 등 흐름 밖)는 ρ = 0, ℓ = 1e-3(사실상 독립)."""
+    d = json.loads(Path(path).read_text(encoding="utf-8"))
+    rho = {v: float(d["vars"][v]["rho"]) for v in d["vars"]}
+    ell = {v: float(d["vars"][v]["ell"]) for v in d["vars"]}
+    return {"fm_noise_rho": tuple(rho.get(v, 0.0) for v in out_vars),
+            "fm_noise_ell": tuple(ell.get(v, 1e-3) for v in out_vars)}
+
+
 def load_inputs(m1: Path, m2: Path, limit_patients: int | None, seed: int):
     cases = pd.read_parquet(m1 / "cases.parquet")
     for c in ("t0", "vent_start", "vent_end", "intime", "outtime", "death_time"):
@@ -148,6 +158,11 @@ def main(argv=None) -> int:
                          "|Δt| ≤ --fm-mix-window, 다른 변수 |Δt| < --fm-mix-cross). 격자 생성에서 상관이 희석되지 않게")
     ap.add_argument("--fm-mix-window", type=float, default=3.0, help="local mixing: 같은 변수 이웃의 시간 폭(h, 이하)")
     ap.add_argument("--fm-mix-cross", type=float, default=1.0, help="local mixing: 다른 변수 이웃의 시간 폭(h, 미만)")
+    ap.add_argument("--fm-noise", default="iid", choices=["iid", "gp"],
+                    help="FM base noise 공분산. iid: 단위 행렬 | gp: 같은 변수 질의끼리 사례 공통 + 시간 AR(1) 상관"
+                         "(--fm-noise-params의 ρ·ℓ, models/fm.py)")
+    ap.add_argument("--fm-noise-params", default=None,
+                    help="--fm-noise gp의 모수 파일(python -m ventflow.fit_fm_noise가 쓴 fm_noise.json)")
     ap.add_argument("--fm-prior", default="none", choices=["none", "locf"],
                     help="FM base noise의 중심. none: N(0, I) | locf: 질의 변수의 마지막 관측값(anchor)을 중심으로")
     ap.add_argument("--fm-steps", type=int, default=16, help="FM 생성의 중점법 적분 단계 수")
@@ -160,6 +175,8 @@ def main(argv=None) -> int:
         ap.error("--fm-prior는 --generator fm에서만 쓴다.")
     if args.fm_mix_norm != "all" and (args.generator != "fm" or args.fm_arch != "mix"):
         ap.error("--fm-mix-norm은 --generator fm --fm-arch mix에서만 쓴다.")
+    if args.fm_noise == "gp" and (args.generator != "fm" or not args.fm_noise_params):
+        ap.error("--fm-noise gp에는 --generator fm과 --fm-noise-params가 필요하다.")
     if args.cfg_drop > 0 and (not args.strategy or not args.discrete_states):
         ap.error("--cfg-drop은 --strategy --discrete-states에서만 쓴다.")
     if args.treat_chain:
@@ -265,6 +282,8 @@ def main(argv=None) -> int:
         fm_mix_norm=args.fm_mix_norm,
         fm_mix_window=args.fm_mix_window,
         fm_mix_cross=args.fm_mix_cross,
+        fm_noise=args.fm_noise,
+        **(load_fm_noise(args.fm_noise_params, fs.out_vars) if args.fm_noise == "gp" else {}),
         fm_steps=args.fm_steps,
         cfg_drop=args.cfg_drop,
     )
@@ -304,6 +323,10 @@ def main(argv=None) -> int:
         "generator": args.generator,
         "fm_arch": args.fm_arch if args.generator == "fm" else None,
         "fm_prior": args.fm_prior if args.generator == "fm" else None,
+        "fm_noise": ({"kind": args.fm_noise, "params": args.fm_noise_params,
+                      "rho": dict(zip(fs.out_vars, cfg_model.fm_noise_rho)),
+                      "ell": dict(zip(fs.out_vars, cfg_model.fm_noise_ell))}
+                     if args.fm_noise == "gp" else None),
         "fm_mix": ({"norm": args.fm_mix_norm, "window": args.fm_mix_window, "cross": args.fm_mix_cross}
                    if args.generator == "fm" and args.fm_arch == "mix" else None),
         "cfg_drop": args.cfg_drop,

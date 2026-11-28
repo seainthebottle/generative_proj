@@ -25,6 +25,15 @@ ProFITi(정규화 흐름)와 같은 이력 인코더·질의별 조건 h_k·(시
     |Δt| ≤ fm_mix_window, 다른 변수는 |Δt| < fm_mix_cross)으로 제한해, 정규화에 들어가는 질의 수를 질의 집합의
     크기와 무관하게 묶는다. 이웃을 정하려면 질의 시각·변수가 필요해 forward·cfm_loss·integrate가 time·var를 받는다.
 
+- base noise(cfg.fm_noise): "iid"(기본)는 질의마다 독립인 N(0, 1)이다. 그러면 질의 사이 상관은 모두 velocity가
+  새로 만들어야 하는데, mix 구조의 mixing은 이를 충분히 만들지 못했다(strategy_v12·v13에서 같은 변수 1시간 lag
+  상관과 "2시간 연속" 기준 event가 관측보다 작음). "gp"는 같은 변수의 질의끼리 상관이 있는 가우시안 과정에서
+  z를 뽑는다: Cov(z_k, z_j) = ρ_v + (1 − ρ_v)·exp(−|t_k − t_j| / ℓ_v)(사례 공통 성분 + 시간 AR(1)), 다른 변수끼리는
+  0, 대각은 1이라 질의별 분포는 iid와 같다. ρ_v·ℓ_v는 학습 전에 조건부 잔차에서 추정해 고정한다(fit_fm_noise.py).
+  Σ는 질의 시각·변수로만 정해지고 y를 보지 않으므로 CFM의 학습 조건(z와 y가 독립)을 지키며, 가우시안 과정이라
+  질의를 더해도 기존 질의들의 결합 분포가 바뀌지 않는다(학습의 실제 측정 시각과 생성의 격자에서 같은 짝의 noise
+  상관이 같다).
+
 정확한 로그우도를 내지 않으므로 학습·epoch 선택의 "흐름 NLL" 자리에는 CFM 손실(−½·제곱 오차 합)을 둔다.
 모델 비교는 표본 기반 지표(격자 상태 Brier, event, CRPS)로 한다.
 """
@@ -155,6 +164,42 @@ class MixVelocityField(nn.Module):
         return torch.where(mask, v, torch.zeros_like(v))
 
 
+GP_JITTER = 1e-3  # Σ = (1 − δ)·K + δ·I: 같은 시각 중복 질의에서도 Cholesky가 되게 한다(대각은 1 그대로)
+
+
+def gp_covariance(time: torch.Tensor, var: torch.Tensor, mask: torch.Tensor, rho: torch.Tensor,
+                  ell: torch.Tensor, jitter: float = GP_JITTER) -> torch.Tensor:
+    """상관 base noise의 공분산 [N, Q, Q].
+
+    time [N, Q](h), var [N, Q](변수 번호), mask [N, Q](True = 흐름 질의), rho·ell [V](변수별 공통 성분 비율, AR(1)
+    시간 척도 h). 같은 변수의 흐름 질의끼리 K = ρ_v + (1 − ρ_v)·exp(−|Δt|/ℓ_v), 그 밖의 짝은 0, mask 밖 질의는 단위
+    행렬 행이다. 반환 Σ = (1 − δ)·K + δ·I(대각 1). K는 상수 커널과 지수 커널의 합이라 양의 준정부호다.
+    """
+    v = var.clamp(0, rho.shape[0] - 1)
+    r, l = rho[v], ell[v]  # [N, Q]
+    dt = (time[:, :, None] - time[:, None, :]).abs()
+    k = r[:, :, None] + (1 - r[:, :, None]) * torch.exp(-dt / l[:, :, None])
+    pair = (var[:, :, None] == var[:, None, :]) & mask[:, :, None] & mask[:, None, :]
+    eye = torch.eye(time.shape[1], dtype=k.dtype, device=k.device).expand_as(k)
+    return torch.where(pair, (1 - jitter) * k, torch.zeros_like(k)) + jitter * eye * pair + eye * ~pair
+
+
+def correlated_noise(eps: torch.Tensor, time: torch.Tensor, var: torch.Tensor, mask: torch.Tensor,
+                     rho: torch.Tensor, ell: torch.Tensor) -> torch.Tensor:
+    """독립 표준 정규 eps [N, Q] → z = L·eps, L은 gp_covariance의 Cholesky 인수(mask 밖은 eps 그대로).
+
+    생성에서는 한 사례의 표본 n개가 같은 (time, var, mask)를 가지므로 서로 다른 행만 분해한다.
+    가능하면 float64로 분해한다(MPS는 float32).
+    """
+    key = torch.cat([time, var.to(time.dtype), mask.to(time.dtype)], dim=-1)
+    uniq, inv = torch.unique(key, dim=0, return_inverse=True)
+    Q = time.shape[1]
+    dt = torch.float32 if eps.device.type == "mps" else torch.float64
+    sig = gp_covariance(uniq[:, :Q].to(dt), uniq[:, Q:2 * Q].long(), uniq[:, 2 * Q:] > 0.5, rho.to(dt), ell.to(dt))
+    L = torch.linalg.cholesky(sig)[inv]  # [N, Q, Q]
+    return (L @ eps.to(dt).unsqueeze(-1)).squeeze(-1).to(eps.dtype)
+
+
 def make_velocity_field(cfg: ProFITiConfig) -> nn.Module:
     """cfg.fm_arch에 맞는 velocity 네트워크. 키가 없는 예전 체크포인트는 "attn"."""
     arch = getattr(cfg, "fm_arch", "attn")
@@ -167,15 +212,18 @@ def make_velocity_field(cfg: ProFITiConfig) -> nn.Module:
 
 def cfm_loss(field: nn.Module, y: torch.Tensor, h: torch.Tensor, mask: torch.Tensor,
              generator: torch.Generator | None = None, time: torch.Tensor | None = None,
-             var: torch.Tensor | None = None) -> torch.Tensor:
+             var: torch.Tensor | None = None, noise=None) -> torch.Tensor:
     """사례별 CFM 손실의 합. -1/2·Σ_k ‖v_θ(y_τ, τ; h)_k − (y_k − z_k)‖² (연속 질의만).
     y: [N, Q] 연속 질의, h: [N, Q, d] 조건, mask: [N, Q] bool(연속 질의), generator: 난수 생성기,
-    time·var: [N, Q] 질의 시각·변수(MixVelocityField의 local 정규화가 쓴다)
+    time·var: [N, Q] 질의 시각·변수(MixVelocityField의 local 정규화가 쓴다),
+    noise: 독립 표준 정규 [N, Q] → base noise z로 바꾸는 함수(상관 base noise, fm_noise = "gp"). None이면 z = 독립 N(0, I)
     field가 aux_loss를 가지면(MixVelocityField) 평균 head의 제곱 오차도 같은 −½배로 더한다.
     """
     N = y.shape[0]
     tau = torch.rand(N, generator=generator).to(y.device, y.dtype) # τ ~ U(0, 1)
     z = torch.randn(y.shape, generator=generator).to(y.device, y.dtype) # z ~ N(0, I)
+    if noise is not None:
+        z = noise(z)  # z ~ N(0, Σ): Σ는 질의 시각·변수로만 정해진다
     y0 = torch.where(mask, y, torch.zeros_like(y)) # padding 질의는 0으로 두어 항등 변환이 되게 한다
     yt = (1 - tau[:, None]) * z + tau[:, None] * y0 # y_τ = (1 − τ)·z + τ·y
     v = field(torch.where(mask, yt, torch.zeros_like(yt)), tau, h, mask, time, var) # v_θ(y_τ, τ; h)

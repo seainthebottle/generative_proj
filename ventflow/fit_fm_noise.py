@@ -1,0 +1,157 @@
+"""FM 상관 base noise(--fm-noise gp)의 모수 추정.
+
+학습한 FM mix 모델의 평균 head로 학습 분할의 조건부 잔차 e = (y − μ) − m(h)를 계산하고, 같은 사례·같은 변수의
+질의 짝에서 잔차 상관을 시간 차이 Δt 구간별로 모은 뒤, 변수마다
+    corr(Δt) = ρ_v + (1 − ρ_v)·exp(−Δt / ℓ_v)
+를 짝 수 가중 최소제곱(격자 탐색)으로 맞춘다. ρ_v는 이력으로 설명되지 않고 24시간 내내 함께 움직이는 성분의 비율,
+ℓ_v는 단기 변동의 기억 길이(h)다. 환자 사이 차이가 아니라 이력이 주어진 뒤 남는 상관을 맞추려고 평균 head 잔차를 쓴다.
+
+    python -m ventflow.fit_fm_noise --run strategy_v13          # outputs/strategy_v13/fm_noise.json
+    python -m ventflow.train ... --fm-noise gp --fm-noise-params outputs/strategy_v13/fm_noise.json
+
+짝이 --min-pairs보다 적은 변수는 ρ = 0, ℓ = 1e-3(사실상 독립, iid와 같음)으로 둔다.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from ventflow.config import seed_everything, select_device
+from ventflow.config.settings import PROJECT_ROOT
+
+DT_EDGES = np.array([0.0, 0.5, 1.5, 3.0, 6.0, 12.0, 24.01])  # Δt 구간(h): (lo, hi]
+RHO_GRID = np.linspace(0.0, 0.95, 96)
+ELL_GRID = np.geomspace(0.1, 100.0, 121)
+INDEPENDENT = {"rho": 0.0, "ell": 1e-3}
+
+
+def pair_table(cases: list[tuple[np.ndarray, np.ndarray, np.ndarray]], n_vars: int) -> dict[int, list[dict]]:
+    """사례별 (time, var, e)(흐름 질의만, e 유한) → 변수 번호 → Δt 구간별 {dt(평균), corr, n}.
+
+    잔차는 변수마다 전체 평균·SD로 표준화한 뒤, 같은 사례·같은 변수의 서로 다른 질의 짝(순서 없는 짝)을 모은다.
+    """
+    allv = np.concatenate([c[1] for c in cases]) if cases else np.zeros(0, int)
+    alle = np.concatenate([c[2] for c in cases]) if cases else np.zeros(0)
+    mean, sd = np.zeros(n_vars), np.ones(n_vars)
+    for v in range(n_vars):
+        x = alle[allv == v]
+        if len(x) > 1:
+            mean[v], sd[v] = x.mean(), x.std() or 1.0
+    nb = len(DT_EDGES) - 1
+    acc = np.zeros((n_vars, nb, 7))  # n, Σdt, Σx, Σy, Σx², Σy², Σxy
+    for t, var, e in cases:
+        for v in np.unique(var):
+            m = var == v
+            if m.sum() < 2:
+                continue
+            tv, zv = t[m], (e[m] - mean[v]) / sd[v]
+            i, j = np.triu_indices(len(tv), k=1)
+            dt = np.abs(tv[i] - tv[j])
+            b = np.searchsorted(DT_EDGES, dt, side="left") - 1  # (lo, hi]
+            ok = (b >= 0) & (b < nb) & (dt > 0)
+            b, dt, x, y = b[ok], dt[ok], zv[i][ok], zv[j][ok]
+            for col, val in ((0, np.ones_like(dt)), (1, dt), (2, x), (3, y), (4, x * x), (5, y * y), (6, x * y)):
+                np.add.at(acc[v, :, col], b, val)
+    out = {}
+    for v in range(n_vars):
+        rows = []
+        for k in range(nb):
+            n, sdt, sx, sy, sxx, syy, sxy = acc[v, k]
+            if n < 2:
+                continue
+            mx, my = sx / n, sy / n
+            vx, vy = sxx / n - mx * mx, syy / n - my * my
+            if vx <= 0 or vy <= 0:
+                continue
+            rows.append({"dt": sdt / n, "corr": (sxy / n - mx * my) / np.sqrt(vx * vy), "n": int(n)})
+        out[v] = rows
+    return out
+
+
+def fit_curve(rows: list[dict], min_pairs: int) -> dict:
+    """Δt 구간별 상관 → ρ, ℓ(짝 수 가중 최소제곱, 격자 탐색). 짝이 모자라면 INDEPENDENT."""
+    n = np.array([r["n"] for r in rows], float)
+    if not len(rows) or n.sum() < min_pairs:
+        return dict(INDEPENDENT, fallback=True, pairs=int(n.sum()))
+    dt = np.array([r["dt"] for r in rows])
+    c = np.clip(np.array([r["corr"] for r in rows]), -0.99, 0.999)
+    pred = RHO_GRID[:, None, None] + (1 - RHO_GRID[:, None, None]) * np.exp(-dt[None, None, :] / ELL_GRID[None, :, None])
+    sse = (n * (pred - c) ** 2).sum(-1)
+    a, b = np.unravel_index(np.argmin(sse), sse.shape)
+    rmse = float(np.sqrt(sse[a, b] / n.sum()))
+    return {"rho": float(RHO_GRID[a]), "ell": float(ELL_GRID[b]), "fallback": False, "pairs": int(n.sum()),
+            "rmse": round(rmse, 4)}
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description="FM 상관 base noise 모수 추정(평균 head 잔차)")
+    ap.add_argument("--run", default="strategy_v13", help="FM mix 모델 실행 이름(평균 head를 쓴다)")
+    ap.add_argument("--cases", type=int, default=5000, help="학습 분할에서 쓸 사례 수")
+    ap.add_argument("--min-pairs", type=int, default=200, help="이보다 짝이 적은 변수는 독립(ρ = 0)으로 둔다")
+    ap.add_argument("--batch-size", type=int, default=32)
+    ap.add_argument("--k", type=int, default=4)
+    ap.add_argument("--max-history", type=int, default=1024)
+    ap.add_argument("--device", default="auto", choices=["auto", "cuda", "mps", "cpu"])
+    ap.add_argument("--seed", type=int, default=7)
+    ap.add_argument("--out", default=None, help="출력 파일(기본 outputs/<run>/fm_noise.json)")
+    ap.add_argument("--m1", default=str(PROJECT_ROOT / "data" / "m1"))
+    ap.add_argument("--m2", default=str(PROJECT_ROOT / "data" / "m2"))
+    args = ap.parse_args(argv)
+
+    from tqdm import tqdm
+
+    from ventflow.features.dataset import CaseAssembler, FeatureSpace, build_target_obs, sample_cases
+    from ventflow.models import collate_examples
+    from ventflow.models.training import load_checkpoint
+    from ventflow.train import load_inputs
+
+    seed_everything(args.seed)
+    device = select_device(args.device)
+    run = PROJECT_ROOT / "outputs" / args.run
+    model, extra = load_checkpoint(run / "model.pt", device)
+    model.eval()
+    fs = FeatureSpace.from_dict(extra["feature_space"])
+    cases, hourly, stays, obs, fio2, vent, text = load_inputs(Path(args.m1), Path(args.m2), extra.get("limit_patients"), args.seed)
+    asm = CaseAssembler(fs, obs, build_target_obs(obs, fio2, vent, text), hourly, cases, stays)
+    pos = sample_cases(cases, "train", args.k, np.random.default_rng(args.seed + 21))
+    pos = np.sort(np.random.default_rng(args.seed + 22).choice(pos, size=min(args.cases, len(pos)), replace=False))
+
+    per_case = []
+    for s in tqdm(range(0, len(pos), args.batch_size), desc="평균 head 잔차(학습 분할)", unit="묶음"):
+        exs = [asm.example(i, rng=None) for i in pos[s : s + args.batch_size]]
+        b = collate_examples(exs, max_queries=None, max_history=args.max_history).to(device)
+        r = model.fm_residuals(b)
+        e, t, v = (r[k].float().cpu().numpy() for k in ("e", "time", "var"))
+        for i in range(e.shape[0]):
+            ok = np.isfinite(e[i])
+            per_case.append((t[i][ok].astype(float), v[i][ok].astype(int), e[i][ok].astype(float)))
+
+    table = pair_table(per_case, len(fs.out_vars))
+    out_vars = {}
+    print(f"상관 base noise 모수({args.run} 평균 head 잔차, 학습 분할 사례 {len(per_case):,}개)")
+    print(f"{'변수':<14}{'짝':>9}{'ρ':>7}{'ℓ(h)':>8}{'rmse':>8}  Δt별 상관(구간 평균 Δt: corr)")
+    for code, name in enumerate(fs.out_vars):
+        rows = table.get(code, [])
+        if not rows:
+            continue
+        fit = fit_curve(rows, args.min_pairs)
+        out_vars[name] = dict(fit, table=[{k: (round(x, 4) if isinstance(x, float) else x) for k, x in r.items()}
+                                          for r in rows])
+        curve = ", ".join(f"{r['dt']:.1f}h: {r['corr']:.2f}" for r in rows)
+        note = " (짝 부족: 독립)" if fit["fallback"] else ""
+        print(f"{name:<14}{fit['pairs']:>9,}{fit['rho']:>7.2f}{fit['ell']:>8.2f}{fit.get('rmse', float('nan')):>8.3f}  "
+              f"{curve}{note}")
+    path = Path(args.out) if args.out else run / "fm_noise.json"
+    path.write_text(json.dumps({"source_run": args.run, "cases": len(per_case), "dt_edges_h": DT_EDGES.tolist(),
+                                "vars": out_vars}, ensure_ascii=False, indent=1), encoding="utf-8")
+    print(f"저장: {path}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
