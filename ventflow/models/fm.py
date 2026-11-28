@@ -19,11 +19,9 @@ ProFITi(정규화 흐름)와 같은 이력 인코더·질의별 조건 h_k·(시
     자기 값 y_τ,k, τ만 보는 pointwise 네트워크가 정하고, 질의 사이의 상관은 다른 질의의 잔차
     r_j = y_τ,j − τ·m(h_j)에 거는 유계 선형 mixing이 맡는다. m(h_j)는 h_j만 보는 평균 head이고 보조 회귀
     손실로 배운다. 측정 패턴은 mixing 계수에만 들어가고 평균이 0인 잔차에 곱해지므로 중심을 옮기기 어렵다.
-    mixing 계수의 행 정규화(cfg.fm_mix_norm): "all"(기본, strategy_v12)은 다른 모든 질의의 점수 합으로 나눈다.
-    그러면 같은 짝의 계수가 질의 수에 따라 달라져, 질의가 몇십 개인 실제 측정 시각으로 학습하고 수백 개인 격자로
-    생성하면 격자에서 상관이 희석된다(2시간 연속 기준의 event가 모자람). "local"은 짝을 이웃(같은 변수는
-    |Δt| ≤ fm_mix_window, 다른 변수는 |Δt| < fm_mix_cross)으로 제한해, 정규화에 들어가는 질의 수를 질의 집합의
-    크기와 무관하게 묶는다. 이웃을 정하려면 질의 시각·변수가 필요해 forward·cfm_loss·integrate가 time·var를 받는다.
+    mixing 계수는 다른 모든 질의의 점수 합으로 행 정규화하므로 질의가 많은 격자에서 조금 희석된다. 이웃만으로
+    정규화하는 안(fm_mix_norm = "local")을 만들었으나, strategy_v12 격자 대 실제 시각 채점에서 희석의 몫이 작아
+    학습하지 않고 지웠다(fm_plan.md 1b). forward·cfm_loss·integrate의 time·var는 상관 base noise가 쓴다.
 
 - base noise(cfg.fm_noise): "iid"(기본)는 질의마다 독립인 N(0, 1)이다. 그러면 질의 사이 상관은 모두 velocity가
   새로 만들어야 하는데, mix 구조의 mixing은 이를 충분히 만들지 못했다(strategy_v12·v13에서 같은 변수 1시간 lag
@@ -93,8 +91,6 @@ class MixVelocityField(nn.Module):
     - α: SITA처럼 tanh 점수를 행마다 1 + Σ|점수|로 나눠 Σ_j |α_kj| < 1로 묶은 mixing 계수. 다른 질의의 존재는
       여기에만 들어간다. 정규분포 목표의 최적 속도는 y_τ에 대해 선형이므로, 선형 mixing으로 상관을 표현할 수 있다.
     - c: 질의별 mixing 세기(h_k, τ의 선형 head).
-    - fm_mix_norm = "local"이면 α의 짝을 이웃(같은 변수 |Δt| ≤ fm_mix_window h, 다른 변수 |Δt| < fm_mix_cross h)으로
-    제한한다(모듈 설명 참고). "all"이면 모든 질의 짝.
     출력 head(g의 마지막 층과 c)는 0으로 초기화해 학습 시작 때 속도가 0이다(생성이 항등).
     """
 
@@ -114,11 +110,6 @@ class MixVelocityField(nn.Module):
         self.k = nn.Linear(d, d_attn)
         self.scale = 1.0 / math.sqrt(d_attn)
         self.mix_gain = nn.Linear(d, 1)
-        self.norm = getattr(cfg, "fm_mix_norm", "all")
-        if self.norm not in ("all", "local"):
-            raise ValueError(f"fm_mix_norm: {self.norm}")
-        self.win_same = float(getattr(cfg, "fm_mix_window", 3.0))
-        self.win_cross = float(getattr(cfg, "fm_mix_cross", 1.0))
         for lin in (self.out[1], self.mix_gain):
             nn.init.zeros_(lin.weight)
             nn.init.zeros_(lin.bias)
@@ -132,16 +123,10 @@ class MixVelocityField(nn.Module):
         err = (self.mean_of(h) - y) ** 2
         return torch.where(mask, err, torch.zeros_like(err)).sum(-1)
 
-    def neighbors(self, time: torch.Tensor, var: torch.Tensor) -> torch.Tensor:
-        """local 정규화의 이웃 [N, Q, Q] bool: 같은 변수는 |Δt| ≤ win_same, 다른 변수는 |Δt| < win_cross."""
-        dt = (time[:, :, None] - time[:, None, :]).abs()
-        same = var[:, :, None] == var[:, None, :]
-        return torch.where(same, dt <= self.win_same + 1e-6, dt < self.win_cross - 1e-6)
-
     def forward(self, y: torch.Tensor, tau: torch.Tensor, h: torch.Tensor, mask: torch.Tensor,
                 time: torch.Tensor | None = None, var: torch.Tensor | None = None) -> torch.Tensor:
         """y [N, Q], tau [N], h [N, Q, d], mask [N, Q](True = 연속 질의) → v [N, Q](mask 밖은 0).
-        time [N, Q](h), var [N, Q]: 질의 시각·변수. fm_mix_norm = "local"이면 필요하다."""
+        time·var는 쓰지 않는다(VelocityField와 같은 호출 형식)."""
         te = self.tau(tau).unsqueeze(1)  # [N, 1, d]
         x = h + self.y_in(y.unsqueeze(-1)) + te
         for blk in self.blocks:
@@ -152,10 +137,6 @@ class MixVelocityField(nn.Module):
         Q = h.shape[1]
         off_diag = ~torch.eye(Q, dtype=torch.bool, device=h.device)
         pair = mask[:, :, None] & mask[:, None, :] & off_diag
-        if self.norm == "local":
-            if time is None or var is None:
-                raise ValueError("fm_mix_norm = 'local'에는 질의 시각·변수(time, var)가 필요하다.")
-            pair = pair & self.neighbors(time, var)
         w = torch.where(pair, w, torch.zeros_like(w))
         alpha = w / (1.0 + w.abs().sum(-1, keepdim=True))  # Σ_j |α_kj| < 1
         r = y - tau[:, None] * self.mean_of(h).detach()  # 잔차: 평균 head로 중심을 뺀다
@@ -220,7 +201,7 @@ def cfm_loss(field: nn.Module, y: torch.Tensor, h: torch.Tensor, mask: torch.Ten
              var: torch.Tensor | None = None, noise=None) -> torch.Tensor:
     """사례별 CFM 손실의 합. -1/2·Σ_k ‖v_θ(y_τ, τ; h)_k − (y_k − z_k)‖² (연속 질의만).
     y: [N, Q] 연속 질의, h: [N, Q, d] 조건, mask: [N, Q] bool(연속 질의), generator: 난수 생성기,
-    time·var: [N, Q] 질의 시각·변수(MixVelocityField의 local 정규화가 쓴다),
+    time·var: [N, Q] 질의 시각·변수(velocity 네트워크에 그대로 넘긴다),
     noise: 독립 표준 정규 [N, Q] → base noise z로 바꾸는 함수(상관 base noise, fm_noise = "gp"). None이면 z = 독립 N(0, I)
     field가 aux_loss를 가지면(MixVelocityField) 평균 head의 제곱 오차도 같은 −½배로 더한다.
     """
@@ -244,7 +225,7 @@ def integrate(field: nn.Module, z: torch.Tensor, h: torch.Tensor, mask: torch.Te
               h_null: torch.Tensor | None = None, w: float = 1.0, time: torch.Tensor | None = None,
               var: torch.Tensor | None = None) -> torch.Tensor:
     """dy/dτ = v(y, τ)를 τ = 0 → 1로 중점법 적분. h_null을 주면 classifier-free guidance(세기 w).
-    time·var [N, Q]: 질의 시각·변수(MixVelocityField의 local 정규화가 쓴다)."""
+    time·var [N, Q]: 질의 시각·변수(velocity 네트워크에 그대로 넘긴다)."""
     def vel(y, tau):
         t = torch.full((y.shape[0],), tau, device=y.device, dtype=y.dtype)
         v = field(y, t, h, mask, time, var)

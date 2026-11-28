@@ -237,65 +237,11 @@ def test_cfg_sampler_end_to_end():
     assert m.cfg_w == 1.0  # 끝나면 되돌린다
 
 
-def _shaken_mix(**kw):
-    torch.manual_seed(0)
-    cfg = _cfg(fm_arch="mix", **kw)
-    f = MixVelocityField(cfg).eval()
-    with torch.no_grad():  # 0 초기화된 head를 흔들어 mixing이 실제로 작동하게 한다
-        for lin in (f.out[1], f.mix_gain):
-            lin.weight.normal_(0, 0.5)
-            lin.bias.normal_(0, 0.5)
-    return cfg, f
-
-
-def test_mix_local_neighbors():
-    _, f = _shaken_mix(fm_mix_norm="local", fm_mix_window=2.0, fm_mix_cross=1.0)
-    time = torch.tensor([[1.0, 2.0, 4.0, 1.0, 1.5]])
-    var = torch.tensor([[0, 0, 0, 1, 1]])
-    nb = f.neighbors(time, var)[0]
-    assert nb[0, 1] and not nb[0, 2]  # 같은 변수: |Δt| = 1 ≤ 2, 3 > 2
-    assert nb[1, 2]  # |Δt| = 2 ≤ 2(경계 포함)
-    assert nb[0, 3] and nb[0, 4] and not nb[1, 3]  # 다른 변수: |Δt| < 1만(0, 0.5는 이웃, 1은 아님)
-
-
-def test_mix_local_coefficients_ignore_far_queries():
-    """local: 이웃 밖 질의를 더해도 기존 질의의 속도가 그대로다(잔차가 있어도). all은 정규화 분모가 바뀌어 달라진다."""
-    d = _cfg().d_model
-    torch.manual_seed(1)
-    h = torch.randn(1, 5, d)
-    y = torch.randn(1, 5)
-    tau = torch.tensor([0.5])
-    time = torch.tensor([[1.0, 2.0, 1.0, 10.0, 12.0]])  # 3, 4번은 멀리 떨어진 질의
-    var = torch.tensor([[0, 0, 1, 0, 1]])
-    few = torch.tensor([[1, 1, 1, 0, 0]], dtype=torch.bool)
-    many = torch.ones(1, 5, dtype=torch.bool)
-    _, f = _shaken_mix(fm_mix_norm="local")
-    with torch.no_grad():
-        v_few, v_many = f(y, tau, h, few, time, var), f(y, tau, h, many, time, var)
-    assert torch.allclose(v_few[:, :3], v_many[:, :3], atol=1e-6)
-    _, f_all = _shaken_mix()
-    with torch.no_grad():
-        a_few, a_many = f_all(y, tau, h, few), f_all(y, tau, h, many)
-    assert not torch.allclose(a_few[:, :3], a_many[:, :3], atol=1e-4)
-    with pytest.raises(ValueError):
-        f(y, tau, h, many)  # local에는 time·var가 필요하다
-
-
-def test_fm_mix_local_trains_and_samples():
-    seed_everything(0)
-    train = _shift(_examples(64, seed=1, with_state_queries=False))
-    val = _shift(_examples(16, seed=2, with_state_queries=False))
-    m = ProFITi(_cfg(fm_arch="mix", fm_mix_norm="local", query_self_attn=False))
-    assert m.flow.norm == "local"
-    hist = fit(m, train, val, TrainConfig(epochs=1, batch_size=32, lr=3e-3, patience=10, max_queries=32),
-               select_device("cpu"), log=lambda s: None)
-    assert np.isfinite(hist["best_val_nll_flow"])
-    m.eval()
-    b = collate_examples(_examples(4, seed=3))
-    s = m.sample(b, 5, generator=torch.Generator().manual_seed(0))
-    assert torch.isfinite(s[:, (b.query_var < 2) & b.query_mask]).all()
-    with pytest.raises(ValueError):
-        make_velocity_field(_cfg(fm_arch="mix", fm_mix_norm="bogus"))
+def test_legacy_local_mix_keys_are_ignored():
+    """지운 local mixing의 설정 키(strategy_v12–v15 체크포인트, 값은 기본값 "all")가 있어도 읽힌다."""
+    d = _cfg(fm_arch="mix").to_dict()
+    d.update(fm_mix_norm="all", fm_mix_window=3.0, fm_mix_cross=1.0)
+    assert isinstance(ProFITi(ProFITiConfig.from_dict(d)).flow, MixVelocityField)
 
 
 # ----- 상관 base noise(fm_noise = "gp") -----

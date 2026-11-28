@@ -467,7 +467,7 @@ class ProFITi(nn.Module):
     def _decode(self, z, h, fmask, h_null=None, mu=None, time=None, var=None):
         """기저 잡음 z → 연속 질의 값. NF는 역변환, FM은 ODE 적분(h_null이면 classifier-free guidance).
         mu [N, Q]를 주면(FM의 fm_prior) 적분 결과(y − μ 공간)에 μ를 더한다. time·var [N, Q]: 질의 시각·변수
-        (FM mix 구조의 local 정규화가 쓴다)."""
+        (FM 상관 base noise가 쓴다)."""
         if self.is_fm:
             noise = self._fm_noise_fn(time, var, fmask)
             if noise is not None:
