@@ -10,8 +10,15 @@ ProFITi(정규화 흐름)와 같은 이력 인코더·질의별 조건 h_k·(시
   "모름"으로 바꾸고(전략 null 임베딩, 경로는 모름 토큰), 생성 때 v_w = v(· | H, ∅) + w·(v(· | H, c) − v(· | H, ∅))를
   쓴다. 전략만 빼면 전략이 정한 상태 경로(발관 = 침습 환기 아님)를 통해 무조건 쪽도 전략을 알아 guidance가 효과가
   없다(합성 시험에서 확인). w = 1이면 조건부 속도 그대로다.
-- velocity 네트워크는 질의끼리 self-attention해 질의 사이 의존(결합 분포)을 표현한다(ProFITi의 SITA에 해당).
-  padding과 상태·사망 질의(사슬이 낸다)는 attention에서 뺀다.
+- velocity 네트워크 구조(cfg.fm_arch).
+  - "attn"(VelocityField, 예전 체크포인트의 기본): 질의끼리 self-attention하는 Transformer. padding과 상태·사망
+    질의(사슬이 낸다)는 attention에서 뺀다. 각 질의의 속도가 다른 질의의 존재, 곧 "무엇이 언제 측정되었는가"를
+    보므로, 실제 측정 시각으로 학습하고 모든 변수를 매시간 묻는 격자로 생성하면 학습 자료의 "잦은 측정 = 중증"
+    패턴이 생성값의 중심을 중증 쪽으로 옮길 수 있다(encoder.py의 query_self_attn과 같은 문제).
+  - "mix"(MixVelocityField): ProFITi의 affine + SITA 분업을 따른다. 분포의 중심은 질의마다 자기 조건 h_k,
+    자기 값 y_τ,k, τ만 보는 pointwise 네트워크가 정하고, 질의 사이의 상관은 다른 질의의 잔차
+    r_j = y_τ,j − τ·m(h_j)에 거는 유계 선형 mixing이 맡는다. m(h_j)는 h_j만 보는 평균 head이고 보조 회귀
+    손실로 배운다. 측정 패턴은 mixing 계수에만 들어가고 평균이 0인 잔차에 곱해지므로 중심을 옮기기 어렵다.
 
 정확한 로그우도를 내지 않으므로 학습·epoch 선택의 "흐름 NLL" 자리에는 CFM 손실(−½·제곱 오차 합)을 둔다.
 모델 비교는 표본 기반 지표(격자 상태 Brier, event, CRPS)로 한다.
@@ -62,10 +69,82 @@ class VelocityField(nn.Module):
         return torch.where(mask, v, torch.zeros_like(v))
 
 
-def cfm_loss(field: VelocityField, y: torch.Tensor, h: torch.Tensor, mask: torch.Tensor,
+class MixVelocityField(nn.Module):
+    """v_θ(y_τ, τ; h)_k = g(y_τ,k, τ, h_k) + c(h_k, τ) · Σ_{j≠k} α_kj(h, τ) · (y_τ,j − τ·m(h_j)).
+
+    - g: pointwise 잔차 MLP(fm_layers개 블록). 자기 질의만 보므로 측정 패턴을 보지 않는다. 분포의 중심을 정한다.
+    - m: 평균 head. h_j만 보고 y_j의 조건부 평균을 회귀로 배운다(aux_loss). mixing 안에서는 gradient를 끊는다.
+    - α: SITA처럼 tanh 점수를 행마다 1 + Σ|점수|로 나눠 Σ_j |α_kj| < 1로 묶은 mixing 계수. 다른 질의의 존재는
+      여기에만 들어간다. 정규분포 목표의 최적 속도는 y_τ에 대해 선형이므로, 선형 mixing으로 상관을 표현할 수 있다.
+    - c: 질의별 mixing 세기(h_k, τ의 선형 head).
+    출력 head(g의 마지막 층과 c)는 0으로 초기화해 학습 시작 때 속도가 0이다(생성이 항등).
+    """
+
+    def __init__(self, cfg: ProFITiConfig):
+        super().__init__()
+        d = cfg.d_model
+        self.y_in = nn.Linear(1, d)
+        self.tau = TauEncoding(d)
+        self.blocks = nn.ModuleList(
+            nn.Sequential(nn.LayerNorm(d), nn.Linear(d, cfg.dim_ff), nn.GELU(), nn.Dropout(cfg.dropout), nn.Linear(cfg.dim_ff, d))
+            for _ in range(int(getattr(cfg, "fm_layers", 3)))
+        )
+        self.out = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, 1))
+        self.mean = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, d), nn.GELU(), nn.Linear(d, 1))
+        d_attn = int(getattr(cfg, "d_attn", 32))
+        self.q = nn.Linear(d, d_attn)
+        self.k = nn.Linear(d, d_attn)
+        self.scale = 1.0 / math.sqrt(d_attn)
+        self.mix_gain = nn.Linear(d, 1)
+        for lin in (self.out[1], self.mix_gain):
+            nn.init.zeros_(lin.weight)
+            nn.init.zeros_(lin.bias)
+
+    def mean_of(self, h: torch.Tensor) -> torch.Tensor:
+        """m(h_k): 질의별 조건부 평균 [N, Q]. h_k만 본다."""
+        return self.mean(h).squeeze(-1)
+
+    def aux_loss(self, y: torch.Tensor, h: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        """평균 head의 사례별 제곱 오차 합 [N](연속 질의만)."""
+        err = (self.mean_of(h) - y) ** 2
+        return torch.where(mask, err, torch.zeros_like(err)).sum(-1)
+
+    def forward(self, y: torch.Tensor, tau: torch.Tensor, h: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        """y [N, Q], tau [N], h [N, Q, d], mask [N, Q](True = 연속 질의) → v [N, Q](mask 밖은 0)."""
+        te = self.tau(tau).unsqueeze(1)  # [N, 1, d]
+        x = h + self.y_in(y.unsqueeze(-1)) + te
+        for blk in self.blocks:
+            x = x + blk(x)
+        g = self.out(x).squeeze(-1)  # pointwise: 자기 질의만 본다
+        hc = h + te
+        w = torch.tanh(self.q(hc) @ self.k(hc).transpose(1, 2) * self.scale)  # [N, Q, Q]
+        Q = h.shape[1]
+        off_diag = ~torch.eye(Q, dtype=torch.bool, device=h.device)
+        pair = mask[:, :, None] & mask[:, None, :] & off_diag
+        w = torch.where(pair, w, torch.zeros_like(w))
+        alpha = w / (1.0 + w.abs().sum(-1, keepdim=True))  # Σ_j |α_kj| < 1
+        r = y - tau[:, None] * self.mean_of(h).detach()  # 잔차: 평균 head로 중심을 뺀다
+        r = torch.where(mask, r, torch.zeros_like(r))
+        mix = (alpha @ r.unsqueeze(-1)).squeeze(-1)
+        v = g + self.mix_gain(hc).squeeze(-1) * mix
+        return torch.where(mask, v, torch.zeros_like(v))
+
+
+def make_velocity_field(cfg: ProFITiConfig) -> nn.Module:
+    """cfg.fm_arch에 맞는 velocity 네트워크. 키가 없는 예전 체크포인트는 "attn"."""
+    arch = getattr(cfg, "fm_arch", "attn")
+    if arch == "attn":
+        return VelocityField(cfg)
+    if arch == "mix":
+        return MixVelocityField(cfg)
+    raise ValueError(f"fm_arch: {arch}")
+
+
+def cfm_loss(field: nn.Module, y: torch.Tensor, h: torch.Tensor, mask: torch.Tensor,
              generator: torch.Generator | None = None) -> torch.Tensor:
     """사례별 CFM 손실의 합. -1/2·Σ_k ‖v_θ(y_τ, τ; h)_k − (y_k − z_k)‖² (연속 질의만).
     y: [N, Q] 연속 질의, h: [N, Q, d] 조건, mask: [N, Q] bool(연속 질의), generator: 난수 생성기
+    field가 aux_loss를 가지면(MixVelocityField) 평균 head의 제곱 오차도 같은 −½배로 더한다.
     """
     N = y.shape[0]
     tau = torch.rand(N, generator=generator).to(y.device, y.dtype) # τ ~ U(0, 1)
@@ -74,11 +153,14 @@ def cfm_loss(field: VelocityField, y: torch.Tensor, h: torch.Tensor, mask: torch
     yt = (1 - tau[:, None]) * z + tau[:, None] * y0 # y_τ = (1 − τ)·z + τ·y
     v = field(torch.where(mask, yt, torch.zeros_like(yt)), tau, h, mask) # v_θ(y_τ, τ; h)
     err = torch.where(mask, (v - (y0 - z)) ** 2, torch.zeros_like(v)) # 연속 질의만 제곱 오차를 계산
-    return -0.5 * err.sum(-1)
+    total = err.sum(-1)
+    if hasattr(field, "aux_loss"):
+        total = total + field.aux_loss(y0, h, mask)
+    return -0.5 * total
 
 
 @torch.no_grad()
-def integrate(field: VelocityField, z: torch.Tensor, h: torch.Tensor, mask: torch.Tensor, steps: int = 16,
+def integrate(field: nn.Module, z: torch.Tensor, h: torch.Tensor, mask: torch.Tensor, steps: int = 16,
               h_null: torch.Tensor | None = None, w: float = 1.0) -> torch.Tensor:
     """dy/dτ = v(y, τ)를 τ = 0 → 1로 중점법 적분. h_null을 주면 classifier-free guidance(세기 w)."""
     def vel(y, tau):
