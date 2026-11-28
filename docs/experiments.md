@@ -170,6 +170,20 @@ python -m ventflow.evaluate --run strategy_v15 --grid --batch-size 8 --samples 5
 | `heldout_pairs_val_mm1000_grid.csv`(v13 대 v15) | lag1 `sd_diff_ratio`가 1에 가까워지는가, `gen_persist`가 `obs_persist`에 가까워지는가(넘치면 ρ·ℓ 과대) |
 | `heldout_events_val_mm1000_grid.csv`, `heldout_forecast_val_mm1000_grid.csv` | extubation `rf_tachypnea`(관측 4.1%), `rf_hypoxemic_spo2`, CRPS(FM/NF)가 0.966 근처로 유지되는가 |
 
+변수 간 상관(계획 2c단계, [fm_plan.md](fm_plan.md)): `strategy_v15`에 변수 사이 상관만 더한다. 같은 변수 곡선은 v15와 같은
+2모수로 맞추고(변수 간 성분을 뺀 뒤), 모수 파일은 v15의 파일과 겹치지 않게 따로 쓴다.
+
+```powershell
+python -m ventflow.fit_fm_noise --run strategy_v13 --cross --no-nugget --out outputs/strategy_v13/fm_noise_cross.json
+python -m ventflow.train --run strategy_v18 --strategy --discrete-states --derived-inputs all --treat-chain --generator fm --fm-arch mix --fm-prior locf --fm-noise gp --fm-noise-params outputs/strategy_v13/fm_noise_cross.json --cfg-drop 0.1 --epochs 80 --patience 15
+python -m ventflow.evaluate --run strategy_v18 --grid --batch-size 8 --samples 50 --max-maintain 1000 --fm-steps 16
+```
+
+| 비교 | 보는 것 |
+|---|---|
+| `heldout_pairs_val_mm1000_grid.csv`(v15 대 v18) | cross pH–PaCO₂ 상관(관측 −0.39), 같은 변수 lag1 상관이 v15 수준으로 유지되는가 |
+| `heldout_events_val_mm1000_grid.csv` | extubation 고탄산성(관측 4.2%), SpO₂ 저산소(관측 1.4%), 급변 경로 비율·AUROC, CRPS |
+
 ## 5단계. 화면 생성
 
 ```powershell

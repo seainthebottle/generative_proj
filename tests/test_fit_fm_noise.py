@@ -2,7 +2,7 @@
 
 import numpy as np
 
-from ventflow.fit_fm_noise import INDEPENDENT, fit_curve, pair_table
+from ventflow.fit_fm_noise import INDEPENDENT, cross_pair_table, fit_cross, fit_curve, pair_table
 
 
 def _gp_cases(rho, ell, nugget=0.0, n_cases=1500, seed=0):
@@ -34,3 +34,26 @@ def test_recovers_nugget():
     """바로 옆 시각 상관이 1보다 작은 잔차(nugget): η·ρ·ℓ를 함께 되찾는다."""
     fit = fit_curve(pair_table(_gp_cases(0.2, 6.0, nugget=0.35, seed=1), 2)[0], min_pairs=100)
     assert abs(fit["nugget"] - 0.35) < 0.06 and abs(fit["rho"] - 0.2) < 0.1 and 3.0 < fit["ell"] < 12.0
+
+
+def test_recovers_cross_correlation():
+    """두 변수를 같은 시각에 재고, 잔차의 같은 시각 상관이 −0.5이고 시간이 지나면 사라지는 자료: c ≈ −0.5."""
+    rng = np.random.default_rng(2)
+    t = np.arange(1.0, 13.0)
+    cases = []
+    for _ in range(800):
+        a = rng.normal(size=12)
+        b = -0.5 * a + np.sqrt(1 - 0.25) * rng.normal(size=12)
+        cases.append((np.r_[t, t], np.r_[np.zeros(12, int), np.ones(12, int)], np.r_[a, b]))
+    tab = cross_pair_table(cases, 2)
+    same_time = tab[(0, 1)][0]
+    assert abs(same_time["corr"] + 0.5) < 0.05
+    fit = fit_cross(tab, 2, min_pairs=100)
+    assert fit["scale"] > 0 and fit["ell"] < 1.0
+    assert abs(fit["scale"] * fit["matrix"][0, 1] + 0.5) < 0.08
+    assert np.allclose(np.diag(fit["matrix"]), 1) and np.linalg.eigvalsh(fit["matrix"]).min() > 0
+
+
+def test_two_param_fit_has_no_nugget():
+    fit = fit_curve(pair_table(_gp_cases(0.2, 6.0, nugget=0.35, seed=1), 2)[0], min_pairs=100, nugget=False)
+    assert fit["nugget"] == 0.0
