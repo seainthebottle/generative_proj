@@ -1,7 +1,7 @@
 <!--
 작성 메모(렌더링되지 않음, 2026-11-27):
 - 본문(1–5장)은 A4 3장 이내. 세부 표는 부록 D.
-- 굵은 글씨는 가장 중요한 문장에만, 합쳐 5줄 이내(과제 조건). 지금 §1·§4.2·§4.3·§4.4에 한 문장씩 4줄.
+- 굵은 글씨는 가장 중요한 문장에만, 합쳐 5줄 이내(과제 조건). 지금 1장·4.2절·4.3절·4.4절에 한 문장씩 4줄.
 - 구도: 서론(배경 → 목표 네 가지)에서 목표를 밝히고, 목표별로 무엇이 안 되었고 왜인지를 이론으로 설명한다.
 - 독자는 프로젝트 이력을 모른다: 내부 버전 이름·실행 이름·파일 경로·내부 용어를 본문에 쓰지 않는다.
 - 주요 용어(임상·인과추론·ML)는 한국어로 옮기지 않고 영어로 쓴다(extubation, counterfactual, treatment, conditioning 등).
@@ -19,36 +19,54 @@ Observational data만으로 이런 counterfactual 비교를 시도하는 고전�
 
 | 목표 | 가설 (무엇으로 판정하는가) |
 |---|---|
-| (1) 불규칙·희소한 ICU 자료에 생성 모델 적용 | Irregular time series용 conditional flow를 쓰면 측정 시각이 제각각인 생리값의 24시간 경과를 LOCF(last observation carried forward)와, 마지막 값에 경과 시간별 잔차 분포를 더한 확률적 LOCF보다 정확하게(CRPS) 생성할 수 있다. |
+| (1) 불규칙·희소한 ICU 자료에 생성 모델 적용 | Irregular time series용 conditional flow를 쓰면 측정 시각이 제각각인 임상 변수의 24시간 경과를 LOCF(last observation carried forward)와, 마지막 값에 경과 시간별 잔차 분포를 더한 확률적 LOCF보다 정확하게(CRPS) 생성할 수 있다. |
 | (2) Observational data만으로 counterfactual 경과를 만드는 g-computation | 결정과 treatment를 조건으로 학습한 생성 모델에 다른 결정이나 치료를 대입하면, 그 intervention이 이루어졌을 때의 경과를 얻을 수 있다. |
-| (3) "Extubation"과 "유지" 두 결정의 24시간 시나리오 생성 | Guidance로 결정을 conditioning하면 드문 extubation 쪽도 유지 쪽처럼 관측 비율 baseline보다 정확한 시나리오를 만들 수 있다. |
+| (3) 인공호흡기 "발관"과 "유지" 두 결정의 24시간 시나리오 생성 | Guidance로 결정을 conditioning하면 드문 인공호흡기 발관 쪽도 유지 쪽처럼 관측 비율 baseline보다 정확한 시나리오를 만들 수 있다. |
 | (4) Flow Matching(FM) 모델 도입 | 같은 구조에서 FM을 쓰면 NF보다 유연한 분포를 표현할 수 있어 더 정확한 예측이 가능하다. |
 
-실험에는 MIMIC-IV v3.1의 invasive mechanical ventilation 환자 7,366명(train 5,156명, validation 1,105명, test 1,105명)에서 추출한 decision point 777,145건(이 중 extubation 1,846건)을 사용했다. 모델은 decision 시점 $t_0$ 이전 48시간 이력 $H$와 결정 $a$(0: extubation, 1: 유지)를 받아 향후 24시간 경과 $Y$를 생성한다. $Y$는 연속 생리값 12종의 불규칙 측정, 시간별 respiratory support state $S_h$(room air, low-flow oxygen, HFNC, NIV, invasive ventilation, death), 시간별 treatment $T_h$(sedative 지속 주입 및 vasopressor on/off)로 구성된다.
+이 연구는 MIMIC-IV v3.1의 invasive mechanical ventilation 환자 자료로 위 가설을 검증했다. 모델은 시점 $t_0$ 이전 48시간 이력 $H$와 인공호흡기 발관 결정 $a$(0: 인공호흡기 발관, 1: 인공호흡기 유지)를 받아 향후 24시간 경과 $Y$를 생성한다. 자료와 $Y$의 구성은 3.1절에 정리했다.
 
-결론부터 말하면 **불규칙한 ICU 자료에 대한 생성 모델의 적용은 가능했지만, g-computation과 Flow Matching은 목표에 이르지 못했다.** 목표 1은 LOCF보다는 정확했지만 확률적 LOCF는 자주 측정되는 변수에서만 넘었고, 목표 2는 이론적 가정의 위반 때문에 실패했다. 목표 3은 인공호흡기 유지 쪽에서만 baseline을 안정적으로 웃도는 성능을 보였으며, 목표 4는 training objective의 차이 때문에 실패했다. 이하에서는 목표마다 어디까지 확인했고 무엇이 왜 작동하지 않았는지를 이론과 실험으로 나누어 살펴본다.
+결론부터 말하면 **불규칙한 ICU 자료에 대한 생성 모델의 적용은 가능했지만, g-computation을 통한 발관 후 시나리오 생성과 Flow Matching으로의 전환을 통한 성능 향상은 목표에 이르지 못했다.** 목표 1은 LOCF보다는 정확했지만 확률적 LOCF는 자주 측정되는 변수에서만 넘었고, 목표 2는 이론적 가정을 충족하지 못하는 데이터의 환경 때문에 실패했다. 목표 3은 데이터가 압도적으로 많은 인공호흡기 유지 시나리오에서만 관측 비율 baseline을 안정적으로 넘었으며, 목표 4는 training objective의 차이 때문에 실패했다. 이하에서는 목표마다 어디까지 확인했고 무엇이 왜 작동하지 않았는지를 이론과 실험으로 나누어 살펴본다.
 
 ## 2. 이론
 
-이 절에서는 각 방법의 핵심만 소개하고, 수식과 세부 설명은 [보충 자료](appendix_theory.md)에 정리했다.
+이 장은 1장의 네 목표에 쓰인 방법을 목표 순서대로 소개한다. 각 방법의 핵심만 적고, 수식과 세부 설명은 [보충 자료](appendix_theory.md)에 정리했다.
 
-### 2.1 g-computation
-
-이 연구의 counterfactual 시나리오는 환자의 이력 $H$를 고정한 채 결정만 바꾸어 생성한 경과이다. 결정을 $A = a$로 정했다면 관찰되었을 경과를 $Y(a)$라 하면, 실제로는 내려진 결정의 경과만 관찰되고 나머지 결정의 $Y(a)$가 counterfactual이다. Consistency($A = a$이면 $Y(a) = Y$), positivity($P\{A = a \mid H\} > 0$), conditional exchangeability($Y(a) \perp A \mid H$, 즉 unmeasured confounder 없음)가 성립하면 $p(Y(a) \mid H) = p(Y \mid H, A = a)$이므로(g-formula; Robins, 1986; Wu et al., 2024), conditional generative model $p(Y \mid H, a)$에 같은 이력과 두 결정을 각각 넣으면 환자별 counterfactual 시나리오를 얻는다. 시간별 treatment까지 지정하려면 같은 가정이 매 시각 성립해야 하고(sequential exchangeability), 모델도 각 시각의 생리 상태를 그 이전의 상태와 treatment만으로 생성한 뒤 treatment를 정하는 순서를 따라야 한다. 그렇지 않으면 treatment를 입력해도 그것을 시행한 효과(intervention)가 아니라 그 treatment를 받은 환자 집단으로의 conditioning에 그친다.
-
-### 2.2 Conditional normalizing flow(ProFITi)와 Flow Matching
+### 2.1 불규칙 시계열용 conditional normalizing flow: ProFITi (목표 1)
 
 ProFITi(Yalavarthi et al., 2025)는 irregularly sampled time series의 probabilistic forecasting을 위한 conditional normalizing flow(NF) 모델이다. 과거 관측 $x^{\text{OBS}}$와 예측할 '시각–변수' 쌍의 목록인 query $x^{\text{QRY}}$를 받아, 그 answer $y \in \mathbb{R}^K$의 joint density $\hat p(y \mid x^{\text{OBS}}, x^{\text{QRY}})$를 출력하므로 결측이 많은 자료도 보간 없이 다룰 수 있다. NF는 Gaussian noise $z$를 invertible map $f$로 $y$로 바꾸는 density model이어서 $\hat p$를 정확히 계산할 수 있고, query 수로 정규화한 joint negative log-likelihood(njNLL)를 직접 최소화해 학습한다. ProFITi의 $f^{-1}$은 query 간 상관을 표현하는 sorted triangular attention(SITA), invertible activation(Shiesh), 조건별 elementwise linear transformation(EL)을 묶은 block을 쌓아 만든다.
 
-Flow Matching(FM; Lipman et al., 2023)은 noise에서 데이터로 흘러가는 velocity field를 학습하는 생성 모델이다. Noise와 데이터를 잇는 직선 경로 위에서 속도를 맞히는 regression loss로 학습하고, 생성할 때는 이 velocity field를 numerical integration한다. Invertibility 제약이 없어 구조가 유연한 대신 exact likelihood를 최적화하지는 않는다.
+### 2.2 g-computation (목표 2)
 
-### 2.3 결정 $a$를 conditioning하는 방법
+이 연구의 counterfactual 시나리오는 환자의 이력 $H$를 고정한 채 결정만 바꾸어 생성한 경과이다. 결정을 $A = a$로 정했다면 관찰되었을 경과를 $Y(a)$라 하면, 실제로는 내려진 결정의 경과만 관찰되고 나머지 결정의 $Y(a)$가 counterfactual이다. Consistency($A = a$이면 $Y(a) = Y$), positivity($P\{A = a \mid H\} > 0$), conditional exchangeability($Y(a) \perp A \mid H$, 즉 unmeasured confounder 없음)가 성립하면 $p(Y(a) \mid H) = p(Y \mid H, A = a)$이므로(g-formula; Robins, 1986; Wu et al., 2024), conditional generative model $p(Y \mid H, a)$에 같은 이력과 두 결정을 각각 넣으면 환자별 counterfactual 시나리오를 얻는다. 시간별 treatment까지 지정하려면 같은 가정이 매 시각 성립해야 하고(sequential exchangeability), 모델도 각 시각의 생리 상태를 그 이전의 상태와 treatment만으로 생성한 뒤 treatment를 정하는 순서를 따라야 한다. 그렇지 않으면 treatment를 입력해도 그것을 시행한 효과(intervention)가 아니라 그 treatment를 받은 환자 집단으로의 conditioning에 그친다.
+
+### 2.3 결정 $a$를 conditioning하는 방법 (목표 3)
 
 결정을 조건으로 시나리오를 생성하는 방법은 네 가지를 비교했다. Direct conditioning은 학습 단계부터 $a$를 입력에 넣어 $p(Y \mid H, a)$를 직접 학습한다. Classifier guidance는 결정 없이 학습한 $p(Y \mid H)$에서 표본을 뽑은 뒤 classifier $p_\phi(a \mid H, Y)$로 importance resampling해 $p(Y \mid H, a)$를 근사하며, 기반 분포가 그 결정의 경과를 충분히 덮어야 작동한다. 이 문제에서는 결정이 첫 시각의 respiratory support state로 정해지므로, state model의 첫 시각 분포를 그 결정에 맞는 state로 제한하는 state-constrained conditioning이 같은 분포를 정확히 뽑는다. 따라서 classifier guidance는 이론적으로 이 '첫 state filter'와 같고 classifier의 오차만 더한다. Classifier-free guidance(CFG; Ho & Salimans, 2022)는 조건부·무조건부 분포를 함께 학습한 뒤 가중치 $w$로 섞는데, $w = 1$이면 direct conditioning과 같고 $w > 1$은 조건의 영향을 과장한 분포여서 g-computation이 요구하는 $p(Y(a) \mid H)$가 아니다.
 
-## 3. 구현과 평가
+### 2.4 Flow Matching (목표 4)
 
-원래의 ProFITi를 ICU 자료에 그대로 적용하자 몇 가지 구조적 문제가 드러나, 아래 표와 같이 모델을 수정했다.
+Flow Matching(FM; Lipman et al., 2023)은 noise에서 데이터로 흘러가는 velocity field를 학습하는 생성 모델이다. Noise와 데이터를 잇는 직선 경로 위에서 속도를 맞히는 regression loss로 학습하고, 생성할 때는 이 velocity field를 numerical integration한다. 2.1절의 NF와 달리 invertibility 제약이 없어 구조가 유연한 대신, exact likelihood를 최적화하지는 않는다.
+
+## 3. 구현과 평가 방법
+
+### 3.1 자료
+
+실험에는 MIMIC-IV v3.1(Johnson et al.)의 invasive mechanical ventilation 환자 7,366명(train 5,156명, validation 1,105명, test 1,105명)에서 추출한 decision point 777,145건(이 중 extubation 1,846건)을 사용했다. 각 decision point에서 모델이 생성할 향후 24시간 경과 $Y$는 연속 임상 변수 12종의 불규칙 측정, 시간별 respiratory support state $S_h$(room air, low-flow oxygen, high-flow nasal cannula(HFNC), noninvasive ventilation(NIV), invasive ventilation, death), 시간별 treatment $T_h$(sedative 지속 주입 및 vasopressor on/off)로 구성된다. 연속 임상 변수 12종은 vital sign 5종(heart rate(HR), mean arterial pressure(MAP), respiratory rate(RR), pulse oximetry로 잰 oxygen saturation(SpO₂), body temperature), 의료진이 조절하는 산소 설정값인 fraction of inspired oxygen(FiO₂), arterial blood gas(ABG) 검사값 4종(PaO₂, PaCO₂, pH, lactate), 그리고 의식·진정 척도 2종(Glasgow Coma Scale의 motor score(GCS motor, 1–6), Richmond Agitation-Sedation Scale(RASS, −5–+4))이다.
+
+### 3.2 전체 모델 구성
+
+이 실험의 모델은 중환자실에서 인공호흡기 치료중인 환자의 임의의 시점 $t_0$ 이전 48시간 이력을 받아 이후 24시간동안의 경과를 생성하며, $t_0$ 시점에 인공호흡기를 유지한 경우와 인공호흡기를 발관한 두 결정의 시나리오를 각각 생성한다. 그런데 3.1절에서 정의한 $Y$의 세 구성 요소는 성격이 서로 다르다. Respiratory support state $S$와 treatment $T$는 매시간 하나의 범주를 갖는 이산 변수인 반면, 연속 임상 변수 $Y_{\text{cont}}$는 변수마다 측정 시각과 빈도가 다른 불규칙한 연속값이다. 이 차이를 반영하기 위해 이 연구는 $Y$의 분포를 세 개의 조건부 분포로 나누고, 각각을 다른 생성기로 학습했다.
+
+$$p(Y \mid H, a) = p(S \mid H, a)\,p(T \mid S, H, a)\,p(Y_{\text{cont}} \mid S, T, H, a)$$
+
+첫째 항과 둘째 항은 각각 24시간의 respiratory support state 경로와 시간별 treatment를 한 시각씩 차례로 뽑는 autoregressive categorical model이다. 셋째 항은 state와 treatment 경로가 정해진 뒤 24시간의 연속 임상 변수를 함께 생성하는 생성기이다. 이 생성기로는 두 가지를 비교했다(4.4절). 하나는 3.3절에서 수정한 ProFITi(NF)로, invertible map의 exact log-likelihood를 최대화해 학습한다. 다른 하나는 FM으로, ProFITi와 같은 방식으로 만든 조건 embedding을 입력으로 받는 velocity field를 regression loss로 학습하고, 생성할 때 이 velocity field를 numerical integration한다. 두 경우 모두 앞의 두 항(state model과 treatment model)은 같은 구조를 쓰며, 최종 모델에는 4.4절의 비교 결과에 따라 NF를 썼다. 따라서 시나리오는 state → treatment → 연속 임상 변수의 순서로 생성되며, 4.2절에서 다루는 treatment 지정 생성의 한계는 이 순서에서 비롯된다.
+
+연속 임상 변수를 생성할 시각은 1시간 간격의 grid로 고정했다. 원래의 ProFITi는 예측할 시각–변수 쌍(query)을 실제 측정 시각으로 받는다. 그러나 미래의 측정 시각은 그 자체로 정보를 담고 있어서, 예를 들어 FiO₂가 기록되었다는 사실만으로도 환자가 산소 치료 중임을 알 수 있다. 실제 측정 시각을 query로 주면 이런 미래 정보가 모델에 누출(leakage)되므로, 이 연구는 시나리오 생성과 평가를 모두 1시간 grid 위에서 수행했다.
+
+### 3.3 모델의 수정
+
+3.2절의 구성을 원래의 ProFITi로 구현하자 몇 가지 구조적 문제가 드러나, 아래 표와 같이 모델을 수정했다.
 
 | ProFITi에서 수정한 부분 | 원래 구조를 그대로 썼을 때 생긴 문제 |
 |---|---|
@@ -57,49 +75,103 @@ Flow Matching(FM; Lipman et al., 2023)은 noise에서 데이터로 흘러가는 
 | SITA의 off-diagonal 항을 row diagonal dominance($\sum_{j<k} \lvert A^{\text{tri}}_{kj}\rvert < 0.9\,A^{\text{tri}}_{kk}$)로 제한 | 학습 때보다 긴 grid query($K = 336$)를 생성할 때 inverse가 수치적으로 발산함 |
 | 결정 $a$와 시간별 treatment model 추가 | 기존 구조에는 counterfactual 조건을 넣을 경로가 없음 |
 
-전체 모델은 $p(Y \mid H, a) = p(S \mid H, a)\,p(T \mid S, H, a)\,p(Y_{\text{cont}} \mid S, T, H, a)$로 분해해 구현했다. Respiratory support state $S$와 treatment $T$는 시간별 autoregressive categorical model로, 연속 생리값 $Y_{\text{cont}}$는 NF 또는 FM으로 생성한다. 생성 시 실제 측정 시각을 그대로 query로 주면 측정 패턴 자체가 미래 정보를 누출(leakage)하게 되므로(예: FiO₂가 기록되었다는 사실만으로 산소 치료 중임을 알 수 있음), 시나리오 생성과 평가는 1시간 간격의 grid 위에 모든 변수를 올려놓고 수행했다.
+### 3.4 평가 지표와 절차
 
-성능은 세 가지 지표로 평가했다. 시간별 6개 respiratory support state는 단순 관측 비율 baseline 대비 Brier score 개선 정도를 나타내는 skill score로 채점했고(0보다 크면 baseline보다 우수, 음수면 미달), reintubation·respiratory failure·death 같은 주요 event는 예측 발생 비율을 관측 비율과 비교했으며, 연속 생리값은 실제 측정값을 그 시각이 속한 grid 시각의 생성 분포와 비교한 CRPS로 평가했다. 연속값 baseline은 LOCF(점 예측이므로 CRPS = 절대 오차)와, 마지막 값에 train split에서 모은 변수 × 경과 시간 구간별 잔차 분포를 더한 확률적 LOCF 두 가지이며, 48시간 이력에 해당 변수의 관측이 없는 질의(lactate 6%, 나머지 0–2%)는 비교에서 뺐다. 비율은 환자 평균의 비로 내고, 같은 환자의 decision point가 반복되므로 환자 단위 bootstrap(1,000회)으로 95% CI를 구했다. Counterfactual 시나리오는 실제 관측값이 없어 검증할 수 없으므로, 실제로 관찰된 결정을 조건으로 사례당 표본 100개를 생성해 채점했다. 평가 사례는 각 split의 extubation 전부와 환자당 유지 최대 4건이다(validation: extubation 302건, 유지 4,301건). 모델과 설정 선택은 모두 validation split에서 마쳤고, 목표 1의 최종 성능만 test split(extubation 247건, 유지 4,290건)에서 한 번 평가했다. Conditioning 방법과 treatment modeling 비교는 짧은 학습(12 epoch) 설정에서, NF 대 FM 비교와 최종 모델 평가는 early stopping까지 충분히 학습한 뒤 진행했다.
+생성한 시나리오는 구성 요소마다 다른 오차 지표로 실제 관측과 비교했고, baseline이 있는 경우에는 같은 지표로 baseline도 채점했다.
 
-## 4. 목표별 결과와 실패 원인 (§4.1의 연속값 성능은 test split, 나머지는 validation split)
+| 채점 대상 | 오차 지표 | Baseline |
+|---|---|---|
+| 연속 임상 변수(vital sign 5종, FiO₂, ABG 검사값 4종, GCS motor·RASS) | 실제 측정값과, 그 측정이 속한 grid 시각의 생성 분포 사이의 CRPS | LOCF, 확률적 LOCF |
+| 시간별 respiratory support state(room air, low-flow oxygen, HFNC, NIV, invasive ventilation, death) | 생성한 state 분포와 실제 state 사이의 Brier score | 단순 관측 비율 |
+| 주요 event(reintubation, respiratory failure, death) | 생성한 표본에서의 발생 비율과 실제 발생 비율의 차이 | 없음 |
+
+4장과 부록 D에서 연속 임상 변수의 예측 성능은 모델의 CRPS를 baseline의 CRPS로 나눈 비율로 나타냈으며, 비율이 1보다 작으면 모델이 낫다는 뜻이다. 변수 여러 개를 묶어 말할 때는 변수별 비율의 geometric mean을 썼다. Respiratory support state의 예측 성능은 baseline 대비 Brier score 개선율인 skill score(이하 state skill)로 나타냈다. Skill score가 0보다 크면 모델이 baseline보다 낫다는 뜻이다.
+
+연속 임상 변수의 두 baseline 중 LOCF는 마지막 관측값을 그대로 내는 점 예측이어서 CRPS가 절대 오차와 같다. 확률적 LOCF는 마지막 관측값에, train split에서 변수와 경과 시간 구간별로 모은 잔차 분포를 더한 것이다. 48시간 이력에 해당 변수의 관측이 없어 두 baseline을 만들 수 없는 query(lactate 6%, 나머지 변수 0–2%)는 비교에서 뺐다. 모델과 baseline의 비율은 환자별 평균을 먼저 구한 뒤 그 비로 냈다. 같은 환자의 decision point가 여러 번 들어가므로 95% CI는 환자 단위 bootstrap(1,000회)으로 구했다.
+
+Counterfactual 시나리오는 실제 관측값이 없어 채점할 수 없다. 따라서 모든 평가는 실제로 내려진 결정을 조건으로 사례당 표본 100개를 생성해 수행했다. 평가 사례는 split마다 extubation 전부와, 환자당 최대 4건의 유지 사례로 구성했다(validation: extubation 302건, 유지 4,301건; test: extubation 247건, 유지 4,290건).
+
+모델과 설정은 모두 validation split에서 골랐고, test split은 최종 NF 모델의 연속 임상 변수 CRPS 비율(목표 1)을 잴 때 한 번만 썼다. 결정 conditioning 방법 비교와, treatment를 다루는 방식(쓰지 않음, 입력으로만 사용, 함께 생성)의 비교는 짧은 학습(12 epoch)으로, NF 대 FM 비교와 최종 모델 평가는 early stopping까지 학습한 모델로 수행했다.
+
+## 4. 결과
+
+각 절은 목표별 결과를 먼저 보이고, 이어서 목표에 이르지 못한 부분의 원인을 분석한다. 4.1절 첫 표는 test split, 나머지 결과는 모두 validation split에서 얻었다.
 
 ### 4.1 목표 1: 불규칙·희소 자료의 생성
 
-첫 번째 가설은 LOCF와 비교하면 성립했지만, 확률적 LOCF와 비교하면 일부 변수에서만 성립했다. Test split에서 최종 NF 모델의 연속 생리값 12종 CRPS는 LOCF 절대 오차의 geometric mean 0.705배(95% CI 0.695–0.715)로 validation split(0.701배)과 같았다. 그러나 점 예측인 LOCF는 분포를 내는 어떤 모델이든 이기기 쉬운 상대다. 마지막 값에 경과 시간별 잔차 분포를 더한 확률적 LOCF 대비로는 개선이 0.895배(0.883–0.908)로 줄었고, 예측 시점이 멀수록 더 작아졌다(0–1시간 0.873배, 12–24시간 0.928배). 변수별로는 HR·MAP·RR·temperature·PaO₂·PaCO₂·RASS·GCS motor가 전 구간에서 0.72–0.95배로 앞섰다. 반면 FiO₂(6–24시간 1.12–1.22배)와 lactate(6–24시간 1.12–1.24배)는 확률적 LOCF보다 나빴고, pH와 SpO₂도 12–24시간에는 1.08–1.10배로 뒤졌다(부록 D.0). 이력을 조건으로 쓴 이득은 자주 측정되면서 시간에 따라 변하는 변수에서만 확인된 셈이다. 다만 뒤진 변수 중 lactate는 측정이 드물고 FiO₂는 의료진이 계단식으로 조정하는 설정값이어서, 원인이 sparsity인지 변수 자체의 변화 양상인지는 이 비교만으로 구분되지 않는다. 또한 비교 대상이 두 LOCF뿐이어서 불규칙 시계열용 구조가 다른 생성 모델보다 낫다는 것까지 보인 것은 아니다. §3의 수정은 LOCF를 이기기 위해서가 아니라 1시간 grid에서 시나리오를 생성하기 위해 필요했다. 실제 측정 시각을 query로 넣은 수정 전 ProFITi도 LOCF보다는 나았지만, 이 설정에서는 측정 패턴을 통해 미래 정보가 누출되므로 시나리오 생성에 쓸 수 없다.
+첫 번째 가설은 LOCF와 비교하면 성립했지만, 확률적 LOCF와 비교하면 일부 변수에서만 성립했다. 아래 표는 최종 NF 모델이 test split에서 생성한 연속 임상 변수의 CRPS를 두 baseline의 CRPS로 나눈 비율이다(12개 변수 geometric mean, 1보다 작으면 모델이 나음).
 
-Sparsity는 평가 결과도 왜곡했다(validation split). 예를 들어 extubation 후 respiratory failure(ABG 기준)를 1시간 grid에서 6시간마다 판정하면 예측 발생률이 0.230으로 실제 관측(0.108)의 두 배가 넘었다. 반면 같은 표본을 실제 ABG가 측정된 시각(하루 평균 약 1.2회)에서만 판정하자 예측 비율이 0.131로 내려와 관측치에 훨씬 가까워졌다. 실제 임상에서는 검사를 자주 시행하지 않아 포착되지 않는 구간까지 grid 위에서 촘촘히 판정하면서 과대 예측처럼 보였던 셈이다.
+| 비교 baseline | 0–1시간 | 6–12시간 | 12–24시간 | 전체 (95% CI) |
+|---|---|---|---|---|
+| LOCF | 0.702 | 0.704 | 0.713 | 0.705 (0.695–0.715) |
+| 확률적 LOCF | 0.873 | 0.900 | 0.928 | 0.895 (0.883–0.908) |
+
+Validation split에서도 전체 비율이 각각 0.701, 0.893으로 같은 수준이었다. 모델은 모든 구간에서 두 baseline보다 나았지만, 확률적 LOCF와의 차이는 LOCF와의 차이보다 작았고 예측 시점이 멀수록 줄었다. 변수별로 보면(부록 D.0) HR·MAP·RR·temperature·PaO₂·PaCO₂·RASS·GCS motor는 세 구간 모두에서 확률적 LOCF의 0.72–0.95배로 앞섰다. 반면 FiO₂(6–24시간 1.12–1.22배)와 lactate(6–24시간 1.12–1.24배)는 확률적 LOCF보다 나빴고, pH와 SpO₂도 12–24시간에는 1.08–1.10배로 뒤졌다.
+
+즉 마지막 관측값만 쓰는 확률적 LOCF와 달리 48시간 이력 전체를 조건으로 쓴 이득은, 자주 측정되면서 시간에 따라 변하는 변수에서만 확인되었다. 뒤진 변수 중 lactate는 측정이 드물고 FiO₂는 의료진이 계단식으로 조정하는 설정값이어서, 원인이 sparsity인지 변수 자체의 변화 양상인지는 이 비교만으로 구분되지 않는다. 또한 비교 대상이 두 LOCF뿐이어서, 불규칙 시계열용 구조가 다른 생성 모델보다 낫다는 것까지 보인 것은 아니다. 3.3절의 ProFITi 수정은 LOCF를 이기기 위해서가 아니라 1시간 grid에서 시나리오를 생성하기 위해 필요했다. 수정 전 ProFITi도 LOCF보다는 나았지만, 실제 측정 시각을 query로 넣으면 측정 패턴을 통해 미래 정보가 누출되므로 시나리오 생성에 쓸 수 없다.
+
+Sparsity는 평가 결과도 왜곡했다. 예를 들어 extubation 후 respiratory failure(ABG 기준)를 1시간 grid에서 6시간마다 판정하면 예측 발생 비율이 0.230으로 실제 발생 비율(0.108)의 두 배가 넘었다. 반면 같은 생성 표본을 실제 ABG가 측정된 시각(하루 평균 약 1.2회)에서만 판정하자 예측 발생 비율이 0.131로 내려와 실제 발생 비율에 훨씬 가까워졌다. 실제 임상에서는 검사를 자주 시행하지 않아 포착되지 않는 구간까지 grid 위에서 촘촘히 판정하면서 과대 예측처럼 보였던 셈이다.
 
 ### 4.2 목표 2: g-computation
 
-Observational data만으로 counterfactual 경과를 얻으려던 두 번째 목표는 결정 $a$와 시간별 treatment 모두에서 한계에 부딪혔다. 먼저 extubation·유지 결정에 대한 g-computation은 형식상 구현되었지만 causal inference의 가정이 자료 단계에서 이미 깨져 있었다. 유지 사례의 72%는 추정된 propensity $p(\text{extubation} \mid H)$가 0.05 미만이어서, 이 환자들에게 extubation을 대입한 시나리오는 사실상 extrapolation에 해당한다(positivity 위반). 또한 실제 extubation 결정에는 수치 이력 밖의 정보(spontaneous breathing trial(SBT) 결과, 의료진의 임상 판단 등)가 크게 작용한다. 과거 이력만으로 향후 24시간 생리값 변화의 크기를 예측했을 때 rank correlation이 0.40–0.45에 그쳤다는 점도 unmeasured confounding이 크다는 방증이며, counterfactual 경과는 실제 관측값이 없어 사후 검증도 불가능하다.
+두 번째 목표에서 모델은 결정 $a$와 시간별 treatment를 바꾼 시나리오를 형식상 모두 생성했지만, 그 시나리오를 intervention의 결과로 해석할 근거는 얻지 못했다.
 
-시간별 treatment에 대한 g-computation은 모델의 generative order 때문에 구조적으로 실패했다. 같은 환자에게 같은 난수를 고정한 채 treatment만 바꿔 12–24시간 경과("중단 − 유지", 부록 D.3)를 비교하자, sedative 중단은 RASS +0.41, GCS +0.24, HR +4.1, MAP +2.1로 임상적으로 그럴듯한 방향을 보였다. 그러나 vasopressor 중단은 MAP −0.02(95% CI −0.11, 0.07), lactate −0.15로 나타나 혈압 저하와 lactate 상승을 일으켜야 하는 약리 효과와 반대였다. 실제 임상에서는 의료진이 그 시각의 혈압과 lactate를 보고 vasopressor를 조절하지만($L_h \to T_h$), 현재 모델은 24시간 respiratory support state를 먼저 뽑고 treatment를 정한 뒤 각 시각의 생리값을 같은 시각의 treatment에 conditioning해 생성한다($T_h \to L_h$). 그 결과 모델에게 "vasopressor 중단"은 약을 끊는 intervention이 아니라 "약을 끌 수 있을 만큼 이미 안정된 환자"라는 증거로 작동해, confounding by indication을 그대로 재현하고 말았다. 결국 **treatment를 지정해 생성한 경과는 causal intervention이 아니라 관찰된 treatment에 대한 단순 conditioning이었다.** 게다가 treatment $T$는 같은 이력 $H$에서 뽑히는 latent variable이므로 marginalize하면 $\sum_T p(T \mid H, a)\,p(Y \mid T, H, a) = p(Y \mid H, a)$가 되며, 실제로 treatment를 함께 생성해도 연속값 CRPS 비율은 0.996으로 treatment 없는 모델과 차이가 없었다(부록 D.4).
+먼저 extubation·유지 결정에 대해서는 causal inference의 가정이 자료 단계에서 이미 깨져 있었다. 유지 사례의 72%는 추정된 propensity $p(\text{extubation} \mid H)$가 0.05 미만이어서, 이 환자들에게 extubation을 대입한 시나리오는 사실상 extrapolation에 해당한다(positivity 위반). 또한 실제 extubation 결정에는 수치 이력 밖의 정보(spontaneous breathing trial(SBT) 결과, 의료진의 임상 판단 등)가 크게 작용한다. 과거 이력만으로 향후 24시간 임상 변수 변화의 크기를 예측했을 때 예측값과 실제값의 rank correlation이 0.40–0.45에 그쳤다는 점도 unmeasured confounding이 크다는 방증이며, counterfactual 경과는 실제 관측값이 없어 사후 검증도 불가능하다.
+
+시간별 treatment에 대해서는 같은 환자에게 같은 난수를 고정한 채 treatment만 바꿔 생성하고, 12–24시간 임상 변수의 차이("중단 − 유지")를 비교했다. 대상은 $t_0$에 해당 treatment를 받고 있던 사례이며, 괄호는 95% CI이다(전체 결과는 부록 D.3).
+
+| 시나리오 | 사례 | RASS | GCS motor | HR | MAP | Lactate |
+|---|---|---|---|---|---|---|
+| Sedative 중단 | 323 | +0.41 | +0.24 | +4.1 | +2.1 | – |
+| Vasopressor 중단 | 241 | +0.26 | +0.22 | +0.7 | −0.02 (−0.11, 0.07) | −0.15 (−0.29, −0.01) |
+
+Sedative 중단은 각성도와 HR·MAP가 오르는, 임상적으로 그럴듯한 방향을 보였다. 그러나 vasopressor 중단에서는 MAP가 변하지 않고 lactate가 오히려 내려가, 혈압 저하와 lactate 상승을 일으켜야 하는 약리 효과와 반대였다. 원인은 모델의 generative order에 있다. 실제 임상에서는 의료진이 시각 $h$의 혈압과 lactate 같은 임상 변수 $L_h$를 보고 vasopressor $T_h$를 조절하지만($L_h \to T_h$), 이 연구의 모델은 24시간 respiratory support state를 먼저 뽑고 treatment를 정한 뒤 각 시각의 임상 변수를 같은 시각의 treatment에 conditioning해 생성한다($T_h \to L_h$). 그 결과 모델에게 "vasopressor 중단"은 약을 끊는 intervention이 아니라 "약을 끌 수 있을 만큼 이미 안정된 환자"라는 증거로 작동해, confounding by indication을 그대로 재현하고 말았다. 결국 **treatment를 지정해 생성한 경과는 causal intervention이 아니라 관찰된 treatment에 대한 단순 conditioning이었다.** 게다가 treatment $T$는 같은 이력 $H$에서 뽑히는 latent variable이므로 marginalize하면 $\sum_T p(T \mid H, a)\,p(Y \mid T, H, a) = p(Y \mid H, a)$가 되며, 실제로 treatment를 함께 생성한 모델의 연속 임상 변수 CRPS는 treatment를 쓰지 않은 모델의 0.996배로 차이가 없었다(부록 D.4).
 
 ### 4.3 목표 3: extubation 대 유지 시나리오
 
-세 번째 가설은 유지 시나리오에서만 성립했다. Extubation 쪽에서는 기대했던 guidance 기법이 모두 baseline을 밑돌았고, **Extubation 시나리오는 결정을 학습 단계부터 직접 조건으로 넣었을 때만 관측 비율 baseline을 넘었다.**
+세 번째 가설은 유지 시나리오에서만 성립했다. Extubation 시나리오에서는 결정 없이 학습한 모델에 결정을 사후에 거는 두 방법(state-constrained conditioning, classifier guidance)이 모두 관측 비율 baseline을 밑돌았고, **Extubation 시나리오는 결정을 학습 단계부터 직접 조건으로 넣었을 때만 관측 비율 baseline을 넘었다.** 아래 표는 세 conditioning 방법을 짧은 학습(12 epoch) 설정에서 비교한 결과이다.
 
-| Conditioning 방법 (짧은 학습) | Extubation state skill (0–1h / 0–6h / 12–24h) | 유지 state skill (12–24h) | Extubation 표본 rejection / ESS |
+| Conditioning 방법 | Extubation state skill (0–1h / 0–6h / 12–24h) | 유지 state skill (12–24h) | Extubation 사례의 표본 rejection 비율 / effective sample size(ESS) |
 |---|---|---|---|
 | Direct conditioning | 0.155 / 0.095 / 0.073 | 0.174 | – |
 | State-constrained conditioning | −0.208 / −0.040 / −0.012 | 0.173 | 0% / 100% |
 | Classifier guidance | −0.242 / −0.130 / −0.075 | 0.167 | 68% / 25% |
 
-유지 시나리오는 세 방법 모두 baseline보다 나았지만 extubation 시나리오에서는 결과가 크게 갈렸다. 전체 decision point 중 extubation이 0.24%에 불과해 학습 시 extubation에 가중치를 주어도 여전히 사례의 94%가 유지이기 때문에, 결정 없이 학습한 $p(Y \mid H)$는 extubation 환자의 경과조차 유지 쪽으로 예측하는 경향이 강했다. 그 위에 post-hoc conditioning을 얹어 봐야, 설령 exact Bayesian conditioning(state-constrained)을 쓰더라도 첫 시각 state만 extubation에 맞춰 줄 뿐 이후 경과까지 바로잡지는 못했다. Classifier guidance 역시 결정을 무시한 생성보다는 나아졌지만(state까지 flow로 생성하는 기반 모델에서 extubation 첫 1시간 state CRPS 1.031 → 0.708, direct conditioning 0.111), 그 개선의 대부분은 첫 state가 결정과 모순되는 표본을 걸러내는 filter 효과에서 왔다. 실제로 filtering만 정확히 수행한 state-constrained conditioning이 classifier guidance보다 성적이 나았고, 연속 생리값 예측에서는 classifier guidance가 결정 없는 생성보다도 떨어져 §2.3의 예측과 일치했다.
+유지 시나리오는 세 방법 모두 관측 비율 baseline보다 나았지만, extubation 시나리오에서는 결과가 크게 갈렸다. 전체 decision point 중 extubation이 0.24%에 불과해 학습 시 extubation에 가중치를 주어도 여전히 학습 사례의 94%가 유지이기 때문에, 결정 없이 학습한 $p(Y \mid H)$는 extubation 환자의 경과조차 유지 쪽으로 예측하는 경향이 강했다. 그 위에 post-hoc conditioning을 얹어도, 설령 exact Bayesian conditioning(state-constrained)을 쓰더라도 첫 시각 state만 extubation에 맞춰 줄 뿐 이후 경과까지 바로잡지는 못했다. Classifier guidance 역시 결정 없이 학습한 모델의 생성보다는 나아졌지만(state를 categorical model 대신 flow로 생성하는 별도 기반 모델에서 extubation 첫 1시간 state CRPS 1.031 → 0.708, direct conditioning 0.111), 그 개선의 대부분은 첫 state가 결정과 모순되는 표본을 걸러내는 filter 효과에서 왔다. 실제로 filtering만 정확히 수행한 state-constrained conditioning이 classifier guidance보다 state skill이 높았고, 연속 임상 변수의 CRPS는 classifier guidance가 결정 없이 학습한 모델의 생성보다도 나빴다. 이는 classifier guidance가 첫 state filter에 classifier의 오차만 더한다는 2.3절의 이론적 예측과 일치한다.
 
-다만 direct conditioning 역시 extubation 쪽에서는 한계가 뚜렷했다. 충분히 학습한 뒤에도 extubation state skill은 0.04–0.07에 머물렀고, extubation 뒤 다시 invasive ventilation으로 전환되는 비율(reintubation)을 2–6시간 0.007(관측 0.046), 13–24시간 0.024(관측 0.088)로 크게 낮게 생성해 extubation 성공을 과신했다. 이는 유지 쪽 분포에 끌려가서 생긴 오차가 아니므로, unconditional 분포에서 멀어지게 밀어내는 CFG($w > 1$)를 쓰면 오히려 과신을 키우는 방향이 된다. 게다가 CFG는 state가 정해진 뒤의 연속값 생성에만 적용되므로, reintubation을 과소 예측하는 state model 자체의 오차에는 영향을 주지 못한다.
+Early stopping까지 학습한 최종 모델(direct conditioning)의 extubation 시나리오는 다음과 같았다.
+
+| Extubation 시나리오의 지표 | 최종 모델 | 실제 |
+|---|---|---|
+| State skill | 0.04–0.07 | – |
+| Reintubation 비율, 2–6시간 | 0.007 | 0.046 |
+| Reintubation 비율, 13–24시간 | 0.024 | 0.088 |
+| Respiratory failure 비율(ABG 기준, 실제 ABG 시각에서 판정) | 0.131 | 0.108 |
+
+State skill은 관측 비율 baseline보다 나았고 respiratory failure 비율도 실제에 가까웠지만, extubation 뒤 다시 invasive ventilation으로 전환되는 비율(reintubation)은 실제의 1/4–1/7 수준으로 낮게 생성해 extubation 성공을 과신했다. 이는 유지 쪽 분포에 끌려가서 생긴 오차가 아니므로, unconditional 분포에서 멀어지게 밀어내는 CFG($w > 1$)를 쓰면 오히려 과신을 키우는 방향이 된다. 게다가 CFG는 state가 정해진 뒤의 연속 임상 변수 생성에만 적용되므로, reintubation을 과소 예측하는 state model 자체의 오차에는 영향을 주지 못한다.
 
 ### 4.4 목표 4: Flow Matching
 
-네 번째 가설도 실험 결과 기각되었다. 연속 생성기만 FM으로 바꾸자 전체 CRPS가 NF의 1.041배로 나빠졌고, 특히 가까운 시간대일수록 격차가 컸다(0–1시간 1.062배, 12–24시간 1.016배, 부록 D.1). 오차가 커진 이유는 분포가 넓게 퍼져서가 아니라 예측 중심 자체가 acidosis 쪽으로 치우쳤기(bias) 때문이다(pH −0.02 ~ −0.03, PaCO₂ +1.3 ~ +1.8, lactate +0.4 ~ +0.6). 이 bias 때문에 extubation 후 respiratory failure도 실제 관측(0.108)이나 NF(0.230)보다 훨씬 높은 0.346으로 과대 예측했다. 학습을 더 오래 시켜 CFM loss가 0.490에서 0.473으로 줄어들어도 NF와의 격차는 짧은 학습 때(1.019배)보다 오히려 커졌고, integration step을 16에서 64로 늘려도 CRPS는 0.4%만 변했다. CFG를 적용했을 때도 bias만 더 커졌다($w = 1.5$에서 1.045 → 1.056).
+네 번째 가설은 기각되었다. 아래 표는 연속 임상 변수 생성기만 NF에서 FM으로 바꾼 두 모델을 early stopping까지 학습해 비교한 결과이다. Bias는 생성 분포의 median에서 실제 측정값을 뺀 값의 시간 구간별 범위이다(부록 D.1).
 
-원인은 training objective의 차이에 있다. NF는 exact log-likelihood를 최대화하므로 조건부 분포의 중심이 조금만 어긋나도 objective가 즉각 나빠진다. 반면 FM의 regression loss는 데이터 자체에 내재된 irreducible noise variance가 대부분을 차지해, 작은 systematic bias에는 큰 penalty를 주지 않는다. 그렇게 velocity field에 남은 미세한 오차가 numerical integration을 거치며 표본 전체의 이동으로 누적된다. 특히 대부분 최댓값 6에 몰려 있는 GCS motor score처럼 상한이 있는 이산형 변수에서는 likelihood 학습이 뾰족한 분포를 정확히 잡아내는 반면, FM은 probability mass를 아래쪽으로 퍼뜨려 bias가 늘 음수로 나타났다. 결국 **FM은 velocity field에 누적된 systematic bias 때문에 exact likelihood로 학습한 NF보다 성능이 떨어졌다.**
+| 지표 | FM | NF | 실제 |
+|---|---|---|---|
+| 연속 임상 변수 CRPS, NF 대비 비율(0–1h / 6–12h / 12–24h / 전체) | 1.062 / 1.034 / 1.016 / 1.041 | 1 | – |
+| pH bias | −0.017 ~ −0.032 | −0.003 ~ −0.014 | – |
+| PaCO₂ bias | +1.3 ~ +1.8 | −0.4 ~ −1.4 | – |
+| Lactate bias | +0.4 ~ +0.6 | +0.2 ~ +0.3 | – |
+| GCS motor bias | −0.13 ~ −0.36 | +0.01 ~ +0.09 | – |
+| Extubation 후 respiratory failure 비율(grid 6시간마다 / 실제 ABG 시각) | 0.346 / 0.194 | 0.230 / 0.131 | 0.108 |
+
+FM은 모든 구간에서 NF보다 CRPS가 나빴고, 예측 시점이 가까울수록 격차가 컸다. 오차가 커진 이유는 FM의 생성 분포가 넓게 퍼져서가 아니라 분포의 중심 자체가 acidosis 쪽으로 치우쳤기(bias) 때문이며, 이 bias 때문에 extubation 후 respiratory failure도 크게 과대 예측했다. 학습을 더 오래 시켜 CFM loss가 0.490에서 0.473으로 줄어들어도 NF 대비 CRPS 비율은 짧은 학습(12 epoch)의 1.019배보다 오히려 커졌다. Integration step을 16에서 64로 늘려도 이 비율은 1.045에서 1.041로 0.4%만 변했고(일부 사례로 잰 값), CFG를 적용하면 bias가 더 커지면서 비율이 1.045에서 1.056($w = 1.5$)으로 나빠졌다.
+
+원인은 training objective의 차이에 있다. NF는 exact log-likelihood를 최대화하므로 조건부 분포의 중심이 조금만 어긋나도 objective가 즉각 나빠진다. 반면 FM의 regression loss는 데이터 자체에 내재된 irreducible noise variance가 대부분을 차지해, 작은 systematic bias에는 큰 penalty를 주지 않는다. 그렇게 velocity field에 남은 미세한 오차가 numerical integration을 거치며 표본 전체의 이동으로 누적된다. 특히 대부분 최댓값 6에 몰려 있는 GCS motor score처럼 상한이 있는 이산형 변수에서는 NF의 likelihood 학습은 뾰족한 분포를 정확히 잡아내는 반면, FM은 probability mass를 아래쪽으로 퍼뜨려 bias가 늘 음수로 나타났다. 결국 **FM은 velocity field에 누적된 systematic bias 때문에 exact likelihood로 학습한 NF보다 성능이 떨어졌다.**
 
 ## 5. 결론과 한계
 
-불규칙하고 희소한 ICU 자료의 경과를 1시간 grid 위에서 생성하는 일은 기존 ProFITi에서 이산 state 분리, query 간 self-attention 제거, row diagonal dominance 제약을 도입해 구현할 수 있었고, 연속 생리값은 LOCF보다 정확했다. 다만 확률적 LOCF를 넘은 것은 자주 측정되는 변수에서였고, lactate·FiO₂와 후반 pH·SpO₂에서는 넘지 못했다. 그러나 observational data 기반의 g-computation은 positivity와 conditional exchangeability가 깨진 현실 데이터에서 extrapolation이 되었고, treatment 지정 시나리오는 generative order의 한계로 intervention이 아닌 conditioning에 머물렀다. Conditioning 기법 중 classifier guidance는 사실상 첫 state filter로 환원되었고 CFG($w > 1$)는 target distribution 자체를 왜곡했으며, extubation 시나리오는 direct conditioning을 했을 때만 baseline을 넘었다. 연속 생성기 비교에서도 FM은 velocity field의 bias로 인해 NF에 미치지 못했다. 이에 따라 최종 모델은 수정된 ProFITi(NF)에 direct conditioning과 시간별 state·treatment autoregressive categorical model을 결합한 구성으로 정리했다. 향후 treatment에 대한 진정한 intervention 효과를 추정하려면 state·treatment·생리값을 시각마다 번갈아 생성하는 sequential causal 구조가 필요하며, extubation 시나리오의 신뢰도를 높이려면 reintubation을 과소 예측하는 state model의 calibration이 뒷받침되어야 한다.
+불규칙하고 희소한 ICU 자료의 경과를 1시간 grid 위에서 생성하는 일은 기존 ProFITi에서 이산 state 분리, query 간 self-attention 제거, row diagonal dominance 제약을 도입해 구현할 수 있었고, 최종 NF 모델이 생성한 연속 임상 변수는 LOCF보다 정확했다. 다만 확률적 LOCF를 넘은 것은 자주 측정되는 변수에서였고, lactate·FiO₂와 12–24시간 구간의 pH·SpO₂에서는 넘지 못했다. 그러나 observational data 기반의 g-computation은 positivity와 conditional exchangeability가 깨진 현실 데이터에서 extrapolation이 되었고, treatment 지정 시나리오는 generative order의 한계로 intervention이 아닌 conditioning에 머물렀다. Conditioning 기법 중 classifier guidance는 사실상 첫 state filter로 환원되었고 CFG($w > 1$)는 target distribution 자체를 왜곡했으며, extubation 시나리오는 direct conditioning을 했을 때만 관측 비율 baseline을 넘었다. 연속 임상 변수 생성기 비교에서도 FM은 velocity field의 bias로 인해 NF에 미치지 못했다. 이에 따라 최종 모델은 수정된 ProFITi(NF)에 direct conditioning과 시간별 state·treatment autoregressive categorical model을 결합한 구성으로 정리했다. 향후 treatment에 대한 진정한 intervention 효과를 추정하려면 state·treatment·임상 변수를 시각마다 번갈아 생성하는 sequential causal 구조가 필요하며, extubation 시나리오의 신뢰도를 높이려면 reintubation을 과소 예측하는 state model의 calibration이 뒷받침되어야 한다.
 
-이 연구에는 몇 가지 한계도 남아 있다. Validation split의 extubation 사례가 302건으로 적고, 각 실험 비교를 single seed로만 수행했다. 실제로 같은 구조의 state model이라도 training seed에 따라 extubation state skill이 0.04–0.06 정도 달라졌기 때문에, 연속 생성기 비교는 이러한 변동의 영향을 받지 않는 연속 생리값 지표로 한정했다. 목표 1은 LOCF와 확률적 LOCF 외의 비교 대상(다른 생성 모델)이 없다. §3의 수정 중 연속 생리값 정확도에 준 영향을 누출 없는 grid 조건에서 잰 것은 query 간 self-attention 제거뿐이며, 이산 state 분리와 row diagonal dominance 제약의 영향은 그런 비교 모델이 없어 확인하지 못했다. 또한 FM은 기본 linear path 구성 하나만 시험해 다양한 변형을 비교하지 못했고, treatment 기록은 데이터셋에 저장 시각이 없어 leakage 차단이 완전하다고 보장하기 어렵다.
+이 연구에는 몇 가지 한계도 남아 있다. Validation split의 extubation 사례가 302건으로 적고, 각 실험 비교를 single seed로만 수행했다. 실제로 같은 구조의 state model이라도 training seed에 따라 extubation state skill이 0.04–0.06 정도 달라졌기 때문에, NF 대 FM 비교는 이러한 seed 변동의 영향을 받지 않는 연속 임상 변수의 CRPS로 한정했다. 목표 1은 LOCF와 확률적 LOCF 외의 비교 대상(다른 생성 모델)이 없다. 3.3절의 ProFITi 수정 중 연속 임상 변수의 CRPS에 준 영향을 누출 없는 grid 조건에서 잰 것은 query 간 self-attention 제거뿐이며, 이산 state 분리와 row diagonal dominance 제약의 영향은 그런 비교 모델이 없어 확인하지 못했다. 또한 FM은 기본 linear path 구성 하나만 시험해 다양한 변형을 비교하지 못했고, treatment 기록은 데이터셋에 저장 시각이 없어 leakage 차단이 완전하다고 보장하기 어렵다.
 
 ---
 
@@ -107,7 +179,7 @@ Observational data만으로 counterfactual 경과를 얻으려던 두 번째 목
 
 ## 부록 A. 핵심 코드 (각주 포함)
 
-별도 문서(appendix_code.md)로 첨부한다. 핵심 소스를 그대로 옮기고 묶음마다 본문과 연결되는 각주를 달았다. 수록 항목은 A.1 element-wise conditional affine(논문 식 14), A.2 SITA와 row diagonal dominance(식 8–10), A.3 Shiesh(식 12–13), A.4 conditional triangular flow(식 15), A.5 log-likelihood의 분해와 flow density(식 3), A.6 generative order(state → treatment → 생리값, §4.2), A.7 첫 state 제약, A.8 treatment 지정, A.9 conditional Flow Matching과 classifier-free guidance, A.10 classifier guidance, A.11 state-constrained conditioning, A.12 grid 생성과 실제 ABG 시각 판정, A.13 treatment를 지정한 생성이다.
+별도 문서(appendix_code.md)로 첨부한다. 핵심 소스를 그대로 옮기고 묶음마다 본문과 연결되는 각주를 달았다. 수록 항목은 A.1 element-wise conditional affine(논문 식 14), A.2 SITA와 row diagonal dominance(식 8–10), A.3 Shiesh(식 12–13), A.4 conditional triangular flow(식 15), A.5 log-likelihood의 분해와 flow density(식 3), A.6 generative order(state → treatment → 임상 변수, 4.2절), A.7 첫 state 제약, A.8 treatment 지정, A.9 conditional Flow Matching과 classifier-free guidance, A.10 classifier guidance, A.11 state-constrained conditioning, A.12 grid 생성과 실제 ABG 시각 판정, A.13 treatment를 지정한 생성이다.
 
 ## 부록 B. 참고문헌
 
@@ -115,7 +187,7 @@ Observational data만으로 counterfactual 경과를 얻으려던 두 번째 목
 - Robins, J. (1986). A new approach to causal inference in mortality studies with a sustained exposure period—application to control of the healthy worker survivor effect. *Mathematical Modelling*, 7(9–12), 1393–1512. https://doi.org/10.1016/0270-0255(86)90088-6
 - Wu, S., Zhou, W., Chen, M., & Zhu, S. (2024). Counterfactual Generative Models for Time-Varying Treatments. arXiv:2305.15742.
 - Wang, F., Yang, Y., Balzarotti, C., & Kamaleswaran, R. (2026). Intervention Granularity Matters: Coherent Treatment Bundles in Counterfactual Simulation with Clinical World Models. arXiv:2609.21906.
-- Villani, C. (2009). *Optimal Transport*. Springer. (Knothe–Rosenblatt rearrangement; 위 논문 §4에서 인용)
+- Villani, C. (2009). *Optimal Transport*. Springer. (Knothe–Rosenblatt rearrangement; 위 논문 4장에서 인용)
 - Ho, J., & Salimans, T. (2022). Classifier-Free Diffusion Guidance. arXiv:2207.12598 (NeurIPS 2021 Workshop on Deep Generative Models and Downstream Applications).
 - Lipman, Y., Chen, R. T. Q., Ben-Hamu, H., Nickel, M., & Le, M. (2023). Flow Matching for Generative Modeling. *ICLR 2023*. arXiv:2210.02747.
 - Johnson, A. et al. MIMIC-IV (v3.1). PhysioNet.
