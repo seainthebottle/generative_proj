@@ -1,5 +1,6 @@
 """조건부 Flow Matching 생성기(models/fm.py)와 classifier-free guidance. 합성 자료만 쓴다."""
 
+import math
 from dataclasses import replace
 
 import numpy as np
@@ -295,3 +296,110 @@ def test_fm_mix_local_trains_and_samples():
     assert torch.isfinite(s[:, (b.query_var < 2) & b.query_mask]).all()
     with pytest.raises(ValueError):
         make_velocity_field(_cfg(fm_arch="mix", fm_mix_norm="bogus"))
+
+
+# ----- 상관 base noise(fm_noise = "gp") -----
+
+def _gp_cfg(**kw):
+    n = _cfg().n_out_vars
+    rho = [0.5, 0.2] + [0.0] * (n - 2)
+    ell = [3.0, 1.0] + [1e-3] * (n - 2)
+    return _cfg(fm_arch="mix", fm_noise="gp", fm_noise_rho=tuple(rho), fm_noise_ell=tuple(ell),
+                query_self_attn=False, **kw)
+
+
+def test_gp_covariance_values_and_blocks():
+    from ventflow.models.fm import GP_JITTER, gp_covariance
+
+    time = torch.tensor([[1.0, 2.0, 5.0, 1.0, 0.0]])
+    var = torch.tensor([[0, 0, 0, 1, 0]])
+    mask = torch.tensor([[1, 1, 1, 1, 0]], dtype=torch.bool)
+    rho, ell = torch.tensor([0.5, 0.2]), torch.tensor([3.0, 1.0])
+    S = gp_covariance(time, var, mask, rho, ell)[0]
+    assert torch.allclose(S.diagonal(), torch.ones(5))  # 대각 1: 질의별 분포는 N(0, 1) 그대로
+    k = lambda dt: 0.5 + 0.5 * math.exp(-dt / 3.0)  # noqa: E731
+    assert torch.isclose(S[0, 1], torch.tensor((1 - GP_JITTER) * k(1.0)))
+    assert torch.isclose(S[0, 2], torch.tensor((1 - GP_JITTER) * k(4.0)))
+    assert S[0, 3] == 0 and S[3, 0] == 0  # 다른 변수는 독립
+    assert (S[4, :4] == 0).all() and S[4, 4] == 1  # mask 밖은 단위 행
+
+
+def test_gp_covariance_is_marginally_consistent():
+    """질의를 더해도 기존 질의끼리의 공분산이 같다(격자 생성에서 희석이 생기지 않는다)."""
+    from ventflow.models.fm import gp_covariance
+
+    rho, ell = torch.tensor([0.4, 0.1]), torch.tensor([2.0, 5.0])
+    t_few, v_few = torch.tensor([[1.0, 3.0, 2.0]]), torch.tensor([[0, 0, 1]])
+    t_many = torch.cat([t_few, torch.arange(1.0, 25.0)[None]], dim=1)
+    v_many = torch.cat([v_few, torch.zeros(1, 24, dtype=torch.long)], dim=1)
+    S_few = gp_covariance(t_few, v_few, torch.ones(1, 3, dtype=torch.bool), rho, ell)
+    S_many = gp_covariance(t_many, v_many, torch.ones(1, 27, dtype=torch.bool), rho, ell)
+    assert torch.allclose(S_few, S_many[:, :3, :3])
+
+
+def test_correlated_noise_has_target_covariance():
+    from ventflow.models.fm import correlated_noise, gp_covariance
+
+    torch.manual_seed(0)
+    N = 20000
+    time = torch.tensor([[1.0, 2.0, 6.0, 1.0, 0.0]]).expand(N, 5)
+    var = torch.tensor([[0, 0, 0, 1, 0]]).expand(N, 5)
+    mask = torch.tensor([[1, 1, 1, 1, 0]], dtype=torch.bool).expand(N, 5)
+    rho, ell = torch.tensor([0.5, 0.2]), torch.tensor([3.0, 1.0])
+    eps = torch.randn(N, 5)
+    z = correlated_noise(eps, time, var, mask, rho, ell)
+    emp = (z.T @ z) / N
+    want = gp_covariance(time[:1], var[:1], mask[:1], rho, ell)[0]
+    assert torch.allclose(emp[:4, :4], want[:4, :4], atol=0.03)
+    assert torch.equal(z[:, 4], eps[:, 4])  # mask 밖은 그대로
+
+
+def test_gp_noise_validation():
+    with pytest.raises(ValueError):
+        ProFITi(_cfg(fm_noise="bogus"))
+    with pytest.raises(ValueError):
+        ProFITi(_cfg(fm_arch="mix", fm_noise="gp"))  # 모수 길이가 n_out_vars가 아니다
+    with pytest.raises(ValueError):
+        n = _cfg().n_out_vars
+        ProFITi(_cfg(fm_arch="mix", fm_noise="gp", fm_noise_rho=(1.0,) * n, fm_noise_ell=(1.0,) * n))  # ρ < 1
+    with pytest.raises(ValueError):
+        ProFITi(_state_cfg(fm_noise="gp"))  # NF에는 쓰지 않는다
+    d = _cfg().to_dict()
+    for k in ("fm_noise", "fm_noise_rho", "fm_noise_ell"):
+        d.pop(k)
+    assert ProFITiConfig.from_dict(d).fm_noise == "iid"  # 예전 체크포인트
+
+
+def test_gp_noise_used_in_decode():
+    """속도가 0(초기화)이면 생성값 = base noise이므로, gp에서는 같은 변수 질의끼리 상관이 생긴다."""
+    torch.manual_seed(0)
+    m = ProFITi(_gp_cfg()).eval()
+    N, Q = 4000, 3
+    time = torch.tensor([[1.0, 2.0, 1.0]]).expand(N, Q)
+    var = torch.tensor([[0, 0, 1]]).expand(N, Q)
+    mask = torch.ones(N, Q, dtype=torch.bool)
+    z = torch.randn(N, Q)
+    with torch.no_grad():
+        y = m._decode(z, torch.zeros(N, Q, m.cfg.d_model), mask, None, None, time, var)
+    c = torch.corrcoef(y.T)
+    assert abs(c[0, 1] - (0.5 + 0.5 * math.exp(-1 / 3))) < 0.05 and abs(c[0, 2]) < 0.05
+    with pytest.raises(ValueError):
+        m._decode(z, torch.zeros(N, Q, m.cfg.d_model), mask)  # gp에는 time·var가 필요하다
+
+
+def test_fm_gp_trains_samples_and_residuals():
+    seed_everything(0)
+    train = _shift(_examples(64, seed=1, with_state_queries=False))
+    val = _shift(_examples(16, seed=2, with_state_queries=False))
+    m = ProFITi(_gp_cfg())
+    hist = fit(m, train, val, TrainConfig(epochs=1, batch_size=32, lr=3e-3, patience=10, max_queries=32),
+               select_device("cpu"), log=lambda s: None)
+    assert np.isfinite(hist["best_val_nll_flow"])
+    m.eval()
+    b = collate_examples(_examples(4, seed=3))
+    s = m.sample(b, 5, generator=torch.Generator().manual_seed(0))
+    assert torch.isfinite(s[:, (b.query_var < 2) & b.query_mask]).all()
+    r = m.fm_residuals(b)
+    cont = r["var"] < 2  # 연속 변수(흐름 질의)
+    ok = torch.isfinite(r["e"])
+    assert ok.any() and not (ok & ~cont).any()  # 흐름 질의 밖(상태·padding)은 NaN

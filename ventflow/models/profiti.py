@@ -35,7 +35,7 @@ from torch import nn
 
 from .batch import ForecastBatch
 from .encoder import ConditionEncoder, ProFITiConfig
-from .fm import cfm_loss, integrate, make_velocity_field
+from .fm import cfm_loss, correlated_noise, integrate, make_velocity_field
 from .states import (DEAD, N_HOURS, N_TX, TX_UNKNOWN, PathConditioner, StateDecoder, StatePathModel, TreatDecoder,
                      carry_alive, hour_index)
 
@@ -291,6 +291,21 @@ class ProFITi(nn.Module):
             raise ValueError(f"fm_prior: {prior}")
         if prior != "none" and gen != "fm":
             raise ValueError("fm_prior는 FM 생성기(generator = 'fm')에서만 쓴다.")
+        noise = getattr(cfg, "fm_noise", "iid")
+        if noise not in ("iid", "gp"):
+            raise ValueError(f"fm_noise: {noise}")
+        if noise == "gp":
+            if gen != "fm":
+                raise ValueError("fm_noise = 'gp'는 FM 생성기(generator = 'fm')에서만 쓴다.")
+            rho = torch.as_tensor(cfg.fm_noise_rho, dtype=torch.float32)
+            ell = torch.as_tensor(cfg.fm_noise_ell, dtype=torch.float32)
+            if rho.shape != (cfg.n_out_vars,) or ell.shape != (cfg.n_out_vars,):
+                raise ValueError("fm_noise_rho·fm_noise_ell은 길이 n_out_vars여야 한다.")
+            if (rho < 0).any() or (rho >= 1).any() or (ell <= 0).any():
+                raise ValueError("fm_noise_rho는 [0, 1), fm_noise_ell은 0보다 커야 한다.")
+            # cfg에서 다시 만들므로 체크포인트에는 넣지 않는다
+            self.register_buffer("fm_rho", rho, persistent=False)
+            self.register_buffer("fm_ell", ell, persistent=False)
         if getattr(cfg, "cfg_drop", 0.0) > 0:
             if cfg.n_strategies == 0:
                 raise ValueError("cfg_drop(classifier-free guidance)은 전략 조건 모델에서만 쓴다.")
@@ -429,7 +444,8 @@ class ProFITi(nn.Module):
         if fm:
             gen = None if self.training else torch.Generator().manual_seed(0)  # 검증 손실은 같은 τ·z로
             mu = self._fm_prior_mean(batch.anchor, c["var"])
-            out["flow"] = cfm_loss(self.flow, y if mu is None else y - mu, h, fmask, gen, c["time"], c["var"])
+            out["flow"] = cfm_loss(self.flow, y if mu is None else y - mu, h, fmask, gen, c["time"], c["var"],
+                                   self._fm_noise_fn(c["time"], c["var"], fmask))
         else:
             out["flow"] = self._flow_log_density(y, h, fmask)
         out["flow_n"] = fmask.sum(-1)
@@ -449,9 +465,43 @@ class ProFITi(nn.Module):
         mu [N, Q]를 주면(FM의 fm_prior) 적분 결과(y − μ 공간)에 μ를 더한다. time·var [N, Q]: 질의 시각·변수
         (FM mix 구조의 local 정규화가 쓴다)."""
         if self.is_fm:
+            noise = self._fm_noise_fn(time, var, fmask)
+            if noise is not None:
+                z = noise(z)
             y = integrate(self.flow, z, h, fmask, self.fm_steps, h_null, self.cfg_w, time, var)
             return y if mu is None else y + torch.where(fmask, mu, torch.zeros_like(mu))
         return self.flow.inverse(z, h, fmask)
+
+    def _fm_noise_fn(self, time, var, fmask):
+        """fm_noise = "gp"이면 독립 표준 정규 → 상관 base noise로 바꾸는 함수, 아니면 None.
+        학습(cfm_loss)과 생성(_decode)이 같은 함수를 쓴다."""
+        if not self.is_fm or getattr(self.cfg, "fm_noise", "iid") != "gp":
+            return None
+        if time is None or var is None:
+            raise ValueError("fm_noise = 'gp'에는 질의 시각·변수(time, var)가 필요하다.")
+        return lambda eps: correlated_noise(eps, time, var, fmask, self.fm_rho, self.fm_ell)
+
+    @torch.no_grad()
+    def fm_residuals(self, batch: ForecastBatch) -> dict[str, torch.Tensor]:
+        """FM mix 구조의 조건부 잔차 e = (y − μ) − m(h) [B, Q](흐름 질의 밖은 NaN)와 질의 시각·변수(정렬 순서).
+
+        상관 base noise의 모수를 추정할 때 쓴다(fit_fm_noise.py). h는 log_prob_parts와 같은 조건(관측된 상태·처치
+        경로, cfg_drop 없음)이고, m은 MixVelocityField의 평균 head, μ는 fm_prior의 중심(없으면 0)이다.
+        """
+        if not self.is_fm or not hasattr(self.flow, "mean_of"):
+            raise ValueError("fm_residuals에는 FM mix 구조(fm_arch = 'mix')가 필요하다.")
+        c = self.condition(batch)
+        y = torch.gather(batch.query_value, 1, c["perm"])
+        fmask = self.flow_mask(c["var"], c["mask"])
+        h = c["h"]
+        if self.cfg.discrete_states:
+            s = batch.abrupt if self.cfg.abrupt_cond else None
+            if self.treats is not None:
+                h = self._with_treat(h, c["time"], batch.treat_path)
+            h = self.path_cond(h, c["time"], batch.state_path, s)
+        mu = self._fm_prior_mean(batch.anchor, c["var"])
+        e = (y if mu is None else y - mu) - self.flow.mean_of(h)
+        return {"e": torch.where(fmask, e, torch.full_like(e, float("nan"))), "time": c["time"], "var": c["var"]}
 
     def _fm_prior_mean(self, anchor: torch.Tensor, var: torch.Tensor) -> torch.Tensor | None:
         """FM base noise의 중심 μ [N, Q](cfg.fm_prior = "locf"): 질의 변수의 마지막 정규화 관측값.

@@ -1,0 +1,30 @@
+"""상관 base noise 모수 추정(fit_fm_noise.py). 합성 잔차만 쓴다."""
+
+import numpy as np
+
+from ventflow.fit_fm_noise import INDEPENDENT, fit_curve, pair_table
+
+
+def _gp_cases(rho, ell, n_cases=1500, seed=0):
+    """사례마다 변수 0을 매시간 24번(잔차는 알려진 ρ·ℓ의 가우시안), 변수 1을 6시간마다(독립 잡음) 잰다."""
+    rng = np.random.default_rng(seed)
+    t0, t1 = np.arange(1.0, 25.0), np.arange(6.0, 25.0, 6.0)
+    K = rho + (1 - rho) * np.exp(-np.abs(t0[:, None] - t0[None, :]) / ell)
+    L = np.linalg.cholesky(K + 1e-9 * np.eye(24))
+    var = np.r_[np.zeros(24, int), np.ones(len(t1), int)]
+    return [(np.r_[t0, t1], var, np.r_[L @ rng.normal(size=24), rng.normal(size=len(t1))]) for _ in range(n_cases)]
+
+
+def test_recovers_known_parameters():
+    cases = _gp_cases(0.4, 3.0)
+    tab = pair_table(cases, 2)
+    fit = fit_curve(tab[0], min_pairs=100)
+    assert abs(fit["rho"] - 0.4) < 0.08 and 2.0 < fit["ell"] < 4.5 and not fit["fallback"]
+    fit1 = fit_curve(tab[1], min_pairs=100)  # 변수 1은 독립 잡음
+    assert fit1["rho"] < 0.08
+
+
+def test_few_pairs_fall_back_to_independent():
+    cases = [(np.array([1.0, 2.0]), np.array([0, 0]), np.array([0.1, -0.2]))] * 3
+    fit = fit_curve(pair_table(cases, 1)[0], min_pairs=100)
+    assert fit["fallback"] and fit["rho"] == INDEPENDENT["rho"] and fit["ell"] == INDEPENDENT["ell"]
