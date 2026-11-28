@@ -355,3 +355,48 @@ def test_fm_gp_trains_samples_and_residuals():
     cont = r["var"] < 2  # 연속 변수(흐름 질의)
     ok = torch.isfinite(r["e"])
     assert ok.any() and not (ok & ~cont).any()  # 흐름 질의 밖(상태·padding)은 NaN
+
+
+def test_gp_cross_covariance_values_psd_and_consistency():
+    """변수 간 상관: Σ = (1 − s)·K_within + s·R·exp(−|Δt|/ℓ_c). 대각 1, 양의 정부호, 질의를 더해도 기존 블록 그대로."""
+    from ventflow.models.fm import GP_JITTER, gp_covariance
+
+    rho, ell = torch.tensor([0.3, 0.2]), torch.tensor([3.0, 2.0])
+    R = torch.tensor([[1.0, -0.6], [-0.6, 1.0]])
+    t = torch.tensor([[1.0, 1.0, 2.0]])
+    v = torch.tensor([[0, 1, 0]])
+    m = torch.ones(1, 3, dtype=torch.bool)
+    S = gp_covariance(t, v, m, rho, ell, cross=R, cross_scale=0.4, cross_ell=1.0)[0]
+    assert torch.allclose(S.diagonal(), torch.ones(3))
+    assert torch.isclose(S[0, 1], torch.tensor((1 - GP_JITTER) * 0.4 * -0.6))  # 같은 시각 다른 변수
+    k_same = 0.6 * (0.3 + 0.7 * math.exp(-1 / 3.0)) + 0.4 * math.exp(-1.0)
+    assert torch.isclose(S[0, 2], torch.tensor((1 - GP_JITTER) * k_same))
+    torch.linalg.cholesky(S)
+    t2 = torch.cat([t, torch.arange(3.0, 13.0)[None]], 1)
+    v2 = torch.cat([v, torch.tensor([[0, 1] * 5])], 1)
+    S2 = gp_covariance(t2, v2, torch.ones(1, 13, dtype=torch.bool), rho, ell, cross=R, cross_scale=0.4, cross_ell=1.0)
+    assert torch.allclose(S2[0, :3, :3], S)
+    torch.linalg.cholesky(S2[0])
+
+
+def test_gp_cross_config_validation_and_use():
+    n = _cfg().n_out_vars
+    R = torch.eye(n)
+    R[0, 1] = R[1, 0] = -0.5
+    base = dict(fm_arch="mix", fm_noise="gp", fm_noise_rho=(0.2,) * n, fm_noise_ell=(2.0,) * n, query_self_attn=False)
+    m = ProFITi(_cfg(**base, fm_noise_cross=tuple(R.flatten().tolist()), fm_noise_cross_scale=0.5,
+                     fm_noise_cross_ell=1.0)).eval()
+    N = 4000
+    time = torch.tensor([[1.0, 1.0]]).expand(N, 2)
+    var = torch.tensor([[0, 1]]).expand(N, 2)
+    with torch.no_grad():
+        y = m._decode(torch.randn(N, 2), torch.zeros(N, 2, m.cfg.d_model), torch.ones(N, 2, dtype=torch.bool),
+                      None, None, time, var)
+    assert abs(torch.corrcoef(y.T)[0, 1] - (-0.25)) < 0.05  # 속도 0이면 생성값 = noise: s·R = −0.25
+    bad = R.clone()
+    bad[0, 1] = bad[1, 0] = 1.5
+    with pytest.raises(ValueError):
+        ProFITi(_cfg(**base, fm_noise_cross=tuple(bad.flatten().tolist()), fm_noise_cross_scale=0.5))
+    with pytest.raises(ValueError):
+        ProFITi(_cfg(**base, fm_noise_cross=tuple(R.flatten().tolist()), fm_noise_cross_scale=1.0))
+    assert ProFITi(_cfg(**base)).fm_cross is None  # 기본: 변수 간 상관 없음

@@ -42,11 +42,20 @@ TREAT_VARS = ("tx_sedation", "tx_vasopressor")  # data/treatments.py의 이력 �
 def load_fm_noise(path: str, out_vars: list[str]) -> dict:
     """fit_fm_noise.py가 쓴 모수 파일 → ProFITiConfig의 fm_noise_rho·fm_noise_ell·fm_noise_nugget(변수 번호 순).
     파일에 없는 변수(상태·사망 등 흐름 밖)는 ρ = 0, ℓ = 1e-3(사실상 독립), nugget이 없는 예전 파일은 η = 0."""
-    d = json.loads(Path(path).read_text(encoding="utf-8"))["vars"]
+    full = json.loads(Path(path).read_text(encoding="utf-8"))
+    d = full["vars"]
     get = lambda v, k, default: float(d[v].get(k, default)) if v in d else default  # noqa: E731
-    return {"fm_noise_rho": tuple(get(v, "rho", 0.0) for v in out_vars),
-            "fm_noise_ell": tuple(get(v, "ell", 1e-3) for v in out_vars),
-            "fm_noise_nugget": tuple(get(v, "nugget", 0.0) for v in out_vars)}
+    out = {"fm_noise_rho": tuple(get(v, "rho", 0.0) for v in out_vars),
+           "fm_noise_ell": tuple(get(v, "ell", 1e-3) for v in out_vars),
+           "fm_noise_nugget": tuple(get(v, "nugget", 0.0) for v in out_vars)}
+    x = full.get("cross")
+    if x and float(x.get("scale", 0.0)) > 0:  # 변수 간 상관: 파일의 변수 순서 → out_vars 순서(없는 변수는 단위 행)
+        pos = {v: i for i, v in enumerate(x["vars"])}
+        R = [[1.0 if a == b else (float(x["matrix"][pos[a]][pos[b]]) if a in pos and b in pos else 0.0)
+              for b in out_vars] for a in out_vars]
+        out.update(fm_noise_cross=tuple(r for row in R for r in row), fm_noise_cross_scale=float(x["scale"]),
+                   fm_noise_cross_ell=float(x["ell"]))
+    return out
 
 
 def load_inputs(m1: Path, m2: Path, limit_patients: int | None, seed: int):
@@ -316,7 +325,8 @@ def main(argv=None) -> int:
         "fm_noise": ({"kind": args.fm_noise, "params": args.fm_noise_params,
                       "rho": dict(zip(fs.out_vars, cfg_model.fm_noise_rho)),
                       "ell": dict(zip(fs.out_vars, cfg_model.fm_noise_ell)),
-                      "nugget": dict(zip(fs.out_vars, cfg_model.fm_noise_nugget))}
+                      "nugget": dict(zip(fs.out_vars, cfg_model.fm_noise_nugget)),
+                      "cross_scale": cfg_model.fm_noise_cross_scale, "cross_ell": cfg_model.fm_noise_cross_ell}
                      if args.fm_noise == "gp" else None),
         "cfg_drop": args.cfg_drop,
         "cases": {sp: int((cases.split == sp).sum()) for sp in ("train", "val", "test")},
