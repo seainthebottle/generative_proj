@@ -1,14 +1,14 @@
 # VentFlow 보충 자료: 이론
 
-이 자료는 [보고서](report.md) 2장(이론과 방법)에서 줄여 쓴 내용을 수식과 함께 자세히 풀어 쓰고, 보고서 부록 B.2의 결과를 이론에 비추어 해석한다. 이 자료에서 '1.2절'처럼 문서 이름 없이 쓴 장·절 번호는 이 자료의 것이고, 보고서의 장·부록은 '보고서 부록 B.2'처럼 문서 이름을 붙여 적는다. 이 자료의 각 장과 보고서의 대응은 다음과 같다.
+이 자료는 [보고서](report.md) 2장(이론과 방법)에서 줄여 쓴 내용을 수식과 함께 자세히 풀어 쓰고, 보고서 부록 B.3의 결과를 이론에 비추어 해석한다. 이 자료에서 '1.2절'처럼 문서 이름 없이 쓴 장·절 번호는 이 자료의 것이고, 보고서의 장·부록은 '보고서 부록 B.3'처럼 문서 이름을 붙여 적는다. 이 자료의 각 장과 보고서의 대응은 다음과 같다.
 
 | 이 자료 | 보고서 |
 |---|---|
 | 1장 ProFITi | 2장 첫 단락 |
-| 2–3장 g-computation | 2장 둘째 단락 |
-| 4장 결정을 conditioning하는 방법 | 2장 둘째 단락 |
-| 5장 Flow Matching | 2장 첫 단락 |
-| 6장 결과의 해석 | 3장, 부록 B.2 |
+| 2–3장 g-computation | 2장 셋째 단락 |
+| 4장 결정을 conditioning하는 방법 | 2장 셋째 단락 |
+| 5장 Flow Matching | 2장 둘째 단락, 부록 A.4 |
+| 6장 결과의 해석 | 3장, 부록 B.3 |
 
 이 자료는 counterfactual에 관한 표기와 가정을 Wu et al. (2024)에서, ProFITi의 표기와 식 번호를 Yalavarthi et al. (2025)에서 가져온다. 다만 ProFITi가 $f$를 flow의 변환을 가리키는 데 쓰므로, 이 자료는 확률밀도를 모두 $p$로 적는다.
 
@@ -194,17 +194,47 @@ $$
 
 생성할 때 모델은 $z$에서 출발해 미분방정식 $dy/d\tau = v_\theta(y, \tau; x)$를 $\tau = 0$부터 1까지 midpoint method로 numerical integration한다.
 
-FM은 신경망이 invertible할 필요가 없어 구조를 자유롭게 고를 수 있다. 그 대신 FM은 식 3과 같은 exact likelihood를 계산해 최적화하지 않는다. 이 차이는 보고서 부록 B.4의 결과를 이해하는 데 중요하다. 같은 $(x, y_\tau, \tau)$에서도 데이터마다 정답 속도가 다르므로, CFM loss는 아무리 학습해도 0이 되지 않고 데이터에 내재된 noise의 분산만큼 남는다. 따라서 생성 분포의 중심이 조금 어긋나는 systematic bias는 loss 전체에서 차지하는 비중이 작고, 학습 중에 잘 바로잡히지 않는다.
+FM은 신경망이 invertible할 필요가 없어 구조를 자유롭게 고를 수 있다. 그 대신 FM은 식 3과 같은 exact likelihood를 계산해 최적화하지 않는다. 같은 $(x, y_\tau, \tau)$에서도 데이터마다 정답 속도가 다르므로, CFM loss는 아무리 학습해도 0이 되지 않고 데이터에 내재된 noise의 분산만큼 남는다. 그래서 생성 분포의 중심이 조금 어긋나는 systematic bias는 loss 전체에서 차지하는 비중이 작고, velocity field의 구조가 중심을 옮기는 정보(예: 측정 패턴)를 쓸 수 있으면 그 치우침이 잘 바로잡히지 않는다. 아래는 VentFlow FM 생성기의 세 구성 요소(보고서 부록 A.4)의 이론적 근거다.
+
+### 5.1 Query별 중심과 잔차 mixing
+
+Query끼리 attention하는 velocity field에서는 query $k$의 속도가 다른 query의 존재, 곧 "무엇이 언제 측정되었는가"에 의존한다. 학습은 실제 측정 시각의 query로, 생성은 모든 변수를 매시간 묻는 grid로 하므로, 학습 자료의 "잦은 측정 = 중증" 패턴이 grid 생성에서 분포의 중심을 중증 쪽으로 옮긴다(1.3절에서 NF의 query 간 self-attention을 뺀 이유와 같다).
+
+수정한 velocity field는 다음과 같다.
+
+$$
+v_\theta(y_\tau, \tau; x)_k = g_\theta(y_{\tau,k}, \tau, x_k) + c_\theta(x_k, \tau)\sum_{j \ne k} \alpha_{kj}(x, \tau)\,\big(y_{\tau,j} - \tau\, m_\theta(x_j)\big).
+$$
+
+$g_\theta$는 query $k$ 자신의 값과 조건만 보는 pointwise 네트워크이고, $m_\theta(x_j)$는 $x_j$만 보고 $y_j$의 조건부 평균을 regression으로 배우는 평균 head다. 직선 경로에서 $\mathbb{E}[y_{\tau,j} \mid x] = \tau\,\mathbb{E}[y_j \mid x_j]$이므로(base noise의 평균이 0일 때), $m_\theta$가 조건부 평균을 맞히면 mixing 항이 곱해지는 잔차의 평균은 0이다. 측정 패턴은 mixing 계수 $\alpha_{kj}$에만 들어가므로 상관의 세기는 바꿀 수 있어도 분포의 중심은 옮기지 못한다. Mixing은 SITA처럼 $\sum_j \lvert\alpha_{kj}\rvert < 1$로 묶은 선형 결합이다. 목표 분포가 Gaussian이면 최적 velocity는 $y_\tau$에 대해 선형이므로, 선형 mixing으로도 원리상 상관을 표현할 수 있다.
+
+### 5.2 마지막 관측값을 중심으로 한 base noise
+
+Base noise를 $z \sim \mathcal{N}(\mu(x), \Sigma)$로 두고 $\mu$를 각 query 변수의 마지막 관측값으로 정하면, FM은 $y - \mu$를 학습하고 생성 뒤 $\mu$를 더하는 것과 같다. $\mu$는 이력에서만 정해지므로 조건의 일부로 볼 수 있고, 운반 거리가 짧아져 가까운 시점의 오차가 준다. Classifier-free guidance의 무조건 쪽에도 같은 $\mu$를 쓴다.
+
+### 5.3 Gaussian process base noise
+
+CFM의 학습 목적은 base 분포 $p_Z$가 표준 Gaussian이 아니어도 성립한다. 필요한 조건은 학습과 생성에서 같은 $p_Z$를 쓰고, $z$가 조건 $x$가 주어졌을 때 $y$와 독립이라는 것뿐이다. 그러면 $v_\theta$가 CFM loss를 최소화할 때 $z \sim p_Z(\cdot \mid x)$에서 출발한 흐름의 끝은 $p(y \mid x)$를 따른다. 이 연구는 같은 변수 $v$의 query끼리 공분산이
+
+$$
+\mathrm{Cov}(z_k, z_j) = \rho_v + (1 - \rho_v)\exp\!\big(-\lvert t_k - t_j\rvert/\ell_v\big)
+$$
+
+인 Gaussian process를 쓰고, 다른 변수끼리는 0, 대각은 1로 두었다. 상수 kernel과 지수 kernel의 합이라 양의 준정부호이고, 대각이 1이라 query 하나만 보면 표준 Gaussian과 같다. 이 공분산은 query의 시각과 변수로만 정해지고 $y$를 보지 않으므로 위의 독립 조건을 지킨다. 이 점이 batch 안에서 $y$를 보고 noise를 다시 짝짓는 minibatch optimal transport coupling과 다르다. 조건이 사례마다 다른 이 문제에서 그런 coupling은 조건부 noise 분포를 $\mathcal{N}(0, I)$에서 벗어나게 해 학습과 생성이 어긋난다.
+
+Gaussian process는 marginalization에 대해 일관된다. Query 집합에 query를 더해도 기존 query들의 결합 분포는 그대로다. 따라서 질의가 수십 개인 실제 측정 시각에서 학습하고 수백 개인 grid에서 생성해도, 같은 두 query의 noise 상관은 같다. 반면 query 사이 상관을 velocity의 mixing만으로 만들면, 정규화된 mixing 계수가 query 수에 따라 달라져 이런 일관성이 보장되지 않는다.
+
+Noise에 상관이 있으면 pointwise 네트워크 $g_\theta$만으로도 그 상관이 출력으로 대부분 전달된다. 그래서 상관을 mixing이 처음부터 만들 필요가 없고, mixing은 나머지만 보정한다. 보고서 부록 B.1.2에서 같은 변수의 1시간 lag 상관이 실제와 맞은 것은 이 때문이다. $\rho_v$와 $\ell_v$는 CFM loss가 정해 주지 못하므로(loss는 base 분포의 모수를 식별하지 않는다), 학습 전에 조건부 잔차의 상관에서 추정해 고정했다. 다만 생성 경로의 상관은 noise의 상관보다 작게 나오는 경향이 있어, 잔차 상관에 정확히 맞춘 모수가 생성 결과의 상관을 맞춰 주지는 않는다.
 
 ## 6. VentFlow 결과의 해석
 
-**Extubation 결정.** 보고서 부록 B.2에서 보고한 대로, 유지 사례의 72%는 추정 extubation propensity $\hat P\{A = 0 \mid H\}$가 0.05 미만이었다. 이런 이력에서는 extubation 사례가 드물어, 모델이 extubation 뒤의 경과를 자료에서 배우기보다 extrapolation에 의존하게 된다(2.2절의 positivity). 다만 0.05는 진단을 위한 기준일 뿐이며, 추정치가 이보다 작다는 사실만으로 실제 확률이 0이라는 근거가 되지는 않는다.
+**Extubation 결정.** 보고서 부록 B.3에서 보고한 대로, 유지 사례의 72%는 추정 extubation propensity $\hat P\{A = 0 \mid H\}$가 0.05 미만이었다. 이런 이력에서는 extubation 사례가 드물어, 모델이 extubation 뒤의 경과를 자료에서 배우기보다 extrapolation에 의존하게 된다(2.2절의 positivity). 다만 0.05는 진단을 위한 기준일 뿐이며, 추정치가 이보다 작다는 사실만으로 실제 확률이 0이라는 근거가 되지는 않는다.
 
-Conditional exchangeability도 의심스럽다. Spontaneous breathing trial(SBT) 결과나 의료진의 임상 판단은 extubation 결정과 이후 경과에 모두 영향을 주지만, 기록된 이력 $H$에 충분히 담기지 않는다. 보고서 부록 B.2의 rank correlation 0.40–0.45(과거 이력으로 예측한 향후 24시간 임상 변수 변화의 크기와 실제 변화 크기 사이의 값)는 이력만으로 임상 변수 변화를 예측하기가 얼마나 어려운지를 보여 주는 지표다. 이 값만으로는 unmeasured confounding의 크기를 알 수 없다.
+Conditional exchangeability도 의심스럽다. Spontaneous breathing trial(SBT) 결과나 의료진의 임상 판단은 extubation 결정과 이후 경과에 모두 영향을 주지만, 기록된 이력 $H$에 충분히 담기지 않는다. 보고서 부록 B.3의 rank correlation 0.40–0.45(과거 이력으로 예측한 향후 24시간 임상 변수 변화의 크기와 실제 변화 크기 사이의 값)는 이력만으로 임상 변수 변화를 예측하기가 얼마나 어려운지를 보여 주는 지표다. 이 값만으로는 unmeasured confounding의 크기를 알 수 없다.
 
 **시간별 treatment.** VentFlow의 구현은 24시간 respiratory support state 경로 $S$를 먼저 생성하고, 그 경로에 따라 treatment $T$를 생성한 뒤, $(S, T)$를 조건으로 연속 임상 변수 $Y_{\mathrm{cont}}$를 생성한다. 이 구조에서 특정 $T$를 지정하는 일은, 이미 정해진 $S$ 경로 아래에서 임상 변수 생성기의 입력만 바꾼다.
 
-Vasopressor를 예로 들면 이 구조의 문제가 드러난다. 실제 기록에서 의료진은 혈압이 안정된 뒤에 vasopressor를 끊는 경우가 많다. 그러면 모델은 "vasopressor 중단"과 "안정된 생리값" 사이의 관찰상 연관성을 배운다. 보고서 부록 B.2.1의 "중단 − 유지" 비교는 이렇게 입력을 바꾼 데 대한 모델의 반응이며, 약을 끊었을 때의 효과가 아니다. 시간별 intervention을 평가하려면 모델이 3.1절의 순서를 따라야 한다. 즉 treatment 직전의 생리 상태가 그 시점의 treatment 결정에 반영되고, 지정한 treatment가 이후의 생리 상태와 respiratory support state에 영향을 주어야 한다.
+Vasopressor를 예로 들면 이 구조의 문제가 드러난다. 실제 기록에서 의료진은 혈압이 안정된 뒤에 vasopressor를 끊는 경우가 많다. 그러면 모델은 "vasopressor 중단"과 "안정된 생리값" 사이의 관찰상 연관성을 배운다. 보고서 부록 B.3.1의 "중단 − 유지" 비교는 이렇게 입력을 바꾼 데 대한 모델의 반응이며, 약을 끊었을 때의 효과가 아니다. 시간별 intervention을 평가하려면 모델이 3.1절의 순서를 따라야 한다. 즉 treatment 직전의 생리 상태가 그 시점의 treatment 결정에 반영되고, 지정한 treatment가 이후의 생리 상태와 respiratory support state에 영향을 주어야 한다.
 
 Treatment를 지정할 때 주의할 점이 하나 더 있다. 실제 기록에서 늘 함께 나타나는 treatment 구성요소 중 하나만 바꾼 입력은 자료에 한 번도 없었던 조합이다. 이런 입력은 positivity를 위반하며, 모델은 이런 입력에 의미 있게 반응하지 못할 수 있다(Wang et al., 2026).
 
