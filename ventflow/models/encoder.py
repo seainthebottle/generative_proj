@@ -86,11 +86,13 @@ class ProFITiConfig:
     # FM base noise의 중심(models/profiti.py _fm_prior_mean). "none": N(0, I) | "locf": 질의 변수의 마지막 관측값
     # (anchor, 관측이 없으면 0)을 중심으로 한 N(μ, I). FM은 y − μ를 학습하고 생성 뒤 μ를 더한다. 키가 없으면 "none".
     fm_prior: str = "none"
-    # FM base noise의 공분산(models/fm.py). "iid": 단위 행렬 | "gp": 같은 변수 질의끼리
-    # ρ_v + (1 − ρ_v)·exp(−|Δt|/ℓ_v). fm_noise_rho·fm_noise_ell은 변수 번호 순(길이 n_out_vars, fit_fm_noise.py가 추정).
+    # FM base noise의 공분산(models/fm.py). "iid": 단위 행렬 | "gp": 같은 변수의 서로 다른 질의끼리
+    # (1 − η_v)·[ρ_v + (1 − ρ_v)·exp(−|Δt|/ℓ_v)]. fm_noise_*는 변수 번호 순(길이 n_out_vars, fit_fm_noise.py가 추정).
+    # fm_noise_nugget이 비어 있으면 η = 0(nugget 도입 전 설정).
     fm_noise: str = "iid"
     fm_noise_rho: tuple = ()
     fm_noise_ell: tuple = ()
+    fm_noise_nugget: tuple = ()
     fm_steps: int = 16  # 생성 때 중점법 적분 단계 수(평가에서 바꿀 수 있다)
     # classifier-free guidance: 학습 때 흐름 쪽 전략 조건을 이 확률로 "모름"(학습되는 null 임베딩)으로 바꾼다.
     cfg_drop: float = 0.0
@@ -105,7 +107,7 @@ class ProFITiConfig:
         d = dict(d)
         d["static_cat_cardinalities"] = tuple(d.get("static_cat_cardinalities", ()))
         d.setdefault("sita_norm", "sqrt")  # sita_norm 도입 전에 저장된 체크포인트
-        for k in ("fm_noise_rho", "fm_noise_ell"):
+        for k in ("fm_noise_rho", "fm_noise_ell", "fm_noise_nugget"):
             d[k] = tuple(d.get(k, ()))
         return cls(**d)
 

@@ -28,8 +28,9 @@ ProFITi(정규화 흐름)와 같은 이력 인코더·질의별 조건 h_k·(시
 - base noise(cfg.fm_noise): "iid"(기본)는 질의마다 독립인 N(0, 1)이다. 그러면 질의 사이 상관은 모두 velocity가
   새로 만들어야 하는데, mix 구조의 mixing은 이를 충분히 만들지 못했다(strategy_v12·v13에서 같은 변수 1시간 lag
   상관과 "2시간 연속" 기준 event가 관측보다 작음). "gp"는 같은 변수의 질의끼리 상관이 있는 가우시안 과정에서
-  z를 뽑는다: Cov(z_k, z_j) = ρ_v + (1 − ρ_v)·exp(−|t_k − t_j| / ℓ_v)(사례 공통 성분 + 시간 AR(1)), 다른 변수끼리는
-  0, 대각은 1이라 질의별 분포는 iid와 같다. ρ_v·ℓ_v는 학습 전에 조건부 잔차에서 추정해 고정한다(fit_fm_noise.py).
+  z를 뽑는다: k ≠ j이면 Cov(z_k, z_j) = (1 − η_v)·[ρ_v + (1 − ρ_v)·exp(−|t_k − t_j| / ℓ_v)](사례 공통 성분 + 시간
+  AR(1), η_v는 질의마다 독립인 nugget 비율: 측정 잡음처럼 바로 옆 시각끼리도 상관이 1보다 작은 부분), 다른 변수끼리는
+  0, 대각은 1이라 질의별 분포는 iid와 같다. η_v·ρ_v·ℓ_v는 학습 전에 조건부 잔차에서 추정해 고정한다(fit_fm_noise.py).
   Σ는 질의 시각·변수로만 정해지고 y를 보지 않으므로 CFM의 학습 조건(z와 y가 독립)을 지키며, 가우시안 과정이라
   질의를 더해도 기존 질의들의 결합 분포가 바뀌지 않는다(학습의 실제 측정 시각과 생성의 격자에서 같은 짝의 noise
   상관이 같다).
@@ -168,24 +169,27 @@ GP_JITTER = 1e-3  # Σ = (1 − δ)·K + δ·I: 같은 시각 중복 질의에�
 
 
 def gp_covariance(time: torch.Tensor, var: torch.Tensor, mask: torch.Tensor, rho: torch.Tensor,
-                  ell: torch.Tensor, jitter: float = GP_JITTER) -> torch.Tensor:
+                  ell: torch.Tensor, nugget: torch.Tensor | None = None, jitter: float = GP_JITTER) -> torch.Tensor:
     """상관 base noise의 공분산 [N, Q, Q].
 
     time [N, Q](h), var [N, Q](변수 번호), mask [N, Q](True = 흐름 질의), rho·ell [V](변수별 공통 성분 비율, AR(1)
-    시간 척도 h). 같은 변수의 흐름 질의끼리 K = ρ_v + (1 − ρ_v)·exp(−|Δt|/ℓ_v), 그 밖의 짝은 0, mask 밖 질의는 단위
-    행렬 행이다. 반환 Σ = (1 − δ)·K + δ·I(대각 1). K는 상수 커널과 지수 커널의 합이라 양의 준정부호다.
+    시간 척도 h), nugget [V](η_v, None이면 0). 같은 변수의 서로 다른 흐름 질의끼리
+    K = (1 − η_v)·[ρ_v + (1 − ρ_v)·exp(−|Δt|/ℓ_v)], 대각 1, 그 밖의 짝은 0, mask 밖 질의는 단위 행렬 행이다.
+    반환 Σ = (1 − δ)·K + δ·I(대각 1). K는 (1 − η)·(상수 커널 + 지수 커널) + η·I라 양의 준정부호다.
     """
     v = var.clamp(0, rho.shape[0] - 1)
     r, l = rho[v], ell[v]  # [N, Q]
     dt = (time[:, :, None] - time[:, None, :]).abs()
     k = r[:, :, None] + (1 - r[:, :, None]) * torch.exp(-dt / l[:, :, None])
-    pair = (var[:, :, None] == var[:, None, :]) & mask[:, :, None] & mask[:, None, :]
     eye = torch.eye(time.shape[1], dtype=k.dtype, device=k.device).expand_as(k)
+    if nugget is not None:
+        k = torch.where(eye > 0, k, k * (1 - nugget[v][:, :, None]))
+    pair = (var[:, :, None] == var[:, None, :]) & mask[:, :, None] & mask[:, None, :]
     return torch.where(pair, (1 - jitter) * k, torch.zeros_like(k)) + jitter * eye * pair + eye * ~pair
 
 
 def correlated_noise(eps: torch.Tensor, time: torch.Tensor, var: torch.Tensor, mask: torch.Tensor,
-                     rho: torch.Tensor, ell: torch.Tensor) -> torch.Tensor:
+                     rho: torch.Tensor, ell: torch.Tensor, nugget: torch.Tensor | None = None) -> torch.Tensor:
     """독립 표준 정규 eps [N, Q] → z = L·eps, L은 gp_covariance의 Cholesky 인수(mask 밖은 eps 그대로).
 
     생성에서는 한 사례의 표본 n개가 같은 (time, var, mask)를 가지므로 서로 다른 행만 분해한다.
@@ -195,7 +199,8 @@ def correlated_noise(eps: torch.Tensor, time: torch.Tensor, var: torch.Tensor, m
     uniq, inv = torch.unique(key, dim=0, return_inverse=True)
     Q = time.shape[1]
     dt = torch.float32 if eps.device.type == "mps" else torch.float64
-    sig = gp_covariance(uniq[:, :Q].to(dt), uniq[:, Q:2 * Q].long(), uniq[:, 2 * Q:] > 0.5, rho.to(dt), ell.to(dt))
+    sig = gp_covariance(uniq[:, :Q].to(dt), uniq[:, Q:2 * Q].long(), uniq[:, 2 * Q:] > 0.5, rho.to(dt), ell.to(dt),
+                        None if nugget is None else nugget.to(dt))
     L = torch.linalg.cholesky(sig)[inv]  # [N, Q, Q]
     return (L @ eps.to(dt).unsqueeze(-1)).squeeze(-1).to(eps.dtype)
 

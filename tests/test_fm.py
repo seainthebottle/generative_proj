@@ -314,10 +314,10 @@ def test_gp_covariance_values_and_blocks():
     time = torch.tensor([[1.0, 2.0, 5.0, 1.0, 0.0]])
     var = torch.tensor([[0, 0, 0, 1, 0]])
     mask = torch.tensor([[1, 1, 1, 1, 0]], dtype=torch.bool)
-    rho, ell = torch.tensor([0.5, 0.2]), torch.tensor([3.0, 1.0])
-    S = gp_covariance(time, var, mask, rho, ell)[0]
+    rho, ell, nug = torch.tensor([0.5, 0.2]), torch.tensor([3.0, 1.0]), torch.tensor([0.3, 0.0])
+    S = gp_covariance(time, var, mask, rho, ell, nug)[0]
     assert torch.allclose(S.diagonal(), torch.ones(5))  # 대각 1: 질의별 분포는 N(0, 1) 그대로
-    k = lambda dt: 0.5 + 0.5 * math.exp(-dt / 3.0)  # noqa: E731
+    k = lambda dt: 0.7 * (0.5 + 0.5 * math.exp(-dt / 3.0))  # noqa: E731  (1 − η)·[ρ + (1 − ρ)e^(−Δt/ℓ)]
     assert torch.isclose(S[0, 1], torch.tensor((1 - GP_JITTER) * k(1.0)))
     assert torch.isclose(S[0, 2], torch.tensor((1 - GP_JITTER) * k(4.0)))
     assert S[0, 3] == 0 and S[3, 0] == 0  # 다른 변수는 독립
@@ -332,8 +332,9 @@ def test_gp_covariance_is_marginally_consistent():
     t_few, v_few = torch.tensor([[1.0, 3.0, 2.0]]), torch.tensor([[0, 0, 1]])
     t_many = torch.cat([t_few, torch.arange(1.0, 25.0)[None]], dim=1)
     v_many = torch.cat([v_few, torch.zeros(1, 24, dtype=torch.long)], dim=1)
-    S_few = gp_covariance(t_few, v_few, torch.ones(1, 3, dtype=torch.bool), rho, ell)
-    S_many = gp_covariance(t_many, v_many, torch.ones(1, 27, dtype=torch.bool), rho, ell)
+    nug = torch.tensor([0.25, 0.5])
+    S_few = gp_covariance(t_few, v_few, torch.ones(1, 3, dtype=torch.bool), rho, ell, nug)
+    S_many = gp_covariance(t_many, v_many, torch.ones(1, 27, dtype=torch.bool), rho, ell, nug)
     assert torch.allclose(S_few, S_many[:, :3, :3])
 
 
@@ -345,11 +346,11 @@ def test_correlated_noise_has_target_covariance():
     time = torch.tensor([[1.0, 2.0, 6.0, 1.0, 0.0]]).expand(N, 5)
     var = torch.tensor([[0, 0, 0, 1, 0]]).expand(N, 5)
     mask = torch.tensor([[1, 1, 1, 1, 0]], dtype=torch.bool).expand(N, 5)
-    rho, ell = torch.tensor([0.5, 0.2]), torch.tensor([3.0, 1.0])
+    rho, ell, nug = torch.tensor([0.5, 0.2]), torch.tensor([3.0, 1.0]), torch.tensor([0.4, 0.0])
     eps = torch.randn(N, 5)
-    z = correlated_noise(eps, time, var, mask, rho, ell)
+    z = correlated_noise(eps, time, var, mask, rho, ell, nug)
     emp = (z.T @ z) / N
-    want = gp_covariance(time[:1], var[:1], mask[:1], rho, ell)[0]
+    want = gp_covariance(time[:1], var[:1], mask[:1], rho, ell, nug)[0]
     assert torch.allclose(emp[:4, :4], want[:4, :4], atol=0.03)
     assert torch.equal(z[:, 4], eps[:, 4])  # mask 밖은 그대로
 
@@ -363,9 +364,14 @@ def test_gp_noise_validation():
         n = _cfg().n_out_vars
         ProFITi(_cfg(fm_arch="mix", fm_noise="gp", fm_noise_rho=(1.0,) * n, fm_noise_ell=(1.0,) * n))  # ρ < 1
     with pytest.raises(ValueError):
+        n = _cfg().n_out_vars
+        ProFITi(_cfg(fm_arch="mix", fm_noise="gp", fm_noise_rho=(0.1,) * n, fm_noise_ell=(1.0,) * n,
+                     fm_noise_nugget=(1.0,) * n))  # η < 1
+    assert ProFITi(_gp_cfg()).fm_nug.abs().sum() == 0  # nugget이 비어 있으면 η = 0
+    with pytest.raises(ValueError):
         ProFITi(_state_cfg(fm_noise="gp"))  # NF에는 쓰지 않는다
     d = _cfg().to_dict()
-    for k in ("fm_noise", "fm_noise_rho", "fm_noise_ell"):
+    for k in ("fm_noise", "fm_noise_rho", "fm_noise_ell", "fm_noise_nugget"):
         d.pop(k)
     assert ProFITiConfig.from_dict(d).fm_noise == "iid"  # 예전 체크포인트
 

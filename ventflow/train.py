@@ -40,13 +40,13 @@ TREAT_VARS = ("tx_sedation", "tx_vasopressor")  # data/treatments.py의 이력 �
 
 
 def load_fm_noise(path: str, out_vars: list[str]) -> dict:
-    """fit_fm_noise.py가 쓴 모수 파일 → ProFITiConfig의 fm_noise_rho·fm_noise_ell(변수 번호 순).
-    파일에 없는 변수(상태·사망 등 흐름 밖)는 ρ = 0, ℓ = 1e-3(사실상 독립)."""
-    d = json.loads(Path(path).read_text(encoding="utf-8"))
-    rho = {v: float(d["vars"][v]["rho"]) for v in d["vars"]}
-    ell = {v: float(d["vars"][v]["ell"]) for v in d["vars"]}
-    return {"fm_noise_rho": tuple(rho.get(v, 0.0) for v in out_vars),
-            "fm_noise_ell": tuple(ell.get(v, 1e-3) for v in out_vars)}
+    """fit_fm_noise.py가 쓴 모수 파일 → ProFITiConfig의 fm_noise_rho·fm_noise_ell·fm_noise_nugget(변수 번호 순).
+    파일에 없는 변수(상태·사망 등 흐름 밖)는 ρ = 0, ℓ = 1e-3(사실상 독립), nugget이 없는 예전 파일은 η = 0."""
+    d = json.loads(Path(path).read_text(encoding="utf-8"))["vars"]
+    get = lambda v, k, default: float(d[v].get(k, default)) if v in d else default  # noqa: E731
+    return {"fm_noise_rho": tuple(get(v, "rho", 0.0) for v in out_vars),
+            "fm_noise_ell": tuple(get(v, "ell", 1e-3) for v in out_vars),
+            "fm_noise_nugget": tuple(get(v, "nugget", 0.0) for v in out_vars)}
 
 
 def load_inputs(m1: Path, m2: Path, limit_patients: int | None, seed: int):
@@ -325,7 +325,8 @@ def main(argv=None) -> int:
         "fm_prior": args.fm_prior if args.generator == "fm" else None,
         "fm_noise": ({"kind": args.fm_noise, "params": args.fm_noise_params,
                       "rho": dict(zip(fs.out_vars, cfg_model.fm_noise_rho)),
-                      "ell": dict(zip(fs.out_vars, cfg_model.fm_noise_ell))}
+                      "ell": dict(zip(fs.out_vars, cfg_model.fm_noise_ell)),
+                      "nugget": dict(zip(fs.out_vars, cfg_model.fm_noise_nugget))}
                      if args.fm_noise == "gp" else None),
         "fm_mix": ({"norm": args.fm_mix_norm, "window": args.fm_mix_window, "cross": args.fm_mix_cross}
                    if args.generator == "fm" and args.fm_arch == "mix" else None),

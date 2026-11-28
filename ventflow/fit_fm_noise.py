@@ -2,14 +2,16 @@
 
 학습한 FM mix 모델의 평균 head로 학습 분할의 조건부 잔차 e = (y − μ) − m(h)를 계산하고, 같은 사례·같은 변수의
 질의 짝에서 잔차 상관을 시간 차이 Δt 구간별로 모은 뒤, 변수마다
-    corr(Δt) = ρ_v + (1 − ρ_v)·exp(−Δt / ℓ_v)
-를 짝 수 가중 최소제곱(격자 탐색)으로 맞춘다. ρ_v는 이력으로 설명되지 않고 24시간 내내 함께 움직이는 성분의 비율,
-ℓ_v는 단기 변동의 기억 길이(h)다. 환자 사이 차이가 아니라 이력이 주어진 뒤 남는 상관을 맞추려고 평균 head 잔차를 쓴다.
+    corr(Δt) = (1 − η_v)·[ρ_v + (1 − ρ_v)·exp(−Δt / ℓ_v)]   (Δt > 0)
+를 짝 수 가중 최소제곱(격자 탐색)으로 맞춘다. η_v는 질의마다 독립인 변동(nugget, 측정 잡음처럼 바로 옆 시각끼리도
+상관이 1보다 작은 부분)의 비율, ρ_v는 이력으로 설명되지 않고 24시간 내내 함께 움직이는 성분의 비율, ℓ_v는 단기
+변동의 기억 길이(h)다. strategy_v13 잔차에서 nugget 없는 2모수 곡선은 Δt → 0에서 상관 1을 강제해, 바로 옆 시각
+상관이 0.4–0.7인 HR·MAP·SpO₂·RR에서 맞춤 오차가 0.06–0.07이었다(nugget을 두면 0.01 안팎). 환자 사이 차이가 아니라 이력이 주어진 뒤 남는 상관을 맞추려고 평균 head 잔차를 쓴다.
 
     python -m ventflow.fit_fm_noise --run strategy_v13          # outputs/strategy_v13/fm_noise.json
     python -m ventflow.train ... --fm-noise gp --fm-noise-params outputs/strategy_v13/fm_noise.json
 
-짝이 --min-pairs보다 적은 변수는 ρ = 0, ℓ = 1e-3(사실상 독립, iid와 같음)으로 둔다.
+짝이 --min-pairs보다 적은 변수는 η = 0, ρ = 0, ℓ = 1e-3(사실상 독립, iid와 같음)으로 둔다.
 """
 
 from __future__ import annotations
@@ -27,7 +29,8 @@ from ventflow.config.settings import PROJECT_ROOT
 DT_EDGES = np.array([0.0, 0.5, 1.5, 3.0, 6.0, 12.0, 24.01])  # Δt 구간(h): (lo, hi]
 RHO_GRID = np.linspace(0.0, 0.95, 96)
 ELL_GRID = np.geomspace(0.1, 100.0, 121)
-INDEPENDENT = {"rho": 0.0, "ell": 1e-3}
+NUG_GRID = np.linspace(0.0, 0.9, 46)
+INDEPENDENT = {"nugget": 0.0, "rho": 0.0, "ell": 1e-3}
 
 
 def pair_table(cases: list[tuple[np.ndarray, np.ndarray, np.ndarray]], n_vars: int) -> dict[int, list[dict]]:
@@ -74,18 +77,19 @@ def pair_table(cases: list[tuple[np.ndarray, np.ndarray, np.ndarray]], n_vars: i
 
 
 def fit_curve(rows: list[dict], min_pairs: int) -> dict:
-    """Δt 구간별 상관 → ρ, ℓ(짝 수 가중 최소제곱, 격자 탐색). 짝이 모자라면 INDEPENDENT."""
+    """Δt 구간별 상관 → η, ρ, ℓ(짝 수 가중 최소제곱, 격자 탐색). 짝이 모자라면 INDEPENDENT."""
     n = np.array([r["n"] for r in rows], float)
     if not len(rows) or n.sum() < min_pairs:
         return dict(INDEPENDENT, fallback=True, pairs=int(n.sum()))
     dt = np.array([r["dt"] for r in rows])
     c = np.clip(np.array([r["corr"] for r in rows]), -0.99, 0.999)
-    pred = RHO_GRID[:, None, None] + (1 - RHO_GRID[:, None, None]) * np.exp(-dt[None, None, :] / ELL_GRID[None, :, None])
+    base = RHO_GRID[:, None, None] + (1 - RHO_GRID[:, None, None]) * np.exp(-dt[None, None, :] / ELL_GRID[None, :, None])
+    pred = (1 - NUG_GRID[:, None, None, None]) * base[None]  # [η, ρ, ℓ, 구간]
     sse = (n * (pred - c) ** 2).sum(-1)
-    a, b = np.unravel_index(np.argmin(sse), sse.shape)
-    rmse = float(np.sqrt(sse[a, b] / n.sum()))
-    return {"rho": float(RHO_GRID[a]), "ell": float(ELL_GRID[b]), "fallback": False, "pairs": int(n.sum()),
-            "rmse": round(rmse, 4)}
+    a, b, k = np.unravel_index(np.argmin(sse), sse.shape)
+    rmse = float(np.sqrt(sse[a, b, k] / n.sum()))
+    return {"nugget": float(NUG_GRID[a]), "rho": float(RHO_GRID[b]), "ell": float(ELL_GRID[k]), "fallback": False,
+            "pairs": int(n.sum()), "rmse": round(rmse, 4)}
 
 
 def main(argv=None) -> int:
@@ -134,7 +138,7 @@ def main(argv=None) -> int:
     table = pair_table(per_case, len(fs.out_vars))
     out_vars = {}
     print(f"상관 base noise 모수({args.run} 평균 head 잔차, 학습 분할 사례 {len(per_case):,}개)")
-    print(f"{'변수':<14}{'짝':>9}{'ρ':>7}{'ℓ(h)':>8}{'rmse':>8}  Δt별 상관(구간 평균 Δt: corr)")
+    print(f"{'변수':<14}{'짝':>9}{'η':>7}{'ρ':>7}{'ℓ(h)':>8}{'rmse':>8}  Δt별 상관(구간 평균 Δt: corr)")
     for code, name in enumerate(fs.out_vars):
         rows = table.get(code, [])
         if not rows:
@@ -144,7 +148,7 @@ def main(argv=None) -> int:
                                           for r in rows])
         curve = ", ".join(f"{r['dt']:.1f}h: {r['corr']:.2f}" for r in rows)
         note = " (짝 부족: 독립)" if fit["fallback"] else ""
-        print(f"{name:<14}{fit['pairs']:>9,}{fit['rho']:>7.2f}{fit['ell']:>8.2f}{fit.get('rmse', float('nan')):>8.3f}  "
+        print(f"{name:<14}{fit['pairs']:>9,}{fit['nugget']:>7.2f}{fit['rho']:>7.2f}{fit['ell']:>8.2f}{fit.get('rmse', float('nan')):>8.3f}  "
               f"{curve}{note}")
     path = Path(args.out) if args.out else run / "fm_noise.json"
     path.write_text(json.dumps({"source_run": args.run, "cases": len(per_case), "dt_edges_h": DT_EDGES.tolist(),
