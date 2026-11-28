@@ -64,14 +64,16 @@ class VelocityField(nn.Module):
 
 def cfm_loss(field: VelocityField, y: torch.Tensor, h: torch.Tensor, mask: torch.Tensor,
              generator: torch.Generator | None = None) -> torch.Tensor:
-    """사례별 CFM 손실의 −½배(로그우도 자리에 쓰는 값) [N]."""
+    """사례별 CFM 손실의 합. -1/2·Σ_k ‖v_θ(y_τ, τ; h)_k − (y_k − z_k)‖² (연속 질의만).
+    y: [N, Q] 연속 질의, h: [N, Q, d] 조건, mask: [N, Q] bool(연속 질의), generator: 난수 생성기
+    """
     N = y.shape[0]
-    tau = torch.rand(N, generator=generator).to(y.device, y.dtype)
-    z = torch.randn(y.shape, generator=generator).to(y.device, y.dtype)
-    y0 = torch.where(mask, y, torch.zeros_like(y))
-    yt = (1 - tau[:, None]) * z + tau[:, None] * y0
-    v = field(torch.where(mask, yt, torch.zeros_like(yt)), tau, h, mask)
-    err = torch.where(mask, (v - (y0 - z)) ** 2, torch.zeros_like(v))
+    tau = torch.rand(N, generator=generator).to(y.device, y.dtype) # τ ~ U(0, 1)
+    z = torch.randn(y.shape, generator=generator).to(y.device, y.dtype) # z ~ N(0, I)
+    y0 = torch.where(mask, y, torch.zeros_like(y)) # padding 질의는 0으로 두어 항등 변환이 되게 한다
+    yt = (1 - tau[:, None]) * z + tau[:, None] * y0 # y_τ = (1 − τ)·z + τ·y
+    v = field(torch.where(mask, yt, torch.zeros_like(yt)), tau, h, mask) # v_θ(y_τ, τ; h)
+    err = torch.where(mask, (v - (y0 - z)) ** 2, torch.zeros_like(v)) # 연속 질의만 제곱 오차를 계산
     return -0.5 * err.sum(-1)
 
 
