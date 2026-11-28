@@ -135,6 +135,17 @@ python -m ventflow.evaluate --run strategy_v12 --grid --batch-size 8 --samples 1
 | `strategy_v10` 실제 시각 채점 대 격자 채점 | 측정 패턴 지름길이 FM 치우침의 원인인가 |
 | `strategy_v12/*_val_mm1000_grid.csv` 대 `strategy_v9`·`strategy_v10`의 같은 파일 | 개조 FM의 CRPS(FM/NF), ABG·GCS motor 치우침, 호흡부전 비율 |
 
+마지막 관측값 prior(계획 2단계, [fm_plan.md](fm_plan.md)): `strategy_v12`에 `--fm-prior locf`만 더한다.
+
+```powershell
+python -m ventflow.train --run strategy_v13 --strategy --discrete-states --derived-inputs all --treat-chain --generator fm --fm-arch mix --fm-prior locf --cfg-drop 0.1 --epochs 80 --patience 15
+python -m ventflow.evaluate --run strategy_v13 --grid --batch-size 8 --samples 50 --max-maintain 1000 --fm-steps 16
+```
+
+| 비교 | 보는 것 |
+|---|---|
+| `strategy_v13/*_val_mm1000_grid.csv` 대 `strategy_v12`의 같은 파일 | prior가 가까운 시점(0–1h, 1–6h) CRPS와 치우침을 줄이는가 |
+
 ## 5단계. 화면 생성
 
 ```powershell

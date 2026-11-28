@@ -108,15 +108,41 @@ def test_fm_mix_trains_and_samples():
     assert s.shape[:2] == (5, 4) and torch.isfinite(s[:, (b.query_var < 2) & b.query_mask]).all()
 
 
+def test_fm_prior_locf_mean_and_decode():
+    """fm_prior = "locf": μ는 질의 변수의 anchor 마지막 값(관측 없으면 0)이고, 속도가 0이면 생성값 = z + μ."""
+    torch.manual_seed(0)
+    m = ProFITi(_cfg(fm_arch="mix", fm_prior="locf", query_self_attn=False)).eval()
+    exs = _examples(3, seed=5)
+    exs[0] = replace(exs[0], anchor=np.concatenate([exs[0].anchor[:, :2], np.zeros_like(exs[0].anchor[:, 2:])], -1))
+    b = collate_examples(exs)
+    c = m.condition(b)
+    mu = m._fm_prior_mean(b.anchor, c["var"])
+    want = b.anchor[torch.arange(3)[:, None], c["var"], 0] * b.anchor[torch.arange(3)[:, None], c["var"], 2]
+    assert torch.allclose(mu, want) and (mu[0] == 0).all()  # 사례 0은 관측 없음
+    fmask = m.flow_mask(c["var"], c["mask"])
+    z = torch.randn(mu.shape)
+    with torch.no_grad():
+        y = m._decode(z, c["h"], fmask, None, mu)
+    assert torch.allclose(y[fmask], (z + mu)[fmask], atol=1e-6)
+
+
+def test_fm_prior_validation():
+    with pytest.raises(ValueError):
+        ProFITi(_state_cfg(fm_prior="locf"))  # NF에는 쓰지 않는다
+    with pytest.raises(ValueError):
+        ProFITi(_cfg(fm_prior="bogus"))
+    assert ProFITi(_cfg())._fm_prior_mean(torch.zeros(1, 4, 3), torch.zeros(1, 2, dtype=torch.long)) is None
+
+
 def test_config_validation_and_legacy_default():
     with pytest.raises(ValueError):
         ProFITi(_state_cfg(path_arch="decoder", state_encoder=False, cfg_drop=0.1))  # 전용 상태 인코더 필요
     assert ProFITi(_state_cfg(path_arch="decoder", state_encoder=True, cfg_drop=0.1)).encoder.strategy_null is not None
     d = _state_cfg().to_dict()
-    for k in ("generator", "fm_layers", "fm_steps", "fm_arch", "cfg_drop"):
+    for k in ("generator", "fm_layers", "fm_steps", "fm_arch", "fm_prior", "cfg_drop"):
         d.pop(k)
     old = ProFITiConfig.from_dict(d)
-    assert old.generator == "nf" and old.fm_arch == "attn"  # 예전 체크포인트
+    assert old.generator == "nf" and old.fm_arch == "attn" and old.fm_prior == "none"  # 예전 체크포인트
 
 
 def test_fm_learns_strategy_effect_and_cfg_strengthens_it():
