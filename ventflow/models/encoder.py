@@ -88,11 +88,9 @@ class ProFITiConfig:
     fm_noise_rho: tuple = ()
     fm_noise_ell: tuple = ()
     fm_noise_nugget: tuple = ()
-    # 변수 사이 상관(models/fm.py gp_covariance): Σ = (1 − s)·[같은 변수 GP] + s·R·exp(−|Δt|/ℓ_c).
-    # fm_noise_cross는 R을 변수 번호 순 V×V로 편 것(비어 있으면 끔), scale은 s, ell은 ℓ_c(h).
+    # 변수 사이 상관(models/fm.py gp_covariance, linear model of coregionalization): 같은 시각의 변수 간 상관 행렬 R을
+    # 변수 번호 순 V×V로 편 것. 비어 있으면 변수 간 상관 없음.
     fm_noise_cross: tuple = ()
-    fm_noise_cross_scale: float = 0.0
-    fm_noise_cross_ell: float = 1.0
     fm_steps: int = 16  # 생성 때 중점법 적분 단계 수(평가에서 바꿀 수 있다)
     # classifier-free guidance: 학습 때 흐름 쪽 전략 조건을 이 확률로 "모름"(학습되는 null 임베딩)으로 바꾼다.
     cfg_drop: float = 0.0
@@ -107,7 +105,7 @@ class ProFITiConfig:
         d = dict(d)
         d["static_cat_cardinalities"] = tuple(d.get("static_cat_cardinalities", ()))
         d.setdefault("sita_norm", "sqrt")  # sita_norm 도입 전에 저장된 체크포인트
-        for k in ("fm_mix_norm", "fm_mix_window", "fm_mix_cross"):  # 지운 local mixing(strategy_v12–v15는 기본값 "all")
+        for k in ("fm_mix_norm", "fm_mix_window", "fm_mix_cross", "fm_noise_cross_scale", "fm_noise_cross_ell"):  # 지운 local mixing(strategy_v12–v15는 기본값 "all")
             d.pop(k, None)
         for k in ("fm_noise_rho", "fm_noise_ell", "fm_noise_nugget", "fm_noise_cross"):
             d[k] = tuple(d.get(k, ()))

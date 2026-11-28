@@ -170,8 +170,8 @@ python -m ventflow.evaluate --run strategy_v15 --grid --batch-size 8 --samples 5
 | `heldout_pairs_val_mm1000_grid.csv`(v13 대 v15) | lag1 `sd_diff_ratio`가 1에 가까워지는가, `gen_persist`가 `obs_persist`에 가까워지는가(넘치면 ρ·ℓ 과대) |
 | `heldout_events_val_mm1000_grid.csv`, `heldout_forecast_val_mm1000_grid.csv` | extubation `rf_tachypnea`(관측 4.1%), `rf_hypoxemic_spo2`, CRPS(FM/NF)가 0.966 근처로 유지되는가 |
 
-변수 간 상관(계획 2c단계, [fm_plan.md](fm_plan.md)): `strategy_v15`에 변수 사이 상관만 더한다. 같은 변수 곡선은 v15와 같은
-2모수로 맞추고(변수 간 성분을 뺀 뒤), 모수 파일은 v15의 파일과 겹치지 않게 따로 쓴다.
+변수 간 상관(계획 2c단계, [fm_plan.md](fm_plan.md)): `strategy_v15`에 변수 사이 상관만 더한다(linear model of coregionalization).
+같은 변수 곡선은 v15와 같은 2모수로 맞추고, 모수 파일은 v15의 파일과 겹치지 않게 따로 쓴다.
 
 ```powershell
 python -m ventflow.fit_fm_noise --run strategy_v13 --cross --no-nugget --out outputs/strategy_v13/fm_noise_cross.json

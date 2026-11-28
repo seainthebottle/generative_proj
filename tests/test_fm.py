@@ -357,26 +357,32 @@ def test_fm_gp_trains_samples_and_residuals():
     assert ok.any() and not (ok & ~cont).any()  # 흐름 질의 밖(상태·padding)은 NaN
 
 
-def test_gp_cross_covariance_values_psd_and_consistency():
-    """변수 간 상관: Σ = (1 − s)·K_within + s·R·exp(−|Δt|/ℓ_c). 대각 1, 양의 정부호, 질의를 더해도 기존 블록 그대로."""
-    from ventflow.models.fm import GP_JITTER, gp_covariance
+def test_gp_coregionalization_values_psd_and_consistency():
+    """변수 간 상관(LMC): Σ_kj = Σ_w M[v_k, w] M[v_j, w] K_w(Δt), M = R^½. 같은 시각 변수 간 상관 = R, 대각 1,
+    양의 정부호, 질의를 더해도 기존 블록 그대로, M = I면 변수 간 상관 없는 GP와 같다."""
+    from ventflow.models.fm import GP_JITTER, coregionalization_mix, gp_covariance
 
     rho, ell = torch.tensor([0.3, 0.2]), torch.tensor([3.0, 2.0])
-    R = torch.tensor([[1.0, -0.6], [-0.6, 1.0]])
+    R = torch.tensor([[1.0, -0.6], [-0.6, 1.0]], dtype=torch.float64)
+    M = coregionalization_mix(R).float()
+    assert torch.allclose(M @ M.T, R.float(), atol=1e-6)
     t = torch.tensor([[1.0, 1.0, 2.0]])
     v = torch.tensor([[0, 1, 0]])
     m = torch.ones(1, 3, dtype=torch.bool)
-    S = gp_covariance(t, v, m, rho, ell, cross=R, cross_scale=0.4, cross_ell=1.0)[0]
-    assert torch.allclose(S.diagonal(), torch.ones(3))
-    assert torch.isclose(S[0, 1], torch.tensor((1 - GP_JITTER) * 0.4 * -0.6))  # 같은 시각 다른 변수
-    k_same = 0.6 * (0.3 + 0.7 * math.exp(-1 / 3.0)) + 0.4 * math.exp(-1.0)
-    assert torch.isclose(S[0, 2], torch.tensor((1 - GP_JITTER) * k_same))
+    S = gp_covariance(t, v, m, rho, ell, mix=M)[0]
+    assert torch.allclose(S.diagonal(), torch.ones(3), atol=1e-6)
+    assert torch.isclose(S[0, 1], torch.tensor((1 - GP_JITTER) * -0.6), atol=1e-6)  # 같은 시각: 정확히 R
+    k0, k1 = (lambda d: 0.3 + 0.7 * math.exp(-d / 3.0)), (lambda d: 0.2 + 0.8 * math.exp(-d / 2.0))
+    want = M[0, 0] ** 2 * k0(1.0) + M[0, 1] ** 2 * k1(1.0)  # 같은 변수 1시간: 두 커널의 혼합
+    assert torch.isclose(S[0, 2], (1 - GP_JITTER) * want, atol=1e-6)
     torch.linalg.cholesky(S)
     t2 = torch.cat([t, torch.arange(3.0, 13.0)[None]], 1)
     v2 = torch.cat([v, torch.tensor([[0, 1] * 5])], 1)
-    S2 = gp_covariance(t2, v2, torch.ones(1, 13, dtype=torch.bool), rho, ell, cross=R, cross_scale=0.4, cross_ell=1.0)
-    assert torch.allclose(S2[0, :3, :3], S)
+    S2 = gp_covariance(t2, v2, torch.ones(1, 13, dtype=torch.bool), rho, ell, mix=M)
+    assert torch.allclose(S2[0, :3, :3], S, atol=1e-6)
     torch.linalg.cholesky(S2[0])
+    assert torch.allclose(gp_covariance(t2, v2, torch.ones(1, 13, dtype=torch.bool), rho, ell, mix=torch.eye(2)),
+                          gp_covariance(t2, v2, torch.ones(1, 13, dtype=torch.bool), rho, ell), atol=1e-6)
 
 
 def test_gp_cross_config_validation_and_use():
@@ -384,19 +390,16 @@ def test_gp_cross_config_validation_and_use():
     R = torch.eye(n)
     R[0, 1] = R[1, 0] = -0.5
     base = dict(fm_arch="mix", fm_noise="gp", fm_noise_rho=(0.2,) * n, fm_noise_ell=(2.0,) * n, query_self_attn=False)
-    m = ProFITi(_cfg(**base, fm_noise_cross=tuple(R.flatten().tolist()), fm_noise_cross_scale=0.5,
-                     fm_noise_cross_ell=1.0)).eval()
+    m = ProFITi(_cfg(**base, fm_noise_cross=tuple(R.flatten().tolist()))).eval()
     N = 4000
     time = torch.tensor([[1.0, 1.0]]).expand(N, 2)
     var = torch.tensor([[0, 1]]).expand(N, 2)
     with torch.no_grad():
         y = m._decode(torch.randn(N, 2), torch.zeros(N, 2, m.cfg.d_model), torch.ones(N, 2, dtype=torch.bool),
                       None, None, time, var)
-    assert abs(torch.corrcoef(y.T)[0, 1] - (-0.25)) < 0.05  # 속도 0이면 생성값 = noise: s·R = −0.25
+    assert abs(torch.corrcoef(y.T)[0, 1] - (-0.5)) < 0.05  # 속도 0이면 생성값 = noise: 같은 시각 상관 = R
     bad = R.clone()
     bad[0, 1] = bad[1, 0] = 1.5
     with pytest.raises(ValueError):
-        ProFITi(_cfg(**base, fm_noise_cross=tuple(bad.flatten().tolist()), fm_noise_cross_scale=0.5))
-    with pytest.raises(ValueError):
-        ProFITi(_cfg(**base, fm_noise_cross=tuple(R.flatten().tolist()), fm_noise_cross_scale=1.0))
-    assert ProFITi(_cfg(**base)).fm_cross is None  # 기본: 변수 간 상관 없음
+        ProFITi(_cfg(**base, fm_noise_cross=tuple(bad.flatten().tolist())))
+    assert ProFITi(_cfg(**base)).fm_mix is None  # 기본: 변수 간 상관 없음

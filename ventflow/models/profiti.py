@@ -35,7 +35,7 @@ from torch import nn
 
 from .batch import ForecastBatch
 from .encoder import ConditionEncoder, ProFITiConfig
-from .fm import cfm_loss, correlated_noise, integrate, make_velocity_field
+from .fm import cfm_loss, coregionalization_mix, correlated_noise, integrate, make_velocity_field
 from .states import (DEAD, N_HOURS, N_TX, TX_UNKNOWN, PathConditioner, StateDecoder, StatePathModel, TreatDecoder,
                      carry_alive, hour_index)
 
@@ -311,9 +311,8 @@ class ProFITi(nn.Module):
             self.register_buffer("fm_ell", ell, persistent=False)
             self.register_buffer("fm_nug", nug, persistent=False)
             V = cfg.n_out_vars
-            cs = float(getattr(cfg, "fm_noise_cross_scale", 0.0))
             cross = getattr(cfg, "fm_noise_cross", ())
-            if cs > 0:
+            if cross:
                 R = torch.as_tensor(cross, dtype=torch.float64)
                 if R.numel() != V * V:
                     raise ValueError("fm_noise_cross는 n_out_vars × n_out_vars여야 한다.")
@@ -321,11 +320,9 @@ class ProFITi(nn.Module):
                 if (not torch.allclose(R, R.T, atol=1e-6) or not torch.allclose(R.diagonal(), torch.ones(V, dtype=R.dtype))
                         or torch.linalg.eigvalsh(R).min() < -1e-6):
                     raise ValueError("fm_noise_cross는 대각 1인 대칭 양의 준정부호 행렬이어야 한다.")
-                if not 0 < cs < 1 or float(getattr(cfg, "fm_noise_cross_ell", 1.0)) <= 0:
-                    raise ValueError("fm_noise_cross_scale은 (0, 1), fm_noise_cross_ell은 0보다 커야 한다.")
-                self.register_buffer("fm_cross", R.float(), persistent=False)
+                self.register_buffer("fm_mix", coregionalization_mix(R).float(), persistent=False)
             else:
-                self.fm_cross = None
+                self.fm_mix = None
         if getattr(cfg, "cfg_drop", 0.0) > 0:
             if cfg.n_strategies == 0:
                 raise ValueError("cfg_drop(classifier-free guidance)은 전략 조건 모델에서만 쓴다.")
@@ -499,10 +496,7 @@ class ProFITi(nn.Module):
             return None
         if time is None or var is None:
             raise ValueError("fm_noise = 'gp'에는 질의 시각·변수(time, var)가 필요하다.")
-        cs = float(getattr(self.cfg, "fm_noise_cross_scale", 0.0))
-        ce = float(getattr(self.cfg, "fm_noise_cross_ell", 1.0))
-        return lambda eps: correlated_noise(eps, time, var, fmask, self.fm_rho, self.fm_ell, self.fm_nug,
-                                            self.fm_cross, cs, ce)
+        return lambda eps: correlated_noise(eps, time, var, fmask, self.fm_rho, self.fm_ell, self.fm_nug, self.fm_mix)
 
     @torch.no_grad()
     def fm_residuals(self, batch: ForecastBatch) -> dict[str, torch.Tensor]:
