@@ -301,11 +301,15 @@ class ProFITi(nn.Module):
             ell = torch.as_tensor(cfg.fm_noise_ell, dtype=torch.float32)
             if rho.shape != (cfg.n_out_vars,) or ell.shape != (cfg.n_out_vars,):
                 raise ValueError("fm_noise_rho·fm_noise_ell은 길이 n_out_vars여야 한다.")
-            if (rho < 0).any() or (rho >= 1).any() or (ell <= 0).any():
-                raise ValueError("fm_noise_rho는 [0, 1), fm_noise_ell은 0보다 커야 한다.")
+            nug = torch.as_tensor(getattr(cfg, "fm_noise_nugget", ()) or (0.0,) * cfg.n_out_vars, dtype=torch.float32)
+            if nug.shape != (cfg.n_out_vars,):
+                raise ValueError("fm_noise_nugget은 비어 있거나 길이 n_out_vars여야 한다.")
+            if (rho < 0).any() or (rho >= 1).any() or (ell <= 0).any() or (nug < 0).any() or (nug >= 1).any():
+                raise ValueError("fm_noise_rho·fm_noise_nugget은 [0, 1), fm_noise_ell은 0보다 커야 한다.")
             # cfg에서 다시 만들므로 체크포인트에는 넣지 않는다
             self.register_buffer("fm_rho", rho, persistent=False)
             self.register_buffer("fm_ell", ell, persistent=False)
+            self.register_buffer("fm_nug", nug, persistent=False)
         if getattr(cfg, "cfg_drop", 0.0) > 0:
             if cfg.n_strategies == 0:
                 raise ValueError("cfg_drop(classifier-free guidance)은 전략 조건 모델에서만 쓴다.")
@@ -479,7 +483,7 @@ class ProFITi(nn.Module):
             return None
         if time is None or var is None:
             raise ValueError("fm_noise = 'gp'에는 질의 시각·변수(time, var)가 필요하다.")
-        return lambda eps: correlated_noise(eps, time, var, fmask, self.fm_rho, self.fm_ell)
+        return lambda eps: correlated_noise(eps, time, var, fmask, self.fm_rho, self.fm_ell, self.fm_nug)
 
     @torch.no_grad()
     def fm_residuals(self, batch: ForecastBatch) -> dict[str, torch.Tensor]:
