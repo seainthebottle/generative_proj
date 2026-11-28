@@ -6,8 +6,10 @@
   비교, 시행착오)은 쓰지 않는다. NF는 목표 1의 비교 대상으로만 나온다.
 - 독자는 프로젝트 이력을 모른다: 내부 버전 이름·실행 이름·파일 경로·내부 용어를 본문에 쓰지 않는다.
 - 주요 용어(임상·인과추론·ML)는 한국어로 옮기지 않고 영어로 쓴다(extubation, counterfactual, treatment, conditioning 등).
-- 【잠정】: validation의 extubation 전부 + 유지 1,000건 표본 수치. 최종 FM 확정과 전체 validation 평가 뒤 바꾼다.
-  【대기】: 최종 FM으로 아직 재지 않은 수치(목표 2의 test 결과, 목표 3의 treatment 지정 생성).
+- 최종 FM은 GP base noise에 변수 간 상관(linear model of coregionalization)을 넣은 구성(학습 중).
+  【잠정】: 변수 간 상관을 넣기 전 구성의 validation 표본(extubation 전부 + 유지 1,000건) 수치. 최종 FM의 전체 validation
+  결과로 바꾼다. 변수 간 상관과 직접 관련된 서술(hypercapnic respiratory failure, pH–PaCO₂ 상관)은 【대기】로 비웠다.
+  【대기】: 최종 FM으로 아직 재지 않은 수치(목표 2의 test 결과, 목표 3의 treatment 지정 생성, 변수 간 상관의 효과).
 -->
 
 # VentFlow: 불규칙·희소한 ICU 자료에서 Flow Matching으로 extubation 후 경과와 급변을 생성하기 — g-computation 적용과 한계
@@ -24,7 +26,7 @@ Intensive care unit(ICU)에서 invasive mechanical ventilation을 언제 끝낼�
 
 자료로는 Medical Information Mart for Intensive Care IV(MIMIC-IV) v3.1의 invasive mechanical ventilation 환자 7,366명에서 추출한 decision point(extubation 여부를 판단하는 시점) 777,145건(이 중 extubation 1,846건)을 사용했다(부록 A.1). 모델은 결정 시점 $t_0$ 이전 48시간의 이력 $H$와 결정 $a$(0: 발관, 1: 유지)를 받아 이후 24시간의 경과 $Y$를 생성한다. $Y$는 시간별 respiratory support state $S$, 시간별 treatment $T$(sedative·vasopressor 투여 여부), 연속 임상 변수 12종 $Y_{\text{cont}}$로 이루어진다. 모델은 $p(Y \mid H, a) = p(S \mid H, a)\,p(T \mid S, H, a)\,p(Y_{\text{cont}} \mid S, T, H, a)$로 나누어, $S$와 $T$는 시간별 autoregressive categorical model로, $Y_{\text{cont}}$는 FM으로 생성한다. FM은 Gaussian noise를 데이터 쪽으로 옮기는 속도(velocity field)를 regression loss로 학습하고, 생성할 때 이 속도를 따라 noise를 적분한다. 실제 측정 시각을 '시각–변수' 쌍(query)으로 주면 '언제 무엇을 쟀는가'라는 미래 정보가 새어 들어가므로(예: FiO₂ 기록은 산소 치료 중임을 알려 준다), 생성과 평가는 모두 1시간 간격의 grid에서 수행했다.
 
-FM 생성기는 이 자료에 맞게 세 가지를 설계했다(부록 A.4). 첫째, 분포의 중심은 query마다 자기 조건만 보는 네트워크가 정하고, query 사이의 상관은 평균이 0인 잔차에만 거는 유계 선형 mixing이 맡는다. 학습 자료에서는 자주 측정되는 환자가 중증이므로, query끼리 직접 참조하면 이 측정 패턴이 grid 생성에서 분포의 중심을 중증 쪽으로 옮기기 때문이다. 둘째, base noise의 중심을 각 변수의 마지막 관측값으로 둔다. 셋째, 같은 변수의 query끼리 상관이 있는 Gaussian process(GP) base noise를 쓴다. Query마다 독립인 noise에서는 생성 경로가 시간마다 따로 흔들려, 몇 시간에 걸쳐 일관되게 변하는 급변 경로가 드물어진다. 이 공분산은 query의 시각과 변수로만 정해지므로 FM의 학습 조건을 지키고, query를 더해도 기존 query들의 결합 분포가 바뀌지 않아 학습(실제 측정 시각)과 생성(grid)에서 일관된다(보충 자료 5장).
+FM 생성기는 이 자료에 맞게 세 가지를 설계했다(부록 A.4). 첫째, 분포의 중심은 query마다 자기 조건만 보는 네트워크가 정하고, query 사이의 상관은 평균이 0인 잔차에만 거는 유계 선형 mixing이 맡는다. 학습 자료에서는 자주 측정되는 환자가 중증이므로, query끼리 직접 참조하면 이 측정 패턴이 grid 생성에서 분포의 중심을 중증 쪽으로 옮기기 때문이다. 둘째, base noise의 중심을 각 변수의 마지막 관측값으로 둔다. 셋째, query끼리 상관이 있는 Gaussian process(GP) base noise를 쓴다. 변수마다 자기 시간 상관을 갖는 GP를 두고, 이를 같은 시각의 변수 간 상관(예: pH와 PaCO₂)으로 섞는다. Query마다 독립인 noise에서는 생성 경로가 시간마다 따로 흔들려 몇 시간에 걸쳐 일관되게 변하는 급변 경로가 드물어지고, 두 변수가 함께 기준을 넘어야 하는 event도 드물어진다. 이 공분산은 query의 시각과 변수로만 정해지므로 FM의 학습 조건을 지키고, query를 더해도 기존 query들의 결합 분포가 바뀌지 않아 학습(실제 측정 시각)과 생성(grid)에서 일관된다(보충 자료 5장).
 
 결정을 $a$로 정했다면 나타났을 경과를 $Y(a)$라 하자. g-computation은 실제로 내려진 결정의 경과가 곧 관찰된 경과이고(consistency), 어떤 이력에서든 두 결정이 모두 일어날 수 있으며(positivity), 결정과 경과에 함께 영향을 주는 요인이 모두 이력에 들어 있다는(conditional exchangeability) 가정에 기댄다. 이때 $p(Y(a) \mid H) = p(Y \mid H, a)$이므로, 같은 이력에 두 결정을 각각 넣어 생성한 경과가 곧 counterfactual 시나리오가 된다. 결정은 학습 단계부터 $a$를 입력에 넣는 direct conditioning으로 걸었고, 결정 없이 학습한 모델에 사후에 거는 classifier guidance·state-constrained conditioning과 비교했다. 이 문제에서는 결정이 첫 시각의 state로 정해지므로 classifier guidance는 이론상 첫 시각 state가 결정과 맞지 않는 표본을 버리는 것과 같고, 가중치 $w > 1$인 classifier-free guidance는 결정의 효과를 과장한 분포여서 g-computation이 요구하는 분포가 아니다(보충 자료).
 
@@ -36,12 +38,12 @@ FM 생성기는 이 자료에 맞게 세 가지를 설계했다(부록 A.4). 첫
 
 | 목표 | 판정 | 핵심 수치 | 원인 |
 |---|---|---|---|
-| 1. FM 대 NF | 대부분 성립 | CRPS가 NF의 0.97배, 급변 경로 비율 12.6%(NF 12.9%, 실제 12.3%)【잠정】. 급변 판별 AUROC는 0.72(NF 0.77) | Base noise가 변수 사이 상관을 담지 않음 |
+| 1. FM 대 NF | 대부분 성립 | CRPS가 NF의 0.97배, 급변 경로 비율 12.6%(NF 12.9%, 실제 12.3%)【잠정】. 급변 판별 AUROC는 0.72(NF 0.77) | 【대기】 |
 | 2. 불규칙 자료 생성 | 【대기】 | 【대기】 LOCF·확률적 LOCF 대비 CRPS | 【대기】 |
 | 3. g-computation | 실패 | 유지 사례의 72%에서 이력으로 추정한 extubation 확률 < 0.05. 【대기】 vasopressor 중단 시 MAP 변화 | Positivity 위반, 생성 순서(treatment를 임상 변수보다 먼저 생성) |
 | 4. Extubation 시나리오와 급변 | 대부분 성립 | State skill 0.04–0.06, 급변 경로 비율이 실제와 같음, 판별 AUROC 0.72【잠정】 | 급변의 상당 부분은 이력으로 예측되지 않음 |
 
-목표 1에서 FM은 NF보다 CRPS가 3% 낮았고, 예측 시점이 멀수록 격차가 커졌다(0–1시간 1.02배, 12–24시간 0.94배). 특히 pH·lactate·FiO₂의 12–24시간 CRPS가 NF의 0.85–0.88배였고, 생성 분포의 중심도 실제에 가까웠다(12–24시간 pH bias +0.003, NF −0.013). 급변 경로 비율과 1시간 lag 상관(HR 0.89, 실제 0.88)도 실제와 맞았다. 반면 급변 환자를 가르는 AUROC는 NF보다 0.05 낮았고(extubation 302건에서 표준오차 정도의 차이), pH와 PaCO₂가 함께 기준을 넘어야 하는 hypercapnic respiratory failure는 과소 예측했다(1.5%, 실제 4.2%). Base noise가 같은 변수 안의 상관만 담아, 변수 사이의 상관(pH–PaCO₂ 0.01, 실제 −0.39)을 재현하지 못했기 때문이다. 결국 **FM은 NF보다 정확하면서 급변을 대등하게 재현했지만, 변수 사이의 관계가 필요한 판정에서는 NF에 미치지 못했다.**【잠정】
+목표 1에서 FM은 NF보다 CRPS가 3% 낮았고, 예측 시점이 멀수록 격차가 커졌다(0–1시간 1.02배, 12–24시간 0.94배). 특히 pH·lactate·FiO₂의 12–24시간 CRPS가 NF의 0.85–0.88배였고, 생성 분포의 중심도 실제에 가까웠다(12–24시간 pH bias +0.003, NF −0.013). 급변 경로 비율과 1시간 lag 상관(HR 0.89, 실제 0.88)도 실제와 맞았다. 반면 급변 환자를 가르는 AUROC는 NF보다 0.05 낮았다(extubation 302건에서 표준오차 정도의 차이). 【대기: pH와 PaCO₂가 함께 기준을 넘어야 하는 hypercapnic respiratory failure와 같은 시각 pH–PaCO₂ 상관(실제 −0.39)을 최종 FM 결과로 쓴다.】 결국 **FM은 NF보다 정확하면서 급변을 대등하게 재현했다.**【잠정: 최종 FM 결과에 따라 문장을 다시 정한다】
 
 목표 2에서 【대기: 최종 FM의 test split 결과로 쓴다.】
 
@@ -51,7 +53,7 @@ FM 생성기는 이 자료에 맞게 세 가지를 설계했다(부록 A.4). 첫
 
 ## 4. 결론과 한계
 
-최종 모델은 ProFITi의 조건 encoder 위에 query별 중심, 잔차 mixing, GP base noise를 갖춘 FM 생성기를 두고, direct conditioning과 시간별 state·treatment model을 결합한 구성이다. 이 연구에는 한계도 있다. Extubation 사례가 적고(validation 302건), 모든 비교를 학습 seed 하나로만 수행했으며, LOCF와 NF 외의 생성 모델과는 비교하지 않았다(부록 B.5). FM의 base noise는 같은 변수 안의 상관만 담아 변수 사이의 관계가 필요한 event를 과소 예측했다. 또한 treatment의 intervention 효과를 추정하려면 상태와 treatment를 시각마다 번갈아 생성하는 sequential 구조가 필요하다.
+최종 모델은 ProFITi의 조건 encoder 위에 query별 중심, 잔차 mixing, 변수 간 상관을 담은 GP base noise를 갖춘 FM 생성기를 두고, direct conditioning과 시간별 state·treatment model을 결합한 구성이다. 이 연구에는 한계도 있다. Extubation 사례가 적고(validation 302건), 모든 비교를 학습 seed 하나로만 수행했으며, LOCF와 NF 외의 생성 모델과는 비교하지 않았다(부록 B.5). 【대기: 최종 FM 결과에 따른 생성기의 한계 한 문장】 또한 treatment의 intervention 효과를 추정하려면 상태와 treatment를 시각마다 번갈아 생성하는 sequential 구조가 필요하다.
 
 ---
 
@@ -92,9 +94,9 @@ FM은 query별 조건 embedding $h_k$를 받아 velocity field $v_\theta(y_\tau,
 |---|---|---|
 | Query별 중심과 잔차 mixing | Velocity를 query별 pointwise 네트워크(분포의 중심)와, 잔차 $y_{\tau,j} - \tau\, m(h_j)$에 거는 유계 선형 mixing(query 사이 상관)의 합으로 둔다. $m$은 $h_j$만 보는 평균 head | Query끼리 직접 참조하면 측정 패턴이 분포의 중심을 옮긴다. 측정 패턴을 mixing 계수에만 넣고 평균이 0인 잔차에 곱하면 중심은 옮기지 못한다 |
 | 마지막 관측값 중심 | $z \sim \mathcal{N}(\mu, \Sigma)$, $\mu$는 각 query 변수의 마지막 관측값 | 운반 거리를 줄여 가까운 시점의 오차를 줄인다 |
-| GP base noise | 같은 변수의 query끼리 $\mathrm{Cov}(z_k, z_j) = \rho_v + (1-\rho_v)\exp(-\lvert t_k - t_j\rvert/\ell_v)$, 다른 변수끼리 0, 대각 1 | 독립 noise에서는 생성 경로가 시간마다 따로 흔들려 몇 시간에 걸친 일관된 변화(급변)가 드물다. 대각이 1이라 query별 분포는 그대로다 |
+| GP base noise | 변수 $w$마다 시간 커널 $K_w(\Delta t) = \rho_w + (1-\rho_w)\exp(-\lvert \Delta t\rvert/\ell_w)$의 독립 GP를 두고, 같은 시각의 변수 간 상관 행렬 $R$의 대칭 제곱근 $M = R^{1/2}$로 섞는다(linear model of coregionalization): $\mathrm{Cov}(z_k, z_j) = \sum_w M_{v_k w} M_{v_j w} K_w(t_k - t_j)$ | 독립 noise에서는 생성 경로가 시간마다 따로 흔들려 몇 시간에 걸친 일관된 변화(급변)가 드물고, 두 변수가 함께 기준을 넘어야 하는 event도 드물다. 같은 시각의 변수 간 상관은 정확히 $R$이고, 대각이 1이라 query별 분포는 그대로다 |
 
-GP의 $\rho_v$(24시간 내내 함께 움직이는 성분의 비율)와 $\ell_v$(단기 변동의 기억 길이)는 CFM loss가 정해 주지 않으므로 학습 전에 정해 고정했다. 평균 head로 계산한 train split의 조건부 잔차에서 같은 변수 query 짝의 상관을 시간 차이 구간별로 모아, 위 곡선을 짝 수 가중 최소제곱으로 맞췄다(예: HR $\rho = 0.23$, $\ell = 3.0$시간; temperature $\rho = 0.21$, $\ell = 5.0$시간).
+GP의 모수는 CFM loss가 정해 주지 않으므로 학습 전에 정해 고정했다. 평균 head로 계산한 train split의 조건부 잔차에서, 같은 변수 query 짝의 상관을 시간 차이 구간별로 모아 $\rho_w$(24시간 내내 함께 움직이는 성분의 비율)와 $\ell_w$(단기 변동의 기억 길이)를 짝 수 가중 최소제곱으로 맞췄다(예: HR $\rho = 0.23$, $\ell = 3.0$시간; temperature $\rho = 0.21$, $\ell = 5.0$시간). $R$은 같은 사례에서 0.5시간 안에 잰 서로 다른 변수 짝의 잔차 상관으로 정했다. 강한 짝은 pH–PaCO₂ −0.64, RASS–GCS motor +0.37, HR–temperature +0.29, pH–lactate −0.27, SpO₂–PaO₂ +0.27이었다. 변수 간 상관은 시간이 지나면 각 변수의 시간 커널을 따라 줄어든다(실제 pH–PaCO₂ 잔차 상관: 0시간 −0.64, 4.6시간 −0.30).
 
 ### A.5 평가 지표와 절차
 
@@ -133,7 +135,7 @@ Counterfactual 시나리오는 실제 관측값이 없어 채점할 수 없다. 
 | Extubation SpO₂ 저산소(SpO₂ < 90, 2시간 연속) | 0.048 | 0.017 | 0.014 |
 | Extubation hypercapnic respiratory failure(pH < 7.35, PaCO₂ > 45 동시) | 0.015 | 0.034 | 0.042 |
 
-FM은 예측 시점이 멀수록 NF보다 정확했고, 0–1시간에서는 2% 뒤졌다. 생성 분포의 중심은 FM이 실제에 더 가까웠다. 급변 경로 비율은 두 모델 모두 실제와 같았지만, 급변 환자를 가르는 능력은 NF가 높았다(AUROC 0.05, rank correlation 0.09 차이). Extubation이 302건뿐이라 AUROC 차이는 표준오차 정도이고, rank correlation 차이는 표준오차의 약 두 배다. Event에서는 같은 변수가 2시간 연속 기준을 넘는 tachypnea를 FM이 실제에 가깝게 예측했지만, 두 변수가 동시에 기준을 넘어야 하는 hypercapnic respiratory failure는 과소 예측했고 SpO₂ 저산소는 과대 예측했다.
+FM은 예측 시점이 멀수록 NF보다 정확했고, 0–1시간에서는 2% 뒤졌다. 생성 분포의 중심은 FM이 실제에 더 가까웠다. 급변 경로 비율은 두 모델 모두 실제와 같았지만, 급변 환자를 가르는 능력은 NF가 높았다(AUROC 0.05, rank correlation 0.09 차이). Extubation이 302건뿐이라 AUROC 차이는 표준오차 정도이고, rank correlation 차이는 표준오차의 약 두 배다. Event에서는 같은 변수가 2시간 연속 기준을 넘는 tachypnea를 FM이 실제에 가깝게 예측했다. 【대기: hypercapnic respiratory failure와 SpO₂ 저산소를 최종 FM 결과로 쓴다.】
 
 #### B.1.1 변수별 비교 (CRPS 비 FM/NF, 1보다 작으면 FM이 나음)
 
@@ -164,7 +166,7 @@ FM은 예측 시점이 멀수록 NF보다 정확했고, 0–1시간에서는 2% 
 | Temperature, 연속 두 시간 | 0.913 / 0.897 | 0.82 | – |
 | pH–PaCO₂, 같은 시각 | −0.390 / 0.011 | – | 0.50 / 0.23 (두 기준 동시) |
 
-같은 변수의 시간 구조는 실제와 대체로 맞았다. 급변 점수의 주성분인 몇 시간에 걸친 평균 변화가 실제처럼 표본 사이에서 퍼지려면 이 시간 상관이 필요하다. 반면 base noise가 변수 사이의 상관을 담지 않아 같은 시각 두 변수의 상관은 0에 가까웠고, 이것이 hypercapnic respiratory failure의 과소 예측으로 이어졌다.
+같은 변수의 시간 구조는 실제와 대체로 맞았다. 급변 점수의 주성분인 몇 시간에 걸친 평균 변화가 실제처럼 표본 사이에서 퍼지려면 이 시간 상관이 필요하다. 【대기: 같은 시각 두 변수의 상관(pH–PaCO₂ 등)을 최종 FM 결과로 쓴다. 표의 수치도 최종 FM으로 바꾼다.】
 
 ### B.2 목표 2: 불규칙·희소 자료의 생성 (test split)
 
@@ -232,11 +234,11 @@ FM은 예측 시점이 멀수록 NF보다 정확했고, 0–1시간에서는 2% 
 
 ### B.5 한계
 
-Validation split의 extubation 사례가 302건으로 적고, 각 실험 비교를 single seed로만 수행했다. 같은 구조의 state model이라도 training seed에 따라 extubation state skill이 0.04–0.06 정도 달라지므로, FM 대 NF 비교는 seed 변동의 영향을 덜 받는 연속 임상 변수의 CRPS와 급변 지표로 한정했다. 목표 2는 LOCF, 확률적 LOCF, NF 외의 비교 대상(다른 생성 모델)이 없다. FM의 GP base noise는 같은 변수 안의 상관만 담으며, 그 모수는 조건부 잔차의 상관으로 정했는데 생성 경로의 상관은 noise의 상관보다 작게 나오는 경향이 있어 최적이라고 할 수 없다. A.3의 ProFITi 수정 중 이산 state 분리와 row diagonal dominance 제약의 영향은 비교 모델이 없어 확인하지 못했고, treatment 기록은 데이터셋에 저장 시각이 없어 leakage 차단이 완전하다고 보장하기 어렵다.
+Validation split의 extubation 사례가 302건으로 적고, 각 실험 비교를 single seed로만 수행했다. 같은 구조의 state model이라도 training seed에 따라 extubation state skill이 0.04–0.06 정도 달라지므로, FM 대 NF 비교는 seed 변동의 영향을 덜 받는 연속 임상 변수의 CRPS와 급변 지표로 한정했다. 목표 2는 LOCF, 확률적 LOCF, NF 외의 비교 대상(다른 생성 모델)이 없다. FM의 GP base noise 모수는 조건부 잔차의 상관으로 정했는데, 생성 경로의 상관은 noise의 상관보다 작게 나오는 경향이 있어 최적이라고 할 수 없다. 변수 간 상관은 같은 시각의 상관 하나($R$)로 나타내고, 시간에 따른 감소는 각 변수의 시간 커널에 맡겼다. A.3의 ProFITi 수정 중 이산 state 분리와 row diagonal dominance 제약의 영향은 비교 모델이 없어 확인하지 못했고, treatment 기록은 데이터셋에 저장 시각이 없어 leakage 차단이 완전하다고 보장하기 어렵다.
 
 ## 부록 C. 핵심 코드 (각주 포함)
 
-별도 문서(appendix_code.md)로 첨부한다. 핵심 소스를 그대로 옮기고 묶음마다 본문과 연결되는 각주를 달았다. 수록 항목은 C.1 element-wise conditional affine(논문 식 14), C.2 SITA와 row diagonal dominance(식 8–10), C.3 Shiesh(식 12–13), C.4 conditional triangular flow(식 15), C.5 log-likelihood의 분해와 flow density(식 3), C.6 generative order(state → treatment → 임상 변수, 부록 B.3), C.7 첫 state 제약, C.8 treatment 지정, C.9 conditional Flow Matching과 classifier-free guidance, C.10 classifier guidance, C.11 state-constrained conditioning, C.12 grid 생성과 실제 ABG 시각 판정, C.13 treatment를 지정한 생성, C.14 FM의 query별 중심과 잔차 mixing, C.15 GP base noise, C.16 GP base noise 모수의 맞춤이다.
+별도 문서(appendix_code.md)로 첨부한다. 핵심 소스를 그대로 옮기고 묶음마다 본문과 연결되는 각주를 달았다. 수록 항목은 C.1 element-wise conditional affine(논문 식 14), C.2 SITA와 row diagonal dominance(식 8–10), C.3 Shiesh(식 12–13), C.4 conditional triangular flow(식 15), C.5 log-likelihood의 분해와 flow density(식 3), C.6 generative order(state → treatment → 임상 변수, 부록 B.3), C.7 첫 state 제약, C.8 treatment 지정, C.9 conditional Flow Matching과 classifier-free guidance, C.10 classifier guidance, C.11 state-constrained conditioning, C.12 grid 생성과 실제 ABG 시각 판정, C.13 treatment를 지정한 생성, C.14 FM의 query별 중심과 잔차 mixing, C.15 GP base noise(변수 간 상관 포함), C.16 GP base noise 모수의 맞춤이다.
 
 ## 부록 D. 참고문헌
 

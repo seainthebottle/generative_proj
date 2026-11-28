@@ -226,6 +226,14 @@ Gaussian process는 marginalization에 대해 일관된다. Query 집합에 quer
 
 Noise에 상관이 있으면 pointwise 네트워크 $g_\theta$만으로도 그 상관이 출력으로 대부분 전달된다. 그래서 상관을 mixing이 처음부터 만들 필요가 없고, mixing은 나머지만 보정한다. 보고서 부록 B.1.2에서 같은 변수의 1시간 lag 상관이 실제와 맞은 것은 이 때문이다. $\rho_v$와 $\ell_v$는 CFM loss가 정해 주지 못하므로(loss는 base 분포의 모수를 식별하지 않는다), 학습 전에 조건부 잔차의 상관에서 추정해 고정했다. 다만 생성 경로의 상관은 noise의 상관보다 작게 나오는 경향이 있어, 잔차 상관에 정확히 맞춘 모수가 생성 결과의 상관을 맞춰 주지는 않는다.
 
+변수 사이의 상관은 linear model of coregionalization으로 넣는다. 변수 $w$마다 시간 커널 $K_w$를 갖는 서로 독립인 GP $\varepsilon_w$를 두고, 같은 시각의 변수 간 상관 행렬 $R$(대각 1, 양의 준정부호)의 대칭 제곱근 $M = R^{1/2}$로 섞어 $z_k = \sum_w M_{v_k w}\,\varepsilon_w(t_k)$로 둔다. 그러면
+
+$$
+\mathrm{Cov}(z_k, z_j) = \sum_w M_{v_k w} M_{v_j w}\, K_w(t_k - t_j)
+$$
+
+이다. $MM^\top = R$이므로 같은 시각의 변수 간 상관은 정확히 $R$이고, $M$의 행 노름이 1이라 대각은 1이다. 양의 준정부호 행렬 $m_w m_w^\top$과 $K_w$의 Schur 곱을 더한 것이라 공분산으로 유효하며, 각 $\varepsilon_w$가 GP이므로 주변화 일관성도 그대로다. $M$이 단위 행렬에 가까우면 같은 변수 안의 상관은 대체로 자기 커널 $K_v$를 따르고, 변수 간 상관은 시간이 지나면 섞인 커널들을 따라 줄어든다. $R = I$이면 변수 간 상관이 없는 위의 GP와 같다.
+
 ## 6. VentFlow 결과의 해석
 
 **Extubation 결정.** 보고서 부록 B.3에서 보고한 대로, 유지 사례의 72%는 추정 extubation propensity $\hat P\{A = 0 \mid H\}$가 0.05 미만이었다. 이런 이력에서는 extubation 사례가 드물어, 모델이 extubation 뒤의 경과를 자료에서 배우기보다 extrapolation에 의존하게 된다(2.2절의 positivity). 다만 0.05는 진단을 위한 기준일 뿐이며, 추정치가 이보다 작다는 사실만으로 실제 확률이 0이라는 근거가 되지는 않는다.

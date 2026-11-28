@@ -44,10 +44,10 @@ ITEMS = [
      "보고서 부록 B.3과 B.3.1. 같은 seed로 treatment만 바꿔 생성해 시나리오끼리 state 경로와 base noise를 공유하게 하고(common random numbers), 사례별로 treatment 중단 시나리오와 유지 시나리오의 생성값 평균 차이('중단 − 유지')와 95% CI를 낸다."),
     ("FM의 query별 중심과 잔차 mixing", "ventflow/models/fm.py", ["MixVelocityField"],
      "보고서 2장과 부록 A.4. 분포의 중심은 query 자신의 값과 조건만 보는 pointwise 네트워크 g가 정하고, query 사이의 상관은 평균 head m으로 중심을 뺀 잔차에 거는 유계 선형 mixing이 맡는다. 측정 패턴은 mixing 계수에만 들어가고 평균이 0인 잔차에 곱해지므로 분포의 중심을 옮기지 못한다(보충 자료 5.1). 출력 head는 0으로 초기화해 학습 시작 때 생성이 항등이다."),
-    ("GP base noise와 모수 추정", "ventflow/models/fm.py", ["gp_covariance", "correlated_noise"],
-     "보고서 부록 A.4·B.1.2와 보충 자료 5.3. 같은 변수의 query끼리 ρ_v + (1 − ρ_v)·exp(−|Δt|/ℓ_v), 다른 변수끼리 0, 대각 1인 공분산의 Cholesky 인수로 독립 noise를 변환한다. 공분산은 query의 시각·변수로만 정해져 학습(cfm_loss)과 생성(integrate 앞)에서 같은 함수를 쓴다. ρ_v·ℓ_v는 학습 전에 직전 모델의 평균 head 잔차에서 같은 변수 짝의 상관을 시간 차이별로 모아 맞춘다(아래 fit_curve)."),
-    ("GP base noise 모수의 맞춤", "ventflow/fit_fm_noise.py", ["pair_table", "fit_curve"],
-     "C.15의 ρ_v·ℓ_v를 맞추는 함수. 잔차를 변수별로 표준화한 뒤 같은 사례·같은 변수 query 짝의 상관을 시간 차이 구간별로 모으고, 짝 수 가중 최소제곱 격자 탐색으로 곡선을 맞춘다(보고서 부록 A.4)."),
+    ("GP base noise와 모수 추정", "ventflow/models/fm.py", ["gp_covariance", "coregionalization_mix", "correlated_noise"],
+     "보고서 부록 A.4·B.1.2와 보충 자료 5.3. 변수마다 시간 커널 K_w = ρ_w + (1 − ρ_w)·exp(−|Δt|/ℓ_w)의 독립 GP를 같은 시각 변수 간 상관 행렬 R의 대칭 제곱근 M = R^½로 섞은 공분산 Σ_w M[v_k, w]·M[v_j, w]·K_w(Δt)(linear model of coregionalization)의 Cholesky 인수로 독립 noise를 변환한다. 공분산은 query의 시각·변수로만 정해져 학습(cfm_loss)과 생성(integrate 앞)에서 같은 함수를 쓴다. ρ_v·ℓ_v는 학습 전에 직전 모델의 평균 head 잔차에서 같은 변수 짝의 상관을 시간 차이별로 모아 맞춘다(아래 fit_curve)."),
+    ("GP base noise 모수의 맞춤", "ventflow/fit_fm_noise.py", ["pair_table", "fit_curve", "cross_pair_table", "fit_cross"],
+     "C.15의 ρ_w·ℓ_w와 변수 간 상관 행렬 R을 정하는 함수. 잔차를 변수별로 표준화한 뒤 같은 사례·같은 변수 query 짝의 상관을 시간 차이 구간별로 모으고, 짝 수 가중 최소제곱 격자 탐색으로 곡선을 맞춘다. R은 같은 사례에서 0.5시간 안에 잰 서로 다른 변수 짝의 잔차 상관으로 만들고 대각 1인 양의 정부호로 고친다(보고서 부록 A.4)."),
 ]
 
 
