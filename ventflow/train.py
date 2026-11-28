@@ -143,6 +143,11 @@ def main(argv=None) -> int:
     ap.add_argument("--fm-arch", default="attn", choices=["attn", "mix"],
                     help="FM velocity 구조(models/fm.py). attn: 질의 self-attention(예전, 측정 패턴을 볼 수 있음) | "
                          "mix: pointwise 중심 + 잔차 선형 mixing(측정 패턴이 생성값의 중심을 옮기지 못하게)")
+    ap.add_argument("--fm-mix-norm", default="all", choices=["all", "local"],
+                    help="mix 구조의 mixing 정규화. all: 다른 모든 질의(strategy_v12) | local: 이웃만(같은 변수 "
+                         "|Δt| ≤ --fm-mix-window, 다른 변수 |Δt| < --fm-mix-cross). 격자 생성에서 상관이 희석되지 않게")
+    ap.add_argument("--fm-mix-window", type=float, default=3.0, help="local mixing: 같은 변수 이웃의 시간 폭(h, 이하)")
+    ap.add_argument("--fm-mix-cross", type=float, default=1.0, help="local mixing: 다른 변수 이웃의 시간 폭(h, 미만)")
     ap.add_argument("--fm-prior", default="none", choices=["none", "locf"],
                     help="FM base noise의 중심. none: N(0, I) | locf: 질의 변수의 마지막 관측값(anchor)을 중심으로")
     ap.add_argument("--fm-steps", type=int, default=16, help="FM 생성의 중점법 적분 단계 수")
@@ -153,6 +158,8 @@ def main(argv=None) -> int:
     args = ap.parse_args(argv)
     if args.fm_prior != "none" and args.generator != "fm":
         ap.error("--fm-prior는 --generator fm에서만 쓴다.")
+    if args.fm_mix_norm != "all" and (args.generator != "fm" or args.fm_arch != "mix"):
+        ap.error("--fm-mix-norm은 --generator fm --fm-arch mix에서만 쓴다.")
     if args.cfg_drop > 0 and (not args.strategy or not args.discrete_states):
         ap.error("--cfg-drop은 --strategy --discrete-states에서만 쓴다.")
     if args.treat_chain:
@@ -255,6 +262,9 @@ def main(argv=None) -> int:
         fm_layers=args.fm_layers,
         fm_arch=args.fm_arch,
         fm_prior=args.fm_prior,
+        fm_mix_norm=args.fm_mix_norm,
+        fm_mix_window=args.fm_mix_window,
+        fm_mix_cross=args.fm_mix_cross,
         fm_steps=args.fm_steps,
         cfg_drop=args.cfg_drop,
     )
@@ -294,6 +304,8 @@ def main(argv=None) -> int:
         "generator": args.generator,
         "fm_arch": args.fm_arch if args.generator == "fm" else None,
         "fm_prior": args.fm_prior if args.generator == "fm" else None,
+        "fm_mix": ({"norm": args.fm_mix_norm, "window": args.fm_mix_window, "cross": args.fm_mix_cross}
+                   if args.generator == "fm" and args.fm_arch == "mix" else None),
         "cfg_drop": args.cfg_drop,
         "cases": {sp: int((cases.split == sp).sum()) for sp in ("train", "val", "test")},
         "val_sample": {"cases": len(val_examples), "extubation": int((cases.action.to_numpy()[val_pos] == 0).sum())},

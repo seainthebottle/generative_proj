@@ -16,8 +16,9 @@
 
 | 단계 | 내용 | 플래그 | 상태 |
 |---|---|---|---|
-| 0 | 진단: `strategy_v10`(FM)과 `strategy_v9`(NF)를 실제 측정 시각 질의로 채점한다. 학습과 같은 측정 패턴을 보므로, 가설 A가 맞으면 FM의 치우침이 격자 채점보다 크게 준다. | 없음(평가만) | 명령 준비됨, 실행 전 |
-| 1 | 측정 패턴 차단: 중심은 질의별 pointwise 네트워크가, 질의 사이 상관은 잔차에 거는 유계 선형 mixing이 맡는 `MixVelocityField`. | `--fm-arch mix` | 구현됨(`strategy_v12`), 실행 전 |
+| 0 | 진단: `strategy_v10`(FM)과 `strategy_v9`(NF)를 실제 측정 시각 질의로 채점한다. 학습과 같은 측정 패턴을 보므로, 가설 A가 맞으면 FM의 치우침이 격자 채점보다 크게 준다. | 없음(평가만) | 실행됨: 가설 A 지지. 연속 변수 12개 CRPS FM/NF 기하평균이 격자 1.056 → 실제 시각 0.987, 치우침(bias)은 GCS motor −0.24 → +0.07, pH −0.034 → 0.001, PaCO₂ +2.2 → +0.5, lactate +0.63 → +0.06(12–24h). NF는 GCS motor가 그대로이고, ABG 쪽 변화도 FM보다 작다 |
+| 1 | 측정 패턴 차단: 중심은 질의별 pointwise 네트워크가, 질의 사이 상관은 잔차에 거는 유계 선형 mixing이 맡는 `MixVelocityField`. | `--fm-arch mix` | 실행됨(`strategy_v12`): 격자 채점 CRPS FM/NF 기하평균 1.056 → 0.966(12–24h 0.918), 변수 × 시간 구간 48칸 중 47칸에서 v10보다 낮다(예외는 MAP 6–12h, 0.983 대 0.981). 12–24h bias는 pH −0.034 → −0.002, PaCO₂ +2.2 → −0.4, GCS motor −0.24 → +0.07. lactate는 +0.63 → −0.24로 반대쪽에 남았고, extubation 뒤 호흡부전(ABG 관측 시각)은 5.7%로 관측 10.8%보다 낮다. extubation 상태 Brier skill(12–24h)은 0.066 → 0.023. 전체 val(`--samples 100`): FM/NF 1.045 → 0.962(0–1h 1.011, 12–24h 0.910), maintain 4301건의 호흡부전 13.6%(관측 15.9%), 상태 Brier skill은 maintain에서 v9와 비슷하거나 높다 |
+| 1b | local mixing 정규화: v12는 mixing 계수를 다른 모든 질의의 점수 합으로 나눠, 질의가 수백 개인 격자에서 시간·변수 간 상관이 희석된다(extubation 빈호흡 1.5% 대 관측 4.1%, SpO₂ 저산소 0.7% 대 1.4%; 값 하나하나의 bias·꼬리는 맞음). 짝을 같은 변수 ±3h, 같은 시각 다른 변수로 제한한다. 결합 구조는 `heldout_pairs_*.csv`(evaluation/pairs.py)로 직접 잰다. | `--fm-mix-norm local` | 구현됨(`strategy_v14`), 실행 전 |
 | 2 | 마지막 관측값 prior: base noise의 중심을 각 질의 변수의 마지막 관측값(anchor)으로 옮긴다. FM은 y − μ를 학습하고 생성 뒤 μ를 더한다. 운반 거리가 짧아져, FM이 특히 약했던 가까운 시점의 오차와 목표 속도의 분산이 줄 것으로 기대한다. | `--fm-prior locf` | 구현됨(`strategy_v13`), 실행 전 |
 | 3 | GCS motor·RASS 처리: 상한이 있는 이산형 변수를 범주형 head나 범위 변환으로 다룬다. NF 비교 조건도 바뀌므로, 2단계까지의 결과를 보고 정한다. | 미정 | 보류 |
 | 4 | NLL fine-tuning: ODE trace 적분으로 exact likelihood를 계산해 마지막 단계만 likelihood로 학습한다. 학습이 크게 느려 마감 안에는 어렵다. | 미정 | 보류 |

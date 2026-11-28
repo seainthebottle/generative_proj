@@ -429,7 +429,7 @@ class ProFITi(nn.Module):
         if fm:
             gen = None if self.training else torch.Generator().manual_seed(0)  # 검증 손실은 같은 τ·z로
             mu = self._fm_prior_mean(batch.anchor, c["var"])
-            out["flow"] = cfm_loss(self.flow, y if mu is None else y - mu, h, fmask, gen)
+            out["flow"] = cfm_loss(self.flow, y if mu is None else y - mu, h, fmask, gen, c["time"], c["var"])
         else:
             out["flow"] = self._flow_log_density(y, h, fmask)
         out["flow_n"] = fmask.sum(-1)
@@ -444,11 +444,12 @@ class ProFITi(nn.Module):
     def is_fm(self) -> bool:
         return getattr(self.cfg, "generator", "nf") == "fm"
 
-    def _decode(self, z, h, fmask, h_null=None, mu=None):
+    def _decode(self, z, h, fmask, h_null=None, mu=None, time=None, var=None):
         """기저 잡음 z → 연속 질의 값. NF는 역변환, FM은 ODE 적분(h_null이면 classifier-free guidance).
-        mu [N, Q]를 주면(FM의 fm_prior) 적분 결과(y − μ 공간)에 μ를 더한다."""
+        mu [N, Q]를 주면(FM의 fm_prior) 적분 결과(y − μ 공간)에 μ를 더한다. time·var [N, Q]: 질의 시각·변수
+        (FM mix 구조의 local 정규화가 쓴다)."""
         if self.is_fm:
-            y = integrate(self.flow, z, h, fmask, self.fm_steps, h_null, self.cfg_w)
+            y = integrate(self.flow, z, h, fmask, self.fm_steps, h_null, self.cfg_w, time, var)
             return y if mu is None else y + torch.where(fmask, mu, torch.zeros_like(mu))
         return self.flow.inverse(z, h, fmask)
 
@@ -511,7 +512,8 @@ class ProFITi(nn.Module):
         else:
             mu = self._fm_prior_mean(batch.anchor, c["var"])
             mu = None if mu is None else self._expand(mu, n_samples)
-            y_sorted = self._decode(z, h, mask, h_null, mu).reshape(n_samples, B, Q)
+            y_sorted = self._decode(z, h, mask, h_null, mu, self._expand(c["time"], n_samples),
+                                    self._expand(c["var"], n_samples)).reshape(n_samples, B, Q)
 
         perm = c["perm"].unsqueeze(0).expand(n_samples, B, Q)
         y = torch.empty_like(y_sorted).scatter_(-1, perm, y_sorted)
@@ -605,7 +607,7 @@ class ProFITi(nn.Module):
         if h_null is not None:  # 무조건 쪽: 전략·상태·처치 경로 모두 모름(학습의 cfg_drop과 같게)
             h_null = self.path_cond(h_null, time, torch.full_like(path, -1), s)
         hc = self.path_cond(h, time, path, s)
-        y = self._decode(z, hc, fmask, h_null, self._fm_prior_mean(self._expand(batch.anchor, n), var))
+        y = self._decode(z, hc, fmask, h_null, self._fm_prior_mean(self._expand(batch.anchor, n), var), time, var)
         if h_null is not None and not self.is_fm:
             # NF: 정확한 밀도 비. CFGSampler가 [·]^(w−1)로 재표집해 p(Y|H,c)^w p(Y|H)^(1−w)에서 뽑는다
             self.last_log_ratio = (self._flow_log_density(y, hc, fmask)

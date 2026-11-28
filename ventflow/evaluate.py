@@ -12,7 +12,9 @@
 산출: outputs/<run>/heldout_forecast_<split>.csv (변수 × 시간대 환자 평균 지표),
 heldout_events_<split>.csv·heldout_events_calibration_<split>.csv (24시간 event 확률, 관측 발생률, Brier, 보정 구간),
 heldout_hourly_states_<split>.csv (시간별 support_state 상태 비율과 death 비율: 예측 대 관측, 7장 상태 지표),
-heldout_state_brier_<split>.csv (시간별 6상태 범주 Brier와 관측 비율 기준선, 시간대별 환자 평균).
+heldout_state_brier_<split>.csv (시간별 6상태 범주 Brier와 관측 비율 기준선, 시간대별 환자 평균),
+heldout_pairs_<split>.csv (시간·변수 간 결합 구조: 같은 변수 1시간 lag와 같은 시각 변수 쌍의 상관, 변화량 SD,
+꼬리 지속 비율, 관측 대 생성. evaluation/pairs.py).
 
 --grid는 급변 점수 비례도 본다(heldout_abrupt_<split>_grid.csv): 사례마다 실제 급변 점수 s와, 생성 경과에서
 같은 함수(features/abrupt.py)로 잰 s의 평균을 비교한다. 실제로 급변한 환자일수록 생성도 급격해야 한다.
@@ -51,6 +53,7 @@ N_STATES = 5
 N_STATES6 = 6  # 0..4 support_state, 5 사망
 STATE_BANDS = [("0-1h", 0, 1), ("0-6h", 0, 6), ("6-12h", 6, 12), ("12-24h", 12, 24)]  # 시각 h ∈ (lo, hi]
 from ventflow.evaluation.forecast import GAP_EDGES, ResidualLOCF, query_metrics, summarize
+from ventflow.evaluation.pairs import PairAccumulator, case_pairs
 from ventflow.guidance.grid import ensure_queries
 from ventflow.features.dataset import CaseAssembler, FeatureSpace, build_target_obs, sample_cases
 from ventflow.models.training import load_checkpoint
@@ -148,6 +151,7 @@ def score_case(ex, ext, samples: np.ndarray, fs, lvr=None) -> tuple[pd.DataFrame
     o = _observed(ex, fs)
     q = len(ex.query_time)
     ev_rows, hs = _events_states(ex, g, o)
+    hs["pairs"] = case_pairs(g, o)
     met = query_metrics(g["keep"][:, :q], o["raw"], o["last"], _lvr(o, lvr))
     met_df = pd.DataFrame({"subject_id": ex.group_id, "action": ex.strategy, "var": o["names"],
                            "time": ex.query_time, "gap": o["gap"], **met})
@@ -317,6 +321,7 @@ def score_grid_case(ex, grid, samples: np.ndarray, fs, abg_every: float | None =
     o = _observed(ex, fs)
     # ABG 기준은 실제 측정 빈도에 맞춘 시각에서만 판정한다(abg_every; None이면 매시간 전부)
     ev_rows, hs = _events_states(ex, g, o, abg_schedule(abg_every) if abg_every else None)
+    hs["pairs"] = case_pairs(g, o)  # 관측 짝의 사례·시간에서 생성(⌈t⌉시 격자 값)과 비교
     # 같은 생성 표본을, 그 사례에서 실제로 ABG를 잰 시각에서만 ABG 기준으로 판정한다(event 이름 + _abgobs).
     # 생성은 실제 측정 시각을 보지 않으므로 질의 패턴이 새지 않고, 관측과 판정 기회(측정 여부·횟수)가 같아진다.
     ev_alt = detect_events(g["t"], g["names"], g["ev"], ex.strategy, actual_abg_hours(ex, fs))
@@ -666,6 +671,20 @@ def main(argv=None) -> int:
         show = [c for c in ["action", "hour"] + [f"ss{k}_{w}" for k in range(N_STATES) for w in ("pred", "obs")]
                 + ["death_pred_raw", "death_pred", "death_obs"] if c in hs_df]
         print(hs_df[hs_df.hour.isin([1, 3, 6, 12, 24])][show].to_string(index=False))
+    pacc = PairAccumulator()
+    for h in hourly_items:
+        if "pairs" in h:
+            pacc.add({0: "extubation", 1: "maintain"}[h["action"]], h["pairs"])
+    pr_df = pacc.summary()
+    pr_df.to_csv(run / f"heldout_pairs_{args.split}{suffix}.csv", index=False)
+    if len(pr_df):
+        with pd.option_context("display.width", 240, "display.max_rows", 200):
+            print("결합 구조(관측 대 생성, 관측 짝의 사례·시간): lag1 = 같은 변수 연속 두 시간, cross = 같은 시간 두 변수")
+            print("  sd_diff_ratio = 생성/관측 변화량 SD(1보다 크면 생성이 시간마다 더 흔들림), "
+                  "persist = 두 값 모두 임계 넘음 / 첫 값 넘음")
+            cols = [c for c in ("action", "kind", "pair", "pairs", "obs_corr", "gen_corr", "sd_diff_ratio",
+                                "obs_joint", "gen_joint", "obs_persist", "gen_persist") if c in pr_df]
+            print(pr_df[pr_df.action != "all"][cols].to_string(index=False))
     sb_df = summarize_state_brier(hourly_items)
     sb_df.to_csv(run / f"heldout_state_brier_{args.split}{suffix}.csv", index=False)
     with pd.option_context("display.width", 200):

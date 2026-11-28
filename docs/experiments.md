@@ -146,6 +146,23 @@ python -m ventflow.evaluate --run strategy_v13 --grid --batch-size 8 --samples 5
 |---|---|
 | `strategy_v13/*_val_mm1000_grid.csv` 대 `strategy_v12`의 같은 파일 | prior가 가까운 시점(0–1h, 1–6h) CRPS와 치우침을 줄이는가 |
 
+local mixing 정규화(계획 1b단계, [fm_plan.md](fm_plan.md)): `strategy_v12`에 `--fm-mix-norm local`만 더한다. v12는 mixing 계수를
+다른 모든 질의의 점수 합으로 나눠, 질의가 수백 개인 격자에서 상관이 희석된다(extubation 빈호흡 1.5% 대 관측 4.1%).
+먼저 v12를 실제 측정 시각으로 채점해 희석이 원인인지 확인한다(질의 수가 학습과 비슷하므로 이 채점에서는 event가 관측에 가까워야 한다).
+
+```powershell
+python -m ventflow.evaluate --run strategy_v12 --batch-size 8 --samples 50 --max-maintain 1000 --fm-steps 16
+python -m ventflow.train --run strategy_v14 --strategy --discrete-states --derived-inputs all --treat-chain --generator fm --fm-arch mix --fm-mix-norm local --cfg-drop 0.1 --epochs 80 --patience 15
+python -m ventflow.evaluate --run strategy_v14 --grid --batch-size 8 --samples 50 --max-maintain 1000 --fm-steps 16
+```
+
+| 비교 | 보는 것 |
+|---|---|
+| `heldout_pairs_val_mm1000_grid.csv`(v9·v12·v14) | lag1 `sd_diff_ratio`(1이면 시간 변화 폭이 관측과 같음), `gen_persist` 대 `obs_persist`(RR > 35, SpO₂ < 90), ph-paco2 `gen_joint` |
+| `heldout_events_val_mm1000_grid.csv`(v12 대 v14) | extubation `rf_tachypnea`·`rf_hypoxemic_spo2`·`respiratory_failure_abgobs`가 관측에 가까워지는가, CRPS(FM/NF)는 유지되는가 |
+
+결합 구조 진단(`heldout_pairs_*.csv`)은 모든 평가에서 나오므로, 기존 실행(v9, v10, v12)도 다시 평가하면 같은 표를 얻는다.
+
 ## 5단계. 화면 생성
 
 ```powershell
