@@ -14,6 +14,7 @@ import math
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -90,10 +91,8 @@ def load_classifier(path: str | Path, device: torch.device | str = "cpu") -> tup
 
 @torch.no_grad()
 def propensity_extubation(base, clf: StrategyClassifier, examples, device, batch_size: int = 64,
-                          max_history: int | None = 1024) -> "np.ndarray":
+                          max_history: int | None = 1024) -> np.ndarray:
     """positivity 분류기로 사례별 p(발관 | H). base는 분류기를 학습할 때 고정한 p(Y|H) 모델."""
-    import numpy as np
-
     from ventflow.models import collate_examples
 
     if clf.uses_grid:
