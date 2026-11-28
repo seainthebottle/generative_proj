@@ -78,11 +78,6 @@ class ProFITiConfig:
     # velocity 네트워크 구조(models/fm.py). "attn": 질의 self-attention(측정 패턴을 볼 수 있음) |
     # "mix": pointwise 중심 + 잔차 선형 mixing(측정 패턴이 중심을 옮기지 못하게). 키가 없는 예전 체크포인트는 "attn".
     fm_arch: str = "attn"
-    # mix 구조의 mixing 행 정규화(models/fm.py). "all": 다른 모든 질의(strategy_v12) | "local": 이웃만(같은 변수
-    # |Δt| ≤ fm_mix_window h, 다른 변수 |Δt| < fm_mix_cross h). 키가 없는 예전 체크포인트는 "all".
-    fm_mix_norm: str = "all"
-    fm_mix_window: float = 3.0
-    fm_mix_cross: float = 1.0
     # FM base noise의 중심(models/profiti.py _fm_prior_mean). "none": N(0, I) | "locf": 질의 변수의 마지막 관측값
     # (anchor, 관측이 없으면 0)을 중심으로 한 N(μ, I). FM은 y − μ를 학습하고 생성 뒤 μ를 더한다. 키가 없으면 "none".
     fm_prior: str = "none"
@@ -107,6 +102,8 @@ class ProFITiConfig:
         d = dict(d)
         d["static_cat_cardinalities"] = tuple(d.get("static_cat_cardinalities", ()))
         d.setdefault("sita_norm", "sqrt")  # sita_norm 도입 전에 저장된 체크포인트
+        for k in ("fm_mix_norm", "fm_mix_window", "fm_mix_cross"):  # 지운 local mixing(strategy_v12–v15는 기본값 "all")
+            d.pop(k, None)
         for k in ("fm_noise_rho", "fm_noise_ell", "fm_noise_nugget"):
             d[k] = tuple(d.get(k, ()))
         return cls(**d)
