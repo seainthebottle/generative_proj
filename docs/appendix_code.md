@@ -10,6 +10,15 @@
 
 ```python
 class ConditionalAffine(nn.Module):
+    """Conditional affine(elementwise linear transformation): z_k = y_k · exp(s(h_k)) + t(h_k).
+
+    SITA와 Shiesh는 분포의 중심을 옮기지 못하므로, 이 층이 질의별 조건 h_k에 따라 scale과 shift를 준다.
+    - Log-scale s는 max_log_scale · tanh(· / max_log_scale)로 [−max_log_scale, max_log_scale]에 묶어 scale이
+      항상 양수이고 유계가 되게 한다. 그래서 역변환이 항상 존재한다.
+    - 원소별 변환이라 Jacobian이 대각이고, log|det| = Σ_k s_k이다.
+    - 마지막 층의 가중치를 0으로 초기화해 학습 시작 때는 항등 변환(s = 0, t = 0)이다.
+    - Padding 질의는 s = t = 0이라 항등이다.
+    """
     def __init__(self, d_model: int, max_log_scale: float = 3.0):
         super().__init__()
         self.max_log_scale = max_log_scale
@@ -18,17 +27,20 @@ class ConditionalAffine(nn.Module):
         nn.init.zeros_(self.net[-1].bias)
 
     def _params(self, h: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """조건 h [B, Q, d] → (log-scale s, shift t), 각각 [B, Q]."""
         raw = self.net(h)
         m = self.max_log_scale
         return m * torch.tanh(raw[..., 0] / m), raw[..., 1]
 
     def forward(self, y, h, mask):
+        """data --> latent (학습): z = y · exp(s) + t와 log|det| = Σ s_k."""
         s, t = self._params(h)
         s = _masked(s, mask)
         t = _masked(t, mask)
         return y * torch.exp(s) + t, s.sum(-1)
 
     def inverse(self, z, h, mask):
+        """latent --> data (생성): y = (z − t) · exp(−s)."""
         s, t = self._params(h)
         s = _masked(s, mask)
         t = _masked(t, mask)
@@ -43,6 +55,32 @@ class ConditionalAffine(nn.Module):
 
 ```python
 class SITA(nn.Module):
+    """SITA(sorted invertible triangular attention): 질의 사이의 상관관계를 표현하는 선형 flow 층.
+    질의 Q개의 값 y ∈ R^Q를 하삼각 행렬 A로 z = A y로 바꾼다. 
+    각 z_i는 자기 값 y_i와 앞선 질의 값 y_j(j < i)의 가중합이므로, 이 층이 질의 사이의 상관관계를 담당한다.
+    (Shiesh·affine은 원소별 함수라 변수간의 상관관계를 만들지 못한다)
+
+    설계와 그 이유:
+    - A는 조건 h로만 만들고 y는 보지 않는다. 그래야 변환이 y에 대해 선형이라 역변환이 A의 역행렬 하나로 정해진다.
+    - A는 하삼각이고 대각 A_ii = softplus(·) + eps > 0이다. 그래서 다음의 좋은 성질이 있다.
+        · Diagonal이 모두 양수여서 det A가 0이 되지 않아 가역이다. log|det A| = Σ_i log A_ii로 O(Q)에 계산된다(forward가 돌려주는 logdet).
+        · 역변환은 전진 대입(solve_triangular)으로 O(Q²)에 저렴한 비용으로 계산된다. dense 행렬이면 O(Q³)이다.
+    - 하삼각 구조는 질의 순서에 의존하므로, 순서를 바꾸면 결과가 달라져 permutation invariance가 깨진다.
+      그래서 이 층에 들어오기 전에 ProFITi._sort_order가 질의를 (시각, 변수 ID) 순으로 정렬해 순서를 고정한다.
+      이 클래스는 정렬된 입력을 가정한다.
+    - padding 질의는 대각 1, 비대각 0으로 두어 항등 변환이 되게 하고, logdet에서도 뺀다.
+
+    비대각의 크기 제한(norm = "row", 기본값, 원 논문에서 바꾼 부분):
+    - 비대각 점수 w_ij = tanh(q_i · k_j / √d)를 행마다 S_i = Σ_j |w_ij|로 정규화해
+        A_ij = ρ · A_ii · w_ij / (1 + S_i)   (j < i)
+      로 둔다. 그러면 Σ_j |A_ij| = ρ · A_ii · S_i / (1 + S_i) < ρ · A_ii, 즉 행 대각 우세가 질의 수와 무관하게 성립한다.
+    - A = D + N(D = diag(A), N = 비대각)으로 쓰면 D⁻¹A = I + D⁻¹N이고 ‖D⁻¹N‖_∞ < ρ < 1이다. 따라서
+      ‖(D⁻¹A)⁻¹‖_∞ ≤ 1/(1 − ρ)이므로, 생성 때 역변환이 값을 키우는 정도가 Q와 무관하게 1/(1 − ρ)로 묶인다.
+      학습(Q ≤ 256)보다 훨씬 긴 격자 질의(Q = 336 이상)로 생성해도 표본이 발산하지 않는 이유다.
+    - norm = "sqrt"는 이 제약을 넣기 전의 방식으로, 비대각을 행 위치의 제곱근 √i로 나눈다. 행 합이 √i 정도로
+      자라 대각 우세가 보장되지 않으므로 긴 질의에서 역변환이 폭주했다(Q ≈ 900에서 표본이 1e16까지 커짐).
+      sita_norm이 없는 예전 체크포인트를 읽을 때만 쓴다(encoder.ProFITiConfig).
+    """
     def __init__(self, d_model: int, d_attn: int, eps: float = 1e-3, norm: str = "row", rho: float = 0.9):
         super().__init__()
         if norm not in ("row", "sqrt"):
@@ -61,28 +99,30 @@ class SITA(nn.Module):
         nn.init.constant_(self.diag.bias, math.log(math.e - 1))
 
     def matrix(self, h: torch.Tensor, mask: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """조건 h [B, Q, d]로 lower triangular matrix A [B, Q, Q]와 그 diagonal [B, Q]을 만든다."""
         Q = h.shape[1]
         scores = torch.tanh(self.q(h) @ self.k(h).transpose(1, 2) * self.scale)
-        idx = torch.arange(Q, device=h.device)
-        strict_lower = idx[:, None] > idx[None, :]
-        pair = mask[:, :, None] & mask[:, None, :] & strict_lower
-        diag = F.softplus(self.diag(h).squeeze(-1)) + self.eps
-        diag = torch.where(mask, diag, torch.ones_like(diag))
+        idx = torch.arange(Q, device=h.device) 
+        strict_lower = idx[:, None] > idx[None, :] 
+        pair = mask[:, :, None] & mask[:, None, :] & strict_lower # Q×Q 마스크를 만들고 엄격한 하삼각 부분만 남긴다(padding 질의가 낀 쌍은 제외한다)
+        diag = F.softplus(self.diag(h).squeeze(-1)) + self.eps # 대각은 softplus에 통과시켜 무조건 양수를 만든다. 그러면 A가 가역행렬이 된다. eps는 0에 가까운 작은 값으로, logdet 계산에서 log(0) 방지용이다.
+        diag = torch.where(mask, diag, torch.ones_like(diag)) # padding 질의는 대각 1, 비대각 0으로 두어 항등 변환이 되게 한다
         w = torch.where(pair, scores, torch.zeros_like(scores))
+        # 비대각의 크기 제한(norm = "row", 기본값, 원 논문에서 바꾼 부분):
         if self.norm == "row":
-            # Σ_j |A_ij| = ρ·d_i·S/(1+S) < ρ·d_i (S = Σ_j |w_ij|). D⁻¹A = I + N, ‖N‖_∞ < ρ이므로
-            # ‖(D⁻¹A)⁻¹‖_∞ ≤ 1/(1−ρ): 역변환(삼각 풀이)의 증폭이 질의 수와 무관하게 묶인다.
             off = self.rho * diag[..., None] * w / (1.0 + w.abs().sum(-1, keepdim=True))
         else:
             off = w * torch.rsqrt(idx.clamp(min=1).to(h.dtype))[None, :, None]
         return off + torch.diag_embed(diag), diag
 
     def forward(self, y, h, mask):
+        """data --> latent (학습): z = A y와 log|det A| = Σ log A_ii(padding 제외)."""
         A, diag = self.matrix(h, mask)
         z = (A @ y.unsqueeze(-1)).squeeze(-1)
         return z, _masked(torch.log(diag), mask).sum(-1)
 
     def inverse(self, z, h, mask):
+        """latent --> data (생성): A y = z를 전진 대입으로 푼다."""
         A, _ = self.matrix(h, mask)
         return torch.linalg.solve_triangular(A, z.unsqueeze(-1), upper=False).squeeze(-1)
 ```
@@ -95,8 +135,19 @@ class SITA(nn.Module):
 
 ```python
 def _shiesh_core(x: torch.Tensor, c: float) -> torch.Tensor:
-    """asinh(e^c · sinh(x)). |x|가 크면 sign(x)·(|x| + c)로 근사해 overflow를 막는다(오차 ~e^-40)."""
-    xc = x.clamp(-_SHIESH_THRESHOLD, _SHIESH_THRESHOLD)
+    """Normalizing Flow를 사용하는 ProFiTi의 특성상 activation function은 다음 조건을 만족해야 한다.
+      - diffeomorphism (역함수를 사용하므로)
+      - f'(x) <> 0 (그래야 log|det ∂z/∂y|가 정의됨)
+      - 정의역과 치역이 모두 실수 전체 범위
+      - 비선형 (표현력 증대)
+    이를 만족하도록 설계된 함수가 Shiesh이다(논문 식 12):
+         Shiesh(u; b) = (1/b)·asinh(e^b · sinh(b·u)).
+    이 함수는 그 핵심인 g(x; c) = asinh(e^c · sinh(x))를 계산한다. Shiesh 클래스는 x = b·u, c = b로 부른 뒤
+    b로 나누며, 이 코드에서 b = 1로 고정되어 있으므로 Shiesh(u) = asinh(e · sinh(u))이다. g는 다음 성질을 가진다:
+    - 역함수: g⁻¹(x; c) = asinh(e^-c · sinh(x)) = g(x; -c). 그래서 Shiesh.inverse는 같은 함수에 c = -b를 넣는다.
+    - |x|가 작으면 g(x; c) ≈ e^c · sinh(x)이고, |x|가 크면 g(x; c) ≈ sign(x)·(|x| + c)이다.
+    - |x| > _SHIESH_THRESHOLD이면 sinh가 overflow해 엉뚱한 결과가 나오지 않도록 정확한 식 대신 sign(x)·(|x| + c)를 쓴다."""
+    xc = x.clamp(-_SHIESH_THRESHOLD, _SHIESH_THRESHOLD) # |x|가 큰 경우 overflow를 막기 위해 제한
     exact = torch.asinh(math.exp(c) * torch.sinh(xc))
     approx = torch.sign(x) * (x.abs() + c)
     return torch.where(x.abs() <= _SHIESH_THRESHOLD, exact, approx)
@@ -104,7 +155,10 @@ def _shiesh_core(x: torch.Tensor, c: float) -> torch.Tensor:
 
 ```python
 def _shiesh_log_derivative(x: torch.Tensor, c: float) -> torch.Tensor:
-    """d/dx asinh(e^c sinh x)의 로그. |x|가 크면 0으로 수렴한다."""
+    """g(x; c) = asinh(e^c · sinh(x))의 로그 미분(flow의 log|det|에 들어간다).
+       g'(x) = e^c · cosh(x) / sqrt(1 + e^(2c) · sinh²(x))이므로
+       log g'(x) = c + log(cosh(x)) − 0.5·log(1 + e^(2c) · sinh²(x)).
+    |x| > _SHIESH_THRESHOLD에서는 g'(x) → 1이므로 0을 돌려준다(_shiesh_core의 근사 구간과 같다)."""
     xc = x.clamp(-_SHIESH_THRESHOLD, _SHIESH_THRESHOLD)
     exact = c + torch.log(torch.cosh(xc)) - 0.5 * torch.log1p(math.exp(2 * c) * torch.sinh(xc) ** 2)
     return torch.where(x.abs() <= _SHIESH_THRESHOLD, exact, torch.zeros_like(x))
@@ -112,17 +166,21 @@ def _shiesh_log_derivative(x: torch.Tensor, c: float) -> torch.Tensor:
 
 ```python
 class Shiesh(nn.Module):
+    """Shiesh 함수를 이용한 forward와 inverse를 구현한 클래스"""
     def __init__(self, b: float = 1.0):
         super().__init__()
         self.b = b
 
     def forward(self, u, h, mask):
+        """ data  --> latent (학습)"""
         b = self.b
         v = _shiesh_core(b * u, b) / b
+        # logdet은 NF에서 change of variables 공식으로 log|det ∂z/∂y|에 들어간다. Shiesh는 원소별로 계산하므로 logdet = Σ log g'(u_k; b)이다.
         logdet = _masked(_shiesh_log_derivative(b * u, b), mask).sum(-1)
         return torch.where(mask, v, u), logdet
 
     def inverse(self, v, h, mask):
+        """ latent --> data (생성)"""
         b = self.b
         u = _shiesh_core(b * v, -b) / b
         return torch.where(mask, u, v)
@@ -136,10 +194,19 @@ class Shiesh(nn.Module):
 
 ```python
 class ConditionalTriangularFlow(nn.Module):
+    """profiti-block = [1] ConditionalAffine → [2] SITA → [3] Shiesh를 n_flow_blocks개 쌓고, 마지막에
+    ConditionalAffine을 하나 더 둔 conditional triangular flow.
+    forward는 각 층의 log|det|를 더해 change-of-variables 공식(논문 식 3)에 쓸 전체 log|det ∂z/∂y|를 만든다.
+    inverse는 층을 거꾸로 따라가며 각 층의 inverse를 적용한다.
+    논문 식 15의 블록은 Shiesh(EL(SITA(y)))로 SITA가 먼저지만, 이 구현은 affine을 SITA 앞에 둔다. 블록을 쌓으면
+    affine → SITA → Shiesh → affine → … 로 세 층이 번갈아 놓이는 점은 같다."""
     def __init__(self, cfg: ProFITiConfig):
         super().__init__()
         layers: list[nn.Module] = []
         for _ in range(cfg.n_flow_blocks):
+            # 3개 층을 하나의 블록으로 쌓는다. affine → SITA → Shiesh 순서로 쌓는다.
+            # 논문 식 15의 블록은 Shiesh(EL(SITA(y)))로 SITA가 먼저지만, 이 구현은 affine을 SITA 앞에 둔다. 블록을 쌓으면
+            # affine → SITA → Shiesh → affine → … 로 세 층이 번갈아 놓이는 점은 같다.
             layers += [
                 ConditionalAffine(cfg.d_model),
                 SITA(cfg.d_model, cfg.d_attn, norm=cfg.sita_norm, rho=cfg.sita_rho),
@@ -212,7 +279,9 @@ def log_prob_parts(self, batch: ForecastBatch) -> dict[str, torch.Tensor]:
         h = self.path_cond(h, c["time"], unk(path), s)
     if fm:
         gen = None if self.training else torch.Generator().manual_seed(0)  # 검증 손실은 같은 τ·z로
-        out["flow"] = cfm_loss(self.flow, y, h, fmask, gen)
+        mu = self._fm_prior_mean(batch.anchor, c["var"])
+        out["flow"] = cfm_loss(self.flow, y if mu is None else y - mu, h, fmask, gen, c["time"], c["var"],
+                               self._fm_noise_fn(c["time"], c["var"], fmask))
     else:
         out["flow"] = self._flow_log_density(y, h, fmask)
     out["flow_n"] = fmask.sum(-1)
@@ -228,7 +297,7 @@ def _flow_log_density(self, y, h, fmask) -> torch.Tensor:
 
 ## C.6 Generative order: state → treatment → 연속 임상 변수
 
-【주 6】 보고서 3장과 부록 B.2에서 treatment 지정 생성이 실패한 원인이 이 순서에 있다. 모델은 24시간 respiratory support state 경로를 먼저 뽑고, 그 경로를 조건으로 treatment 경로를 뽑은 뒤, 마지막으로 같은 시각의 treatment를 조건으로 연속 임상 변수를 생성한다. 그래서 treatment를 지정해도 state 경로는 바뀌지 않고, 연속 임상 변수는 그 treatment를 받은 환자 집단으로 conditioning될 뿐이다(intervention이 아니다).
+【주 6】 보고서 3장과 부록 B.3에서 treatment 지정 생성이 실패한 원인이 이 순서에 있다. 모델은 24시간 respiratory support state 경로를 먼저 뽑고, 그 경로를 조건으로 treatment 경로를 뽑은 뒤, 마지막으로 같은 시각의 treatment를 조건으로 연속 임상 변수를 생성한다. 그래서 treatment를 지정해도 state 경로는 바뀌지 않고, 연속 임상 변수는 그 treatment를 받은 환자 집단으로 conditioning될 뿐이다(intervention이 아니다).
 
 파일: `ventflow/models/profiti.py`
 
@@ -250,7 +319,7 @@ def _sample_with_states(self, batch, c, z, h, mask, n, generator, first_allowed=
     if h_null is not None:  # 무조건 쪽: 전략·상태·처치 경로 모두 모름(학습의 cfg_drop과 같게)
         h_null = self.path_cond(h_null, time, torch.full_like(path, -1), s)
     hc = self.path_cond(h, time, path, s)
-    y = self._decode(z, hc, fmask, h_null)
+    y = self._decode(z, hc, fmask, h_null, self._fm_prior_mean(self._expand(batch.anchor, n), var), time, var)
     if h_null is not None and not self.is_fm:
         # NF: 정확한 밀도 비. CFGSampler가 [·]^(w−1)로 재표집해 p(Y|H,c)^w p(Y|H)^(1−w)에서 뽑는다
         self.last_log_ratio = (self._flow_log_density(y, hc, fmask)
@@ -294,7 +363,7 @@ def sample(self, memory, memory_valid, u: torch.Tensor, s: torch.Tensor | None =
 
 ## C.8 Treatment model의 생성과 treatment 지정
 
-【주 8】 시간별 treatment를 4개 범주(sedative 지속 주입 여부 + 2 × vasopressor 사용 여부로 부호화)로 뽑는다. fixed를 주면 그 시각의 treatment를 지정한 값으로 고정한다(보고서 부록 B.2의 treatment 지정 생성).
+【주 8】 시간별 treatment를 4개 범주(sedative 지속 주입 여부 + 2 × vasopressor 사용 여부로 부호화)로 뽑는다. fixed를 주면 그 시각의 treatment를 지정한 값으로 고정한다(보고서 부록 B.3의 treatment 지정 생성).
 
 파일: `ventflow/models/states.py`
 
@@ -325,7 +394,7 @@ def sample(self, memory, memory_valid, u: torch.Tensor, t0: torch.Tensor, spath:
 
 ## C.9 Conditional Flow Matching과 classifier-free guidance
 
-【주 9】 보고서 2장과 부록 B.4의 FM. Noise z와 데이터 y를 잇는 직선 경로 y_τ = (1−τ)z + τy 위에서 목표 속도 y − z를 regression으로 배우고, 생성할 때는 midpoint method로 적분한다. 조건을 모두 가린 embedding h_null을 주면 classifier-free guidance로 v_∅ + w(v_c − v_∅)를 쓴다(v_c: 조건부 velocity, v_∅: 조건 없는 velocity).
+【주 9】 보고서 2장과 부록 A.4의 FM. Noise z와 데이터 y를 잇는 직선 경로 y_τ = (1−τ)z + τy 위에서 목표 속도 y − z를 regression으로 배우고, 생성할 때는 midpoint method로 적분한다. 조건을 모두 가린 embedding h_null을 주면 classifier-free guidance로 v_∅ + w(v_c − v_∅)를 쓴다(v_c: 조건부 velocity, v_∅: 조건 없는 velocity).
 
 파일: `ventflow/models/fm.py`
 
@@ -344,8 +413,9 @@ class VelocityField(nn.Module):
         nn.init.zeros_(self.out[1].weight)
         nn.init.zeros_(self.out[1].bias)
 
-    def forward(self, y: torch.Tensor, tau: torch.Tensor, h: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
-        """y [N, Q], tau [N], h [N, Q, d], mask [N, Q](True = 연속 질의) → v [N, Q](mask 밖은 0)."""
+    def forward(self, y: torch.Tensor, tau: torch.Tensor, h: torch.Tensor, mask: torch.Tensor,
+                time: torch.Tensor | None = None, var: torch.Tensor | None = None) -> torch.Tensor:
+        """y [N, Q], tau [N], h [N, Q, d], mask [N, Q](True = 연속 질의) → v [N, Q](mask 밖은 0). time·var는 쓰지 않는다."""
         x = h + self.y_in(y.unsqueeze(-1)) + self.tau(tau).unsqueeze(1)
         x = self.layers(x, src_key_padding_mask=_safe_padding_mask(mask))
         v = self.out(x).squeeze(-1)
@@ -353,29 +423,42 @@ class VelocityField(nn.Module):
 ```
 
 ```python
-def cfm_loss(field: VelocityField, y: torch.Tensor, h: torch.Tensor, mask: torch.Tensor,
-             generator: torch.Generator | None = None) -> torch.Tensor:
-    """사례별 CFM 손실의 −½배(로그우도 자리에 쓰는 값) [N]."""
+def cfm_loss(field: nn.Module, y: torch.Tensor, h: torch.Tensor, mask: torch.Tensor,
+             generator: torch.Generator | None = None, time: torch.Tensor | None = None,
+             var: torch.Tensor | None = None, noise=None) -> torch.Tensor:
+    """사례별 CFM 손실의 합. -1/2·Σ_k ‖v_θ(y_τ, τ; h)_k − (y_k − z_k)‖² (연속 질의만).
+    y: [N, Q] 연속 질의, h: [N, Q, d] 조건, mask: [N, Q] bool(연속 질의), generator: 난수 생성기,
+    time·var: [N, Q] 질의 시각·변수(velocity 네트워크에 그대로 넘긴다),
+    noise: 독립 표준 정규 [N, Q] → base noise z로 바꾸는 함수(상관 base noise, fm_noise = "gp"). None이면 z = 독립 N(0, I)
+    field가 aux_loss를 가지면(MixVelocityField) 평균 head의 제곱 오차도 같은 −½배로 더한다.
+    """
     N = y.shape[0]
-    tau = torch.rand(N, generator=generator).to(y.device, y.dtype)
-    z = torch.randn(y.shape, generator=generator).to(y.device, y.dtype)
-    y0 = torch.where(mask, y, torch.zeros_like(y))
-    yt = (1 - tau[:, None]) * z + tau[:, None] * y0
-    v = field(torch.where(mask, yt, torch.zeros_like(yt)), tau, h, mask)
-    err = torch.where(mask, (v - (y0 - z)) ** 2, torch.zeros_like(v))
-    return -0.5 * err.sum(-1)
+    tau = torch.rand(N, generator=generator).to(y.device, y.dtype) # τ ~ U(0, 1)
+    z = torch.randn(y.shape, generator=generator).to(y.device, y.dtype) # z ~ N(0, I)
+    if noise is not None:
+        z = noise(z)  # z ~ N(0, Σ): Σ는 질의 시각·변수로만 정해진다
+    y0 = torch.where(mask, y, torch.zeros_like(y)) # padding 질의는 0으로 두어 항등 변환이 되게 한다
+    yt = (1 - tau[:, None]) * z + tau[:, None] * y0 # y_τ = (1 − τ)·z + τ·y
+    v = field(torch.where(mask, yt, torch.zeros_like(yt)), tau, h, mask, time, var) # v_θ(y_τ, τ; h)
+    err = torch.where(mask, (v - (y0 - z)) ** 2, torch.zeros_like(v)) # 연속 질의만 제곱 오차를 계산
+    total = err.sum(-1)
+    if hasattr(field, "aux_loss"):
+        total = total + field.aux_loss(y0, h, mask)
+    return -0.5 * total
 ```
 
 ```python
 @torch.no_grad()
-def integrate(field: VelocityField, z: torch.Tensor, h: torch.Tensor, mask: torch.Tensor, steps: int = 16,
-              h_null: torch.Tensor | None = None, w: float = 1.0) -> torch.Tensor:
-    """dy/dτ = v(y, τ)를 τ = 0 → 1로 중점법 적분. h_null을 주면 classifier-free guidance(세기 w)."""
+def integrate(field: nn.Module, z: torch.Tensor, h: torch.Tensor, mask: torch.Tensor, steps: int = 16,
+              h_null: torch.Tensor | None = None, w: float = 1.0, time: torch.Tensor | None = None,
+              var: torch.Tensor | None = None) -> torch.Tensor:
+    """dy/dτ = v(y, τ)를 τ = 0 → 1로 중점법 적분. h_null을 주면 classifier-free guidance(세기 w).
+    time·var [N, Q]: 질의 시각·변수(velocity 네트워크에 그대로 넘긴다)."""
     def vel(y, tau):
         t = torch.full((y.shape[0],), tau, device=y.device, dtype=y.dtype)
-        v = field(y, t, h, mask)
+        v = field(y, t, h, mask, time, var)
         if h_null is not None and w != 1.0:
-            v0 = field(y, t, h_null, mask)
+            v0 = field(y, t, h_null, mask, time, var)
             v = v0 + w * (v - v0)
         return v
 
@@ -390,7 +473,7 @@ def integrate(field: VelocityField, z: torch.Tensor, h: torch.Tensor, mask: torc
 
 ## C.10 Classifier guidance
 
-【주 10】 보고서 2장의 classifier guidance. 결정 없이 학습한 모델에서 뽑은 proposal 표본 중 첫 시각 state가 결정 a와 모순되는 표본을 버리고(filter), 남은 표본을 classifier 확률로 importance resampling한다. 보고서 부록 B.3에서 classifier guidance가 보인 개선은 대부분 이 filter에서 왔다.
+【주 10】 보고서 2장의 classifier guidance. 결정 없이 학습한 모델에서 뽑은 proposal 표본 중 첫 시각 state가 결정 a와 모순되는 표본을 버리고(filter), 남은 표본을 classifier 확률로 importance resampling한다. 보고서 부록 B.4에서 classifier guidance가 보인 개선은 대부분 이 filter에서 왔다.
 
 파일: `ventflow/guidance/sampler.py`
 
@@ -478,7 +561,7 @@ def sample(self, examples: list[CaseExample], strategies, seed: int) -> tuple[li
 
 ## C.12 Grid 생성과 실제 ABG 시각 판정
 
-【주 12】 보고서 부록 A.2와 B.1. 실제 측정 시각 대신 1시간 grid × 모든 변수를 query로 생성해, 측정 패턴을 통한 미래 정보 누출을 막는다. 또한 같은 생성 표본으로 ABG 기준 event를 그 사례에서 실제로 ABG를 잰 시각에서만 다시 판정해, 관측과 판정 기회(측정 여부와 횟수)를 맞춘 결과를 따로 낸다.
+【주 12】 보고서 부록 A.2와 B.4. 실제 측정 시각 대신 1시간 grid × 모든 변수를 query로 생성해, 측정 패턴을 통한 미래 정보 누출을 막는다. 또한 같은 생성 표본으로 ABG 기준 event를 그 사례에서 실제로 ABG를 잰 시각에서만 다시 판정해, 관측과 판정 기회(측정 여부와 횟수)를 맞춘 결과를 따로 낸다.
 
 파일: `ventflow/evaluate.py`
 
@@ -503,7 +586,7 @@ def actual_abg_hours(ex, fs) -> np.ndarray:
 ```
 
 ```python
-def score_grid_case(ex, grid, samples: np.ndarray, fs, abg_every: float | None = 6.0, abrupt_info=None
+def score_grid_case(ex, grid, samples: np.ndarray, fs, abg_every: float | None = 6.0, abrupt_info=None, lvr=None
                     ) -> tuple[pd.DataFrame | None, list[dict], dict | None]:
     """격자 전용 채점: grid_example(ex)로 생성한 표본으로 채점한다.
 
@@ -517,6 +600,7 @@ def score_grid_case(ex, grid, samples: np.ndarray, fs, abg_every: float | None =
     o = _observed(ex, fs)
     # ABG 기준은 실제 측정 빈도에 맞춘 시각에서만 판정한다(abg_every; None이면 매시간 전부)
     ev_rows, hs = _events_states(ex, g, o, abg_schedule(abg_every) if abg_every else None)
+    hs["pairs"] = case_pairs(g, o)  # 관측 짝의 사례·시간에서 생성(⌈t⌉시 격자 값)과 비교
     # 같은 생성 표본을, 그 사례에서 실제로 ABG를 잰 시각에서만 ABG 기준으로 판정한다(event 이름 + _abgobs).
     # 생성은 실제 측정 시각을 보지 않으므로 질의 패턴이 새지 않고, 관측과 판정 기회(측정 여부·횟수)가 같아진다.
     ev_alt = detect_events(g["t"], g["names"], g["ev"], ex.strategy, actual_abg_hours(ex, fs))
@@ -525,9 +609,9 @@ def score_grid_case(ex, grid, samples: np.ndarray, fs, abg_every: float | None =
         gt = ev_alt[e]
         ev_rows.append({"subject_id": ex.group_id, "action": ex.strategy, "event": e + ABGOBS,
                         "p": float(np.mean(gt <= HOURS)) if not np.isnan(gt).all() else np.nan, "observed": obs_of[e]})
-    met = query_metrics(g["keep"][:, grid_index(ex, len(fs.out_vars))], o["raw"], o["last"])
+    met = query_metrics(g["keep"][:, grid_index(ex, len(fs.out_vars))], o["raw"], o["last"], _lvr(o, lvr))
     met_df = pd.DataFrame({"subject_id": ex.group_id, "action": ex.strategy, "var": o["names"],
-                           "time": ex.query_time, **met})
+                           "time": ex.query_time, "gap": o["gap"], **met})
     if abrupt_info is not None:  # (기준, 이전 값 [V, 2], 실제 s[, 실제 특성 [2V]])
         feat = abrupt_info[3] if len(abrupt_info) > 3 else None
         hs["abrupt"] = abrupt_compare(g, ex.strategy, abrupt_info[1], abrupt_info[2], abrupt_info[0], feat, o)
@@ -536,7 +620,7 @@ def score_grid_case(ex, grid, samples: np.ndarray, fs, abg_every: float | None =
 
 ## C.13 Treatment를 지정한 생성(시나리오)
 
-【주 13】 보고서 부록 B.2와 B.2.1. 같은 seed로 treatment만 바꿔 생성해 시나리오끼리 state 경로와 base noise를 공유하게 하고(common random numbers), 사례별로 treatment 중단 시나리오와 유지 시나리오의 생성값 평균 차이('중단 − 유지')와 95% CI를 낸다.
+【주 13】 보고서 부록 B.3과 B.3.1. 같은 seed로 treatment만 바꿔 생성해 시나리오끼리 state 경로와 base noise를 공유하게 하고(common random numbers), 사례별로 treatment 중단 시나리오와 유지 시나리오의 생성값 평균 차이('중단 − 유지')와 95% CI를 낸다.
 
 파일: `ventflow/review/scenarios.py`
 
@@ -596,4 +680,186 @@ def summarize(arr: dict[str, np.ndarray], grid: QueryGrid, kind: str) -> tuple[p
                          "diff_stop_minus_keep": round(m, 4),
                          "ci_lo": round(m - 1.96 * se, 4), "ci_hi": round(m + 1.96 * se, 4)})
     return pd.DataFrame(rows), traj
+```
+
+## C.14 FM의 query별 중심과 잔차 mixing
+
+【주 14】 보고서 2장과 부록 A.4. 분포의 중심은 query 자신의 값과 조건만 보는 pointwise 네트워크 g가 정하고, query 사이의 상관은 평균 head m으로 중심을 뺀 잔차에 거는 유계 선형 mixing이 맡는다. 측정 패턴은 mixing 계수에만 들어가고 평균이 0인 잔차에 곱해지므로 분포의 중심을 옮기지 못한다(보충 자료 5.1). 출력 head는 0으로 초기화해 학습 시작 때 생성이 항등이다.
+
+파일: `ventflow/models/fm.py`
+
+```python
+class MixVelocityField(nn.Module):
+    """v_θ(y_τ, τ; h)_k = g(y_τ,k, τ, h_k) + c(h_k, τ) · Σ_{j≠k} α_kj(h, τ) · (y_τ,j − τ·m(h_j)).
+
+    - g: pointwise 잔차 MLP(fm_layers개 블록). 자기 질의만 보므로 측정 패턴을 보지 않는다. 분포의 중심을 정한다.
+    - m: 평균 head. h_j만 보고 y_j의 조건부 평균을 회귀로 배운다(aux_loss). mixing 안에서는 gradient를 끊는다.
+    - α: SITA처럼 tanh 점수를 행마다 1 + Σ|점수|로 나눠 Σ_j |α_kj| < 1로 묶은 mixing 계수. 다른 질의의 존재는
+      여기에만 들어간다. 정규분포 목표의 최적 속도는 y_τ에 대해 선형이므로, 선형 mixing으로 상관을 표현할 수 있다.
+    - c: 질의별 mixing 세기(h_k, τ의 선형 head).
+    출력 head(g의 마지막 층과 c)는 0으로 초기화해 학습 시작 때 속도가 0이다(생성이 항등).
+    """
+
+    def __init__(self, cfg: ProFITiConfig):
+        super().__init__()
+        d = cfg.d_model
+        self.y_in = nn.Linear(1, d)
+        self.tau = TauEncoding(d)
+        self.blocks = nn.ModuleList(
+            nn.Sequential(nn.LayerNorm(d), nn.Linear(d, cfg.dim_ff), nn.GELU(), nn.Dropout(cfg.dropout), nn.Linear(cfg.dim_ff, d))
+            for _ in range(int(getattr(cfg, "fm_layers", 3)))
+        )
+        self.out = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, 1))
+        self.mean = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, d), nn.GELU(), nn.Linear(d, 1))
+        d_attn = int(getattr(cfg, "d_attn", 32))
+        self.q = nn.Linear(d, d_attn)
+        self.k = nn.Linear(d, d_attn)
+        self.scale = 1.0 / math.sqrt(d_attn)
+        self.mix_gain = nn.Linear(d, 1)
+        for lin in (self.out[1], self.mix_gain):
+            nn.init.zeros_(lin.weight)
+            nn.init.zeros_(lin.bias)
+
+    def mean_of(self, h: torch.Tensor) -> torch.Tensor:
+        """m(h_k): 질의별 조건부 평균 [N, Q]. h_k만 본다."""
+        return self.mean(h).squeeze(-1)
+
+    def aux_loss(self, y: torch.Tensor, h: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        """평균 head의 사례별 제곱 오차 합 [N](연속 질의만)."""
+        err = (self.mean_of(h) - y) ** 2
+        return torch.where(mask, err, torch.zeros_like(err)).sum(-1)
+
+    def forward(self, y: torch.Tensor, tau: torch.Tensor, h: torch.Tensor, mask: torch.Tensor,
+                time: torch.Tensor | None = None, var: torch.Tensor | None = None) -> torch.Tensor:
+        """y [N, Q], tau [N], h [N, Q, d], mask [N, Q](True = 연속 질의) → v [N, Q](mask 밖은 0).
+        time·var는 쓰지 않는다(VelocityField와 같은 호출 형식)."""
+        te = self.tau(tau).unsqueeze(1)  # [N, 1, d]
+        x = h + self.y_in(y.unsqueeze(-1)) + te
+        for blk in self.blocks:
+            x = x + blk(x)
+        g = self.out(x).squeeze(-1)  # pointwise: 자기 질의만 본다
+        hc = h + te
+        w = torch.tanh(self.q(hc) @ self.k(hc).transpose(1, 2) * self.scale)  # [N, Q, Q]
+        Q = h.shape[1]
+        off_diag = ~torch.eye(Q, dtype=torch.bool, device=h.device)
+        pair = mask[:, :, None] & mask[:, None, :] & off_diag
+        w = torch.where(pair, w, torch.zeros_like(w))
+        alpha = w / (1.0 + w.abs().sum(-1, keepdim=True))  # Σ_j |α_kj| < 1
+        r = y - tau[:, None] * self.mean_of(h).detach()  # 잔차: 평균 head로 중심을 뺀다
+        r = torch.where(mask, r, torch.zeros_like(r))
+        mix = (alpha @ r.unsqueeze(-1)).squeeze(-1)
+        v = g + self.mix_gain(hc).squeeze(-1) * mix
+        return torch.where(mask, v, torch.zeros_like(v))
+```
+
+## C.15 GP base noise와 모수 추정
+
+【주 15】 보고서 부록 A.4·B.1.2와 보충 자료 5.3. 같은 변수의 query끼리 ρ_v + (1 − ρ_v)·exp(−|Δt|/ℓ_v), 다른 변수끼리 0, 대각 1인 공분산의 Cholesky 인수로 독립 noise를 변환한다. 공분산은 query의 시각·변수로만 정해져 학습(cfm_loss)과 생성(integrate 앞)에서 같은 함수를 쓴다. ρ_v·ℓ_v는 학습 전에 직전 모델의 평균 head 잔차에서 같은 변수 짝의 상관을 시간 차이별로 모아 맞춘다(아래 fit_curve).
+
+파일: `ventflow/models/fm.py`
+
+```python
+def gp_covariance(time: torch.Tensor, var: torch.Tensor, mask: torch.Tensor, rho: torch.Tensor,
+                  ell: torch.Tensor, nugget: torch.Tensor | None = None, jitter: float = GP_JITTER) -> torch.Tensor:
+    """상관 base noise의 공분산 [N, Q, Q].
+
+    time [N, Q](h), var [N, Q](변수 번호), mask [N, Q](True = 흐름 질의), rho·ell [V](변수별 공통 성분 비율, AR(1)
+    시간 척도 h), nugget [V](η_v, None이면 0). 같은 변수의 서로 다른 흐름 질의끼리
+    K = (1 − η_v)·[ρ_v + (1 − ρ_v)·exp(−|Δt|/ℓ_v)], 대각 1, 그 밖의 짝은 0, mask 밖 질의는 단위 행렬 행이다.
+    반환 Σ = (1 − δ)·K + δ·I(대각 1). K는 (1 − η)·(상수 커널 + 지수 커널) + η·I라 양의 준정부호다.
+    """
+    v = var.clamp(0, rho.shape[0] - 1)
+    r, l = rho[v], ell[v]  # [N, Q]
+    dt = (time[:, :, None] - time[:, None, :]).abs()
+    k = r[:, :, None] + (1 - r[:, :, None]) * torch.exp(-dt / l[:, :, None])
+    eye = torch.eye(time.shape[1], dtype=k.dtype, device=k.device).expand_as(k)
+    if nugget is not None:
+        k = torch.where(eye > 0, k, k * (1 - nugget[v][:, :, None]))
+    pair = (var[:, :, None] == var[:, None, :]) & mask[:, :, None] & mask[:, None, :]
+    return torch.where(pair, (1 - jitter) * k, torch.zeros_like(k)) + jitter * eye * pair + eye * ~pair
+```
+
+```python
+def correlated_noise(eps: torch.Tensor, time: torch.Tensor, var: torch.Tensor, mask: torch.Tensor,
+                     rho: torch.Tensor, ell: torch.Tensor, nugget: torch.Tensor | None = None) -> torch.Tensor:
+    """독립 표준 정규 eps [N, Q] → z = L·eps, L은 gp_covariance의 Cholesky 인수(mask 밖은 eps 그대로).
+
+    생성에서는 한 사례의 표본 n개가 같은 (time, var, mask)를 가지므로 서로 다른 행만 분해한다.
+    가능하면 float64로 분해한다(MPS는 float32).
+    """
+    key = torch.cat([time, var.to(time.dtype), mask.to(time.dtype)], dim=-1)
+    uniq, inv = torch.unique(key, dim=0, return_inverse=True)
+    Q = time.shape[1]
+    dt = torch.float32 if eps.device.type == "mps" else torch.float64
+    sig = gp_covariance(uniq[:, :Q].to(dt), uniq[:, Q:2 * Q].long(), uniq[:, 2 * Q:] > 0.5, rho.to(dt), ell.to(dt),
+                        None if nugget is None else nugget.to(dt))
+    L = torch.linalg.cholesky(sig)[inv]  # [N, Q, Q]
+    return (L @ eps.to(dt).unsqueeze(-1)).squeeze(-1).to(eps.dtype)
+```
+
+## C.16 GP base noise 모수의 맞춤
+
+【주 16】 C.15의 ρ_v·ℓ_v를 맞추는 함수. 잔차를 변수별로 표준화한 뒤 같은 사례·같은 변수 query 짝의 상관을 시간 차이 구간별로 모으고, 짝 수 가중 최소제곱 격자 탐색으로 곡선을 맞춘다(보고서 부록 A.4).
+
+파일: `ventflow/fit_fm_noise.py`
+
+```python
+def pair_table(cases: list[tuple[np.ndarray, np.ndarray, np.ndarray]], n_vars: int) -> dict[int, list[dict]]:
+    """사례별 (time, var, e)(흐름 질의만, e 유한) → 변수 번호 → Δt 구간별 {dt(평균), corr, n}.
+
+    잔차는 변수마다 전체 평균·SD로 표준화한 뒤, 같은 사례·같은 변수의 서로 다른 질의 짝(순서 없는 짝)을 모은다.
+    """
+    allv = np.concatenate([c[1] for c in cases]) if cases else np.zeros(0, int)
+    alle = np.concatenate([c[2] for c in cases]) if cases else np.zeros(0)
+    mean, sd = np.zeros(n_vars), np.ones(n_vars)
+    for v in range(n_vars):
+        x = alle[allv == v]
+        if len(x) > 1:
+            mean[v], sd[v] = x.mean(), x.std() or 1.0
+    nb = len(DT_EDGES) - 1
+    acc = np.zeros((n_vars, nb, 7))  # n, Σdt, Σx, Σy, Σx², Σy², Σxy
+    for t, var, e in cases:
+        for v in np.unique(var):
+            m = var == v
+            if m.sum() < 2:
+                continue
+            tv, zv = t[m], (e[m] - mean[v]) / sd[v]
+            i, j = np.triu_indices(len(tv), k=1)
+            dt = np.abs(tv[i] - tv[j])
+            b = np.searchsorted(DT_EDGES, dt, side="left") - 1  # (lo, hi]
+            ok = (b >= 0) & (b < nb) & (dt > 0)
+            b, dt, x, y = b[ok], dt[ok], zv[i][ok], zv[j][ok]
+            for col, val in ((0, np.ones_like(dt)), (1, dt), (2, x), (3, y), (4, x * x), (5, y * y), (6, x * y)):
+                np.add.at(acc[v, :, col], b, val)
+    out = {}
+    for v in range(n_vars):
+        rows = []
+        for k in range(nb):
+            n, sdt, sx, sy, sxx, syy, sxy = acc[v, k]
+            if n < 2:
+                continue
+            mx, my = sx / n, sy / n
+            vx, vy = sxx / n - mx * mx, syy / n - my * my
+            if vx <= 0 or vy <= 0:
+                continue
+            rows.append({"dt": sdt / n, "corr": (sxy / n - mx * my) / np.sqrt(vx * vy), "n": int(n)})
+        out[v] = rows
+    return out
+```
+
+```python
+def fit_curve(rows: list[dict], min_pairs: int) -> dict:
+    """Δt 구간별 상관 → η, ρ, ℓ(짝 수 가중 최소제곱, 격자 탐색). 짝이 모자라면 INDEPENDENT."""
+    n = np.array([r["n"] for r in rows], float)
+    if not len(rows) or n.sum() < min_pairs:
+        return dict(INDEPENDENT, fallback=True, pairs=int(n.sum()))
+    dt = np.array([r["dt"] for r in rows])
+    c = np.clip(np.array([r["corr"] for r in rows]), -0.99, 0.999)
+    base = RHO_GRID[:, None, None] + (1 - RHO_GRID[:, None, None]) * np.exp(-dt[None, None, :] / ELL_GRID[None, :, None])
+    pred = (1 - NUG_GRID[:, None, None, None]) * base[None]  # [η, ρ, ℓ, 구간]
+    sse = (n * (pred - c) ** 2).sum(-1)
+    a, b, k = np.unravel_index(np.argmin(sse), sse.shape)
+    rmse = float(np.sqrt(sse[a, b, k] / n.sum()))
+    return {"nugget": float(NUG_GRID[a]), "rho": float(RHO_GRID[b]), "ell": float(ELL_GRID[k]), "fallback": False,
+            "pairs": int(n.sum()), "rmse": round(rmse, 4)}
 ```
