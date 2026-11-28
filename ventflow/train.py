@@ -139,7 +139,10 @@ def main(argv=None) -> int:
                     help="t₀ 이후 시간별 처치를 상태 경로 뒤에 생성하는 처치 사슬(strategy_v9). --treat-inputs를 함께 켠다")
     ap.add_argument("--generator", default="nf", choices=["nf", "fm"],
                     help="연속 생성기: nf(ProFITi 정규화 흐름) | fm(조건부 Flow Matching, models/fm.py)")
-    ap.add_argument("--fm-layers", type=int, default=3, help="FM velocity 네트워크의 질의 self-attention 층 수")
+    ap.add_argument("--fm-layers", type=int, default=3, help="FM velocity 네트워크의 층 수(attn: self-attention 층, mix: pointwise 블록)")
+    ap.add_argument("--fm-arch", default="attn", choices=["attn", "mix"],
+                    help="FM velocity 구조(models/fm.py). attn: 질의 self-attention(예전, 측정 패턴을 볼 수 있음) | "
+                         "mix: pointwise 중심 + 잔차 선형 mixing(측정 패턴이 생성값의 중심을 옮기지 못하게)")
     ap.add_argument("--fm-steps", type=int, default=16, help="FM 생성의 중점법 적분 단계 수")
     ap.add_argument("--cfg-drop", type=float, default=0.0,
                     help="classifier-free guidance 학습: 흐름 쪽 조건(전략·상태·처치 경로)을 통째로 뺄 확률(전략 조건 모델, NF·FM, 예 0.1)")
@@ -246,6 +249,7 @@ def main(argv=None) -> int:
         query_self_attn=args.query_self_attn,
         generator=args.generator,
         fm_layers=args.fm_layers,
+        fm_arch=args.fm_arch,
         fm_steps=args.fm_steps,
         cfg_drop=args.cfg_drop,
     )
@@ -283,6 +287,7 @@ def main(argv=None) -> int:
         "treat_inputs": bool(args.treat_inputs),
         "treat_chain": bool(args.treat_chain),
         "generator": args.generator,
+        "fm_arch": args.fm_arch if args.generator == "fm" else None,
         "cfg_drop": args.cfg_drop,
         "cases": {sp: int((cases.split == sp).sum()) for sp in ("train", "val", "test")},
         "val_sample": {"cases": len(val_examples), "extubation": int((cases.action.to_numpy()[val_pos] == 0).sum())},

@@ -35,7 +35,7 @@ from torch import nn
 
 from .batch import ForecastBatch
 from .encoder import ConditionEncoder, ProFITiConfig
-from .fm import VelocityField, cfm_loss, integrate
+from .fm import cfm_loss, integrate, make_velocity_field
 from .states import (DEAD, N_HOURS, N_TX, TX_UNKNOWN, PathConditioner, StateDecoder, StatePathModel, TreatDecoder,
                      carry_alive, hour_index)
 
@@ -285,7 +285,7 @@ class ProFITi(nn.Module):
         if gen not in ("nf", "fm"):
             raise ValueError(f"generator: {gen}")
         # 연속 생성기. 이름은 둘 다 flow로 두어 성분(흐름) 구분·체크포인트 키 규칙을 같게 한다
-        self.flow = VelocityField(cfg) if gen == "fm" else ConditionalTriangularFlow(cfg)
+        self.flow = make_velocity_field(cfg) if gen == "fm" else ConditionalTriangularFlow(cfg)
         if getattr(cfg, "cfg_drop", 0.0) > 0:
             if cfg.n_strategies == 0:
                 raise ValueError("cfg_drop(classifier-free guidance)은 전략 조건 모델에서만 쓴다.")

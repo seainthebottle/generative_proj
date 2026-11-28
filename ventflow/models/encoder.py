@@ -74,7 +74,10 @@ class ProFITiConfig:
     treat_chain: bool = False
     # 연속 생성기: "nf"(ProFITi 정규화 흐름) | "fm"(조건부 Flow Matching, models/fm.py). 키가 없는 예전 체크포인트는 "nf".
     generator: str = "nf"
-    fm_layers: int = 3  # velocity 네트워크의 질의 self-attention 층 수
+    fm_layers: int = 3  # velocity 네트워크의 층 수(attn: 질의 self-attention 층, mix: pointwise 잔차 블록)
+    # velocity 네트워크 구조(models/fm.py). "attn": 질의 self-attention(측정 패턴을 볼 수 있음) |
+    # "mix": pointwise 중심 + 잔차 선형 mixing(측정 패턴이 중심을 옮기지 못하게). 키가 없는 예전 체크포인트는 "attn".
+    fm_arch: str = "attn"
     fm_steps: int = 16  # 생성 때 중점법 적분 단계 수(평가에서 바꿀 수 있다)
     # classifier-free guidance: 학습 때 흐름 쪽 전략 조건을 이 확률로 "모름"(학습되는 null 임베딩)으로 바꾼다.
     cfg_drop: float = 0.0

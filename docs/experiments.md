@@ -108,6 +108,33 @@ python -m ventflow.evaluate --run strategy_v11 --grid --batch-size 8 --samples 5
 | `strategy_v11/*_val_cfgw1.5_mm1000_grid.csv`, `_cfgw1.25_` | guidance 세기별 CRPS·event |
 | `strategy_v11/guidance_diagnostics_val_cfgw*_mm1000_grid.csv` | ESS, 밀도 비 표준편차(가중치 쏠림) |
 
+## 4-3단계. FM의 측정 패턴 지름길 진단과 개조 FM(`strategy_v12`)
+
+FM(`strategy_v10`)의 velocity 네트워크는 질의끼리 self-attention한다. 실제 측정 시각으로 학습하고 격자로 생성하면
+"잦은 측정 = 중증" 패턴이 생성값을 중증 쪽으로 옮길 수 있다(NF에서 `query_self_attn`을 끈 이유와 같다). FM의 산증 쪽
+치우침(pH −, PaCO₂ +, lactate +, GCS motor −)이 예전 self-attention NF의 치우침과 방향이 같다.
+
+진단(재학습 없음): 실제 측정 시각 질의로 채점한다(`--grid` 없이). 학습과 같은 측정 패턴을 보므로, 지름길이 원인이면
+FM의 치우침이 격자 채점보다 크게 줄고 NF와의 CRPS 격차도 줄어야 한다.
+
+```powershell
+python -m ventflow.evaluate --run strategy_v10 --batch-size 8 --samples 50 --max-maintain 1000 --fm-steps 16
+python -m ventflow.evaluate --run strategy_v9 --batch-size 8 --samples 50 --max-maintain 1000
+```
+
+개조 FM: velocity 구조만 `--fm-arch mix`로 바꾼다(models/fm.py `MixVelocityField`). 나머지는 `strategy_v10`과 같다.
+
+```powershell
+python -m ventflow.train --run strategy_v12 --strategy --discrete-states --derived-inputs all --treat-chain --generator fm --fm-arch mix --cfg-drop 0.1 --epochs 80 --patience 15
+python -m ventflow.evaluate --run strategy_v12 --grid --batch-size 8 --samples 50 --max-maintain 1000 --fm-steps 16
+python -m ventflow.evaluate --run strategy_v12 --grid --batch-size 8 --samples 100 --fm-steps 16
+```
+
+| 비교 | 보는 것 |
+|---|---|
+| `strategy_v10` 실제 시각 채점 대 격자 채점 | 측정 패턴 지름길이 FM 치우침의 원인인가 |
+| `strategy_v12/*_val_mm1000_grid.csv` 대 `strategy_v9`·`strategy_v10`의 같은 파일 | 개조 FM의 CRPS(FM/NF), ABG·GCS motor 치우침, 호흡부전 비율 |
+
 ## 5단계. 화면 생성
 
 ```powershell

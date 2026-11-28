@@ -8,7 +8,7 @@ import torch
 
 from ventflow.config import seed_everything, select_device
 from ventflow.models import ProFITi, ProFITiConfig, collate_examples
-from ventflow.models.fm import VelocityField, integrate
+from ventflow.models.fm import MixVelocityField, VelocityField, integrate, make_velocity_field
 from ventflow.models.training import TrainConfig, fit
 
 from .test_states import _cfg as _state_cfg
@@ -39,14 +39,84 @@ def test_velocity_zero_init_is_identity_and_masks():
     assert torch.allclose(y[mask], z[mask]) and (y[~mask] == 0).all()  # 출력층이 0이라 속도 0
 
 
+def test_mix_velocity_zero_init_is_identity_and_masks():
+    cfg = _cfg(fm_arch="mix")
+    f = make_velocity_field(cfg)
+    assert isinstance(f, MixVelocityField)
+    z = torch.randn(3, 5)
+    mask = torch.tensor([[1, 1, 1, 0, 0]] * 3, dtype=torch.bool)
+    y = integrate(f, z, torch.randn(3, 5, cfg.d_model), mask, steps=4)
+    assert torch.allclose(y[mask], z[mask]) and (y[~mask] == 0).all()  # 출력 head와 mixing 세기가 0이라 속도 0
+
+
+def test_mix_velocity_center_ignores_other_queries():
+    """잔차가 모두 0이면(y_j = τ·m(h_j)) 속도는 pointwise 중심 g뿐이라, 다른 질의가 있든 없든 같다(측정 패턴 무관).
+    mixing 계수의 행 정규화는 질의 수에 따라 달라지지만, 평균이 0인 잔차에만 곱해지므로 중심은 옮기지 않는다."""
+    torch.manual_seed(0)
+    cfg = _cfg(fm_arch="mix")
+    f = MixVelocityField(cfg).eval()
+    with torch.no_grad():  # 0 초기화된 head를 흔들어 mixing이 실제로 작동하게 한다
+        for lin in (f.out[1], f.mix_gain):
+            lin.weight.normal_(0, 0.5)
+            lin.bias.normal_(0, 0.5)
+    d = cfg.d_model
+    h = torch.randn(1, 6, d)
+    tau = torch.tensor([0.6])
+    with torch.no_grad():
+        y_extra = tau * f.mean_of(h)  # 모든 질의의 잔차 = 0
+    few = torch.tensor([[1, 1, 1, 0, 0, 0]], dtype=torch.bool)
+    many = torch.ones(1, 6, dtype=torch.bool)
+    with torch.no_grad():
+        v_few = f(y_extra, tau, h, few)
+        v_many = f(y_extra, tau, h, many)
+        v_shift = f(y_extra + torch.tensor([[0, 0, 0, 1.0, 1.0, 1.0]]), tau, h, many)
+    assert torch.allclose(v_few[:, :3], v_many[:, :3], atol=1e-5)
+    assert not torch.allclose(v_many[:, :3], v_shift[:, :3], atol=1e-3)  # 잔차가 있으면 mixing으로 상관을 전한다
+
+
+def test_mix_cfm_loss_includes_mean_head():
+    from ventflow.models.fm import cfm_loss
+
+    torch.manual_seed(0)
+    cfg = _cfg(fm_arch="mix")
+    f = MixVelocityField(cfg)
+    y, h = torch.randn(2, 4), torch.randn(2, 4, cfg.d_model)
+    mask = torch.tensor([[1, 1, 1, 0], [1, 1, 0, 0]], dtype=torch.bool)
+    loss = cfm_loss(f, y, h, mask, torch.Generator().manual_seed(0))
+    assert loss.shape == (2,) and (loss <= 0).all()
+    loss.sum().backward()
+    assert f.mean[-1].weight.grad is not None and f.mean[-1].weight.grad.abs().sum() > 0  # 평균 head도 학습된다
+
+
+def test_fm_arch_validation():
+    with pytest.raises(ValueError):
+        make_velocity_field(_cfg(fm_arch="bogus"))
+
+
+def test_fm_mix_trains_and_samples():
+    seed_everything(0)
+    train = _shift(_examples(128, seed=1, with_state_queries=False))
+    val = _shift(_examples(32, seed=2, with_state_queries=False))
+    m = ProFITi(_cfg(fm_arch="mix", query_self_attn=False))
+    assert isinstance(m.flow, MixVelocityField)
+    hist = fit(m, train, val, TrainConfig(epochs=2, batch_size=32, lr=3e-3, patience=10, max_queries=32),
+               select_device("cpu"), log=lambda s: None)
+    assert np.isfinite(hist["best_val_nll_flow"])
+    m.eval()
+    b = collate_examples(_examples(4, seed=3))
+    s = m.sample(b, 5, generator=torch.Generator().manual_seed(0))
+    assert s.shape[:2] == (5, 4) and torch.isfinite(s[:, (b.query_var < 2) & b.query_mask]).all()
+
+
 def test_config_validation_and_legacy_default():
     with pytest.raises(ValueError):
         ProFITi(_state_cfg(path_arch="decoder", state_encoder=False, cfg_drop=0.1))  # 전용 상태 인코더 필요
     assert ProFITi(_state_cfg(path_arch="decoder", state_encoder=True, cfg_drop=0.1)).encoder.strategy_null is not None
     d = _state_cfg().to_dict()
-    for k in ("generator", "fm_layers", "fm_steps", "cfg_drop"):
+    for k in ("generator", "fm_layers", "fm_steps", "fm_arch", "cfg_drop"):
         d.pop(k)
-    assert ProFITiConfig.from_dict(d).generator == "nf"  # 예전 체크포인트
+    old = ProFITiConfig.from_dict(d)
+    assert old.generator == "nf" and old.fm_arch == "attn"  # 예전 체크포인트
 
 
 def test_fm_learns_strategy_effect_and_cfg_strengthens_it():
