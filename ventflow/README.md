@@ -125,5 +125,5 @@ outputs/<run>/ (체크포인트, 지표, 화면, 버전 관리 제외)
 | 위치 | 내용 |
 |---|---|
 | [../tests/](../tests/) | 합성 입력으로 동작하는 테스트(`synthetic.py`가 가짜 자료를 만든다). 실제 환자 자료 없이 실행된다. |
-| [../scripts/build_code_appendix.py](../scripts/build_code_appendix.py) | 보고서 부록 A(핵심 코드와 각주)를 만드는 스크립트. |
+| [../scripts/build_code_appendix.py](../scripts/build_code_appendix.py) | 보고서 부록 C(핵심 코드와 각주)를 만드는 스크립트. |
 | [../docs/](../docs/) | 보고서, 보충 자료, 실험 기록. |
