@@ -1,14 +1,14 @@
 # VentFlow 보충 자료: 이론
 
-이 자료는 [보고서](report.md) 2장(이론)에서 줄여 쓴 내용을 수식과 함께 자세히 풀어 쓰고, 보고서 4.2절의 결과를 이론에 비추어 해석한다. 이 자료에서 '1.2절'처럼 문서 이름 없이 쓴 장·절 번호는 이 자료의 것이고, 보고서의 장·절은 '보고서 2.1절'처럼 문서 이름을 붙여 적는다. 이 자료의 장은 보고서 2장과 같은 순서로 배치했으며, 대응은 다음과 같다.
+이 자료는 [보고서](report.md) 2장(이론과 방법)에서 줄여 쓴 내용을 수식과 함께 자세히 풀어 쓰고, 보고서 부록 B.2의 결과를 이론에 비추어 해석한다. 이 자료에서 '1.2절'처럼 문서 이름 없이 쓴 장·절 번호는 이 자료의 것이고, 보고서의 장·부록은 '보고서 부록 B.2'처럼 문서 이름을 붙여 적는다. 이 자료의 각 장과 보고서의 대응은 다음과 같다.
 
 | 이 자료 | 보고서 |
 |---|---|
-| 1장 ProFITi | 2.1절 |
-| 2–3장 g-computation | 2.2절 |
-| 4장 결정을 conditioning하는 방법 | 2.3절 |
-| 5장 Flow Matching | 2.4절 |
-| 6장 결과의 해석 | 4.2절 |
+| 1장 ProFITi | 2장 첫 단락 |
+| 2–3장 g-computation | 2장 둘째 단락 |
+| 4장 결정을 conditioning하는 방법 | 2장 둘째 단락 |
+| 5장 Flow Matching | 2장 첫 단락 |
+| 6장 결과의 해석 | 3장, 부록 B.2 |
 
 이 자료는 counterfactual에 관한 표기와 가정을 Wu et al. (2024)에서, ProFITi의 표기와 식 번호를 Yalavarthi et al. (2025)에서 가져온다. 다만 ProFITi가 $f$를 flow의 변환을 가리키는 데 쓰므로, 이 자료는 확률밀도를 모두 $p$로 적는다.
 
@@ -54,7 +54,7 @@ $$
 
 Triangular 행렬의 determinant는 대각 원소의 곱이므로 $O(K)$에, inverse는 전진 대입으로 $O(K^2)$에 계산된다. Triangular 구조로 제한해도 표현력은 줄지 않는다. Knothe–Rosenblatt rearrangement(Villani, 2009)에 따르면 triangular Jacobian을 갖는 변환만으로도 임의의 두 분포를 서로 옮길 수 있기 때문이다.
 
-보고서 3.3절의 ProFITi 수정 중 하나는 이 행렬에 $\sum_{j<k} |A^{\text{tri}}_{kj}| < 0.9\,A^{\text{tri}}_{kk}$라는 row diagonal dominance 제약을 더한 것이다. 이 제약이 없을 때, 학습 때보다 긴 query 목록(1시간 grid의 $K = 336$)으로 생성하면 inverse가 수치적으로 발산했다.
+보고서 부록 A.3의 ProFITi 수정 중 하나는 이 행렬에 $\sum_{j<k} |A^{\text{tri}}_{kj}| < 0.9\,A^{\text{tri}}_{kk}$라는 row diagonal dominance 제약을 더한 것이다. 이 제약이 없을 때, 학습 때보다 긴 query 목록(1시간 grid의 $K = 336$)으로 생성하면 inverse가 수치적으로 발산했다.
 
 **Shiesh(식 12).** Shiesh는 분포를 비선형으로 휘게 하는 activation이다. Normalizing flow에 쓰는 activation은 invertible하고, 실수 전체를 덮으며, gradient가 0이 되는 곳이 없어야 한다. Shiesh는 이 조건을 모두 만족하며, inverse와 미분도 닫힌 형태로 주어진다. 이 연구는 논문 실험과 같이 $b = 1$로 고정했다.
 
@@ -194,17 +194,17 @@ $$
 
 생성할 때 모델은 $z$에서 출발해 미분방정식 $dy/d\tau = v_\theta(y, \tau; x)$를 $\tau = 0$부터 1까지 midpoint method로 numerical integration한다.
 
-FM은 신경망이 invertible할 필요가 없어 구조를 자유롭게 고를 수 있다. 그 대신 FM은 식 3과 같은 exact likelihood를 계산해 최적화하지 않는다. 이 차이는 보고서 4.4절의 결과를 이해하는 데 중요하다. 같은 $(x, y_\tau, \tau)$에서도 데이터마다 정답 속도가 다르므로, CFM loss는 아무리 학습해도 0이 되지 않고 데이터에 내재된 noise의 분산만큼 남는다. 따라서 생성 분포의 중심이 조금 어긋나는 systematic bias는 loss 전체에서 차지하는 비중이 작고, 학습 중에 잘 바로잡히지 않는다.
+FM은 신경망이 invertible할 필요가 없어 구조를 자유롭게 고를 수 있다. 그 대신 FM은 식 3과 같은 exact likelihood를 계산해 최적화하지 않는다. 이 차이는 보고서 부록 B.4의 결과를 이해하는 데 중요하다. 같은 $(x, y_\tau, \tau)$에서도 데이터마다 정답 속도가 다르므로, CFM loss는 아무리 학습해도 0이 되지 않고 데이터에 내재된 noise의 분산만큼 남는다. 따라서 생성 분포의 중심이 조금 어긋나는 systematic bias는 loss 전체에서 차지하는 비중이 작고, 학습 중에 잘 바로잡히지 않는다.
 
 ## 6. VentFlow 결과의 해석
 
-**Extubation 결정.** 보고서 4.2절에서 보고한 대로, 유지 사례의 72%는 추정 extubation propensity $\hat P\{A = 0 \mid H\}$가 0.05 미만이었다. 이런 이력에서는 extubation 사례가 드물어, 모델이 extubation 뒤의 경과를 자료에서 배우기보다 extrapolation에 의존하게 된다(2.2절의 positivity). 다만 0.05는 진단을 위한 기준일 뿐이며, 추정치가 이보다 작다는 사실만으로 실제 확률이 0이라는 근거가 되지는 않는다.
+**Extubation 결정.** 보고서 부록 B.2에서 보고한 대로, 유지 사례의 72%는 추정 extubation propensity $\hat P\{A = 0 \mid H\}$가 0.05 미만이었다. 이런 이력에서는 extubation 사례가 드물어, 모델이 extubation 뒤의 경과를 자료에서 배우기보다 extrapolation에 의존하게 된다(2.2절의 positivity). 다만 0.05는 진단을 위한 기준일 뿐이며, 추정치가 이보다 작다는 사실만으로 실제 확률이 0이라는 근거가 되지는 않는다.
 
-Conditional exchangeability도 의심스럽다. Spontaneous breathing trial(SBT) 결과나 의료진의 임상 판단은 extubation 결정과 이후 경과에 모두 영향을 주지만, 기록된 이력 $H$에 충분히 담기지 않는다. 보고서 4.2절의 rank correlation 0.40–0.45(과거 이력으로 예측한 향후 24시간 임상 변수 변화의 크기와 실제 변화 크기 사이의 값)는 이력만으로 임상 변수 변화를 예측하기가 얼마나 어려운지를 보여 주는 지표다. 이 값만으로는 unmeasured confounding의 크기를 알 수 없다.
+Conditional exchangeability도 의심스럽다. Spontaneous breathing trial(SBT) 결과나 의료진의 임상 판단은 extubation 결정과 이후 경과에 모두 영향을 주지만, 기록된 이력 $H$에 충분히 담기지 않는다. 보고서 부록 B.2의 rank correlation 0.40–0.45(과거 이력으로 예측한 향후 24시간 임상 변수 변화의 크기와 실제 변화 크기 사이의 값)는 이력만으로 임상 변수 변화를 예측하기가 얼마나 어려운지를 보여 주는 지표다. 이 값만으로는 unmeasured confounding의 크기를 알 수 없다.
 
 **시간별 treatment.** VentFlow의 구현은 24시간 respiratory support state 경로 $S$를 먼저 생성하고, 그 경로에 따라 treatment $T$를 생성한 뒤, $(S, T)$를 조건으로 연속 임상 변수 $Y_{\mathrm{cont}}$를 생성한다. 이 구조에서 특정 $T$를 지정하는 일은, 이미 정해진 $S$ 경로 아래에서 임상 변수 생성기의 입력만 바꾼다.
 
-Vasopressor를 예로 들면 이 구조의 문제가 드러난다. 실제 기록에서 의료진은 혈압이 안정된 뒤에 vasopressor를 끊는 경우가 많다. 그러면 모델은 "vasopressor 중단"과 "안정된 생리값" 사이의 관찰상 연관성을 배운다. 보고서 부록 D.3의 "중단 − 유지" 비교는 이렇게 입력을 바꾼 데 대한 모델의 반응이며, 약을 끊었을 때의 효과가 아니다. 시간별 intervention을 평가하려면 모델이 3.1절의 순서를 따라야 한다. 즉 treatment 직전의 생리 상태가 그 시점의 treatment 결정에 반영되고, 지정한 treatment가 이후의 생리 상태와 respiratory support state에 영향을 주어야 한다.
+Vasopressor를 예로 들면 이 구조의 문제가 드러난다. 실제 기록에서 의료진은 혈압이 안정된 뒤에 vasopressor를 끊는 경우가 많다. 그러면 모델은 "vasopressor 중단"과 "안정된 생리값" 사이의 관찰상 연관성을 배운다. 보고서 부록 B.2.1의 "중단 − 유지" 비교는 이렇게 입력을 바꾼 데 대한 모델의 반응이며, 약을 끊었을 때의 효과가 아니다. 시간별 intervention을 평가하려면 모델이 3.1절의 순서를 따라야 한다. 즉 treatment 직전의 생리 상태가 그 시점의 treatment 결정에 반영되고, 지정한 treatment가 이후의 생리 상태와 respiratory support state에 영향을 주어야 한다.
 
 Treatment를 지정할 때 주의할 점이 하나 더 있다. 실제 기록에서 늘 함께 나타나는 treatment 구성요소 중 하나만 바꾼 입력은 자료에 한 번도 없었던 조합이다. 이런 입력은 positivity를 위반하며, 모델은 이런 입력에 의미 있게 반응하지 못할 수 있다(Wang et al., 2026).
 
