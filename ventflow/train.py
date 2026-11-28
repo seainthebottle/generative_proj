@@ -49,12 +49,11 @@ def load_fm_noise(path: str, out_vars: list[str]) -> dict:
            "fm_noise_ell": tuple(get(v, "ell", 1e-3) for v in out_vars),
            "fm_noise_nugget": tuple(get(v, "nugget", 0.0) for v in out_vars)}
     x = full.get("cross")
-    if x and float(x.get("scale", 0.0)) > 0:  # 변수 간 상관: 파일의 변수 순서 → out_vars 순서(없는 변수는 단위 행)
+    if x:  # 변수 간 상관 R: 파일의 변수 순서 → out_vars 순서(없는 변수는 단위 행)
         pos = {v: i for i, v in enumerate(x["vars"])}
         R = [[1.0 if a == b else (float(x["matrix"][pos[a]][pos[b]]) if a in pos and b in pos else 0.0)
               for b in out_vars] for a in out_vars]
-        out.update(fm_noise_cross=tuple(r for row in R for r in row), fm_noise_cross_scale=float(x["scale"]),
-                   fm_noise_cross_ell=float(x["ell"]))
+        out.update(fm_noise_cross=tuple(r for row in R for r in row))
     return out
 
 
@@ -326,7 +325,7 @@ def main(argv=None) -> int:
                       "rho": dict(zip(fs.out_vars, cfg_model.fm_noise_rho)),
                       "ell": dict(zip(fs.out_vars, cfg_model.fm_noise_ell)),
                       "nugget": dict(zip(fs.out_vars, cfg_model.fm_noise_nugget)),
-                      "cross_scale": cfg_model.fm_noise_cross_scale, "cross_ell": cfg_model.fm_noise_cross_ell}
+                      "cross": bool(cfg_model.fm_noise_cross)}
                      if args.fm_noise == "gp" else None),
         "cfg_drop": args.cfg_drop,
         "cases": {sp: int((cases.split == sp).sum()) for sp in ("train", "val", "test")},

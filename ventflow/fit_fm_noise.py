@@ -11,10 +11,10 @@
     python -m ventflow.fit_fm_noise --run strategy_v13          # outputs/strategy_v13/fm_noise.json
     python -m ventflow.train ... --fm-noise gp --fm-noise-params outputs/strategy_v13/fm_noise.json
 
---cross를 주면 변수 사이 상관도 추정한다. 같은 사례의 서로 다른 변수 짝(Δt ≤ 6h, 같은 시각 포함)에서 잔차 상관을
-구간별로 모아 c_vw·exp(−Δt/ℓ_c)를 맞추고(ℓ_c는 모든 짝 공통), Σ = (1 − s)·[같은 변수 GP] + s·R·exp(−Δt/ℓ_c)가 되도록
-s(전역 비중)와 R(대각 1, 양의 준정부호)을 정한다. 같은 변수 곡선은 변수 간 성분 s·exp(−Δt/ℓ_c)를 빼고 (1 − s)로 나눈
-상관에 맞춘다. --no-nugget이면 nugget 없는 2모수 곡선으로 맞춘다.
+--cross를 주면 변수 사이 상관도 추정한다. 같은 사례의 서로 다른 변수 짝의 잔차 상관을 Δt 구간별로 모으고(진단용으로
+출력), 같은 시각 구간(Δt ≤ 0.5h)의 상관으로 변수 간 상관 행렬 R을 만든다(짝이 모자라면 0, 대각 1인 양의 정부호로
+고침). 모델은 R의 대칭 제곱근으로 변수별 GP를 섞으므로(linear model of coregionalization, models/fm.py), 같은 변수
+곡선은 변수 간 상관이 없을 때와 같은 방식으로 맞춘다. --no-nugget이면 nugget 없는 2모수 곡선으로 맞춘다.
 
     python -m ventflow.fit_fm_noise --run strategy_v13 --cross --no-nugget --out outputs/strategy_v13/fm_noise_cross.json
 
@@ -39,8 +39,7 @@ ELL_GRID = np.geomspace(0.1, 100.0, 121)
 NUG_GRID = np.linspace(0.0, 0.9, 46)
 INDEPENDENT = {"nugget": 0.0, "rho": 0.0, "ell": 1e-3}
 XDT_EDGES = np.array([-1e-9, 0.5, 1.5, 3.0, 6.0])  # 변수 간 짝의 Δt 구간(h): (lo, hi], 첫 구간은 같은 시각 포함
-XELL_GRID = np.geomspace(0.1, 24.0, 61)
-MAX_CROSS_SCALE = 0.9
+MIN_EIG = 1e-3  # 변수 간 상관 행렬의 최소 고유값(양의 정부호 보정)
 
 
 def _standardize(cases, n_vars):
@@ -93,42 +92,25 @@ def cross_pair_table(cases: list[tuple[np.ndarray, np.ndarray, np.ndarray]], n_v
 
 
 def fit_cross(table: dict[tuple[int, int], list[dict]], n_vars: int, min_pairs: int) -> dict:
-    """변수 간 상관 c_vw·exp(−Δt/ℓ_c)(ℓ_c 공통) → s, R. 짝이 min_pairs보다 적은 변수 짝은 c = 0.
+    """같은 시각 구간(Δt ≤ 0.5h)의 변수 간 잔차 상관 → R(대각 1, 양의 정부호). 짝이 min_pairs보다 적은 변수 짝은 0.
 
-    s는 R = I + C/s가 대각 1인 양의 준정부호가 되는 가장 작은 값(× 1.05, 최대 0.9)이다. 그러면 Σ의 변수 간 성분
-    s·R·exp(−Δt/ℓ_c)가 맞춘 c_vw·exp(−Δt/ℓ_c)와 같다(s가 상한에 걸리면 비례해 줄어든다).
+    고유값을 MIN_EIG 아래로 내려가지 않게 고친 뒤 대각을 1로 다시 맞춘다. amp는 고치기 전의 같은 시각 상관이다.
     """
-    keys = [k for k, rows in table.items() if sum(r["n"] for r in rows) >= min_pairs]
-    best = None
-    for ell in XELL_GRID:
-        sse, amp = 0.0, {}
-        for k in keys:
-            rows = table[k]
-            n = np.array([r["n"] for r in rows], float)
-            dt = np.array([r["dt"] for r in rows])
-            c = np.array([r["corr"] for r in rows])
-            e = np.exp(-dt / ell)
-            a = float(np.clip((n * c * e).sum() / (n * e * e).sum(), -0.95, 0.95))
-            amp[k] = a
-            sse += float((n * (a * e - c) ** 2).sum())
-        if best is None or sse < best[0]:
-            best = (sse, ell, amp)
-    C = np.zeros((n_vars, n_vars))
-    if best is None:
-        return {"scale": 0.0, "ell": 1.0, "matrix": np.eye(n_vars), "amp": {}}
-    for (v, w), a in best[2].items():
+    C = np.eye(n_vars)
+    amp = {}
+    for (v, w), rows in table.items():
+        first = [r for r in rows if r["dt"] <= XDT_EDGES[1]]
+        if not first or first[0]["n"] < min_pairs:
+            continue
+        a = float(np.clip(first[0]["corr"], -0.95, 0.95))
+        amp[(v, w)] = a
         C[v, w] = C[w, v] = a
-    if not np.abs(C).max() > 0:
-        return {"scale": 0.0, "ell": float(best[1]), "matrix": np.eye(n_vars), "amp": best[2]}
-    s0 = max(-float(np.linalg.eigvalsh(C).min()), float(np.abs(C).max()))
-    scale = min(1.05 * s0, MAX_CROSS_SCALE)
-    R = np.eye(n_vars) + C / scale
-    lam, U = np.linalg.eigh(R)
-    if lam.min() < 1e-6:  # 상한에 걸린 경우 등: 가장 가까운 양의 정부호로 고친 뒤 대각을 1로
-        R = U @ np.diag(np.maximum(lam, 1e-6)) @ U.T
-        d = np.sqrt(np.diag(R))
-        R = R / d[:, None] / d[None, :]
-    return {"scale": float(scale), "ell": float(best[1]), "matrix": R, "amp": best[2]}
+    lam, U = np.linalg.eigh(C)
+    if lam.min() < MIN_EIG:
+        C = U @ np.diag(np.maximum(lam, MIN_EIG)) @ U.T
+        d = np.sqrt(np.diag(C))
+        C = C / d[:, None] / d[None, :]
+    return {"matrix": C, "amp": amp}
 
 
 def pair_table(cases: list[tuple[np.ndarray, np.ndarray, np.ndarray]], n_vars: int) -> dict[int, list[dict]]:
@@ -236,15 +218,13 @@ def main(argv=None) -> int:
     if args.cross:
         xt = cross_pair_table(per_case, V)
         cross = fit_cross(xt, V, args.min_pairs)
-        s_c, l_c = cross["scale"], cross["ell"]
-        print(f"변수 간 상관: s = {s_c:.3f}, ℓ_c = {l_c:.2f}h (짝 {sum(1 for k in xt):,}개 변수 쌍)")
+        R = cross["matrix"]
+        print(f"변수 간 상관(같은 시각 Δt ≤ 0.5h, 짝 {args.min_pairs}개 이상인 {len(cross['amp'])}개 변수 쌍), "
+              f"R의 최소 고유값 {np.linalg.eigvalsh(R).min():.3f}")
         strong = sorted(cross["amp"].items(), key=lambda kv: -abs(kv[1]))[:10]
         for (v, w), a in strong:
             curve = ", ".join(f"{r['dt']:.1f}h: {r['corr']:.2f}" for r in xt[(v, w)])
-            print(f"  {fs.out_vars[v]}–{fs.out_vars[w]}: c = {a:+.2f}  ({curve})")
-        if s_c > 0:  # 같은 변수 곡선에서 변수 간 성분을 뺀다: corr_v = (1 − s)·K_v + s·exp(−Δt/ℓ_c)
-            table = {v: [dict(r, corr=(r["corr"] - s_c * np.exp(-r["dt"] / l_c)) / (1 - s_c)) for r in rows]
-                     for v, rows in table.items()}
+            print(f"  {fs.out_vars[v]}–{fs.out_vars[w]}: 같은 시각 {a:+.2f} → R {R[v, w]:+.2f}  ({curve})")
     out_vars = {}
     print(f"상관 base noise 모수({args.run} 평균 head 잔차, 학습 분할 사례 {len(per_case):,}개)")
     print(f"{'변수':<14}{'짝':>9}{'η':>7}{'ρ':>7}{'ℓ(h)':>8}{'rmse':>8}  Δt별 상관(구간 평균 Δt: corr)")
@@ -262,8 +242,7 @@ def main(argv=None) -> int:
     path = Path(args.out) if args.out else run / "fm_noise.json"
     payload = {"source_run": args.run, "cases": len(per_case), "dt_edges_h": DT_EDGES.tolist(), "vars": out_vars}
     if cross is not None:
-        payload["cross"] = {"vars": list(fs.out_vars), "scale": cross["scale"], "ell": cross["ell"],
-                            "matrix": np.round(cross["matrix"], 6).tolist(),
+        payload["cross"] = {"vars": list(fs.out_vars), "matrix": np.round(cross["matrix"], 6).tolist(),
                             "amp": {f"{fs.out_vars[v]}-{fs.out_vars[w]}": round(a, 4) for (v, w), a in cross["amp"].items()}}
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8")
     print(f"저장: {path}")

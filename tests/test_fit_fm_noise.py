@@ -49,11 +49,18 @@ def test_recovers_cross_correlation():
     same_time = tab[(0, 1)][0]
     assert abs(same_time["corr"] + 0.5) < 0.05
     fit = fit_cross(tab, 2, min_pairs=100)
-    assert fit["scale"] > 0 and fit["ell"] < 1.0
-    assert abs(fit["scale"] * fit["matrix"][0, 1] + 0.5) < 0.08
+    assert abs(fit["matrix"][0, 1] + 0.5) < 0.05
     assert np.allclose(np.diag(fit["matrix"]), 1) and np.linalg.eigvalsh(fit["matrix"]).min() > 0
 
 
 def test_two_param_fit_has_no_nugget():
     fit = fit_curve(pair_table(_gp_cases(0.2, 6.0, nugget=0.35, seed=1), 2)[0], min_pairs=100, nugget=False)
     assert fit["nugget"] == 0.0
+
+
+def test_cross_matrix_is_repaired_to_positive_definite():
+    """같은 시각 상관이 서로 모순되면(양의 정부호가 아니면) 대각 1인 양의 정부호로 고친다."""
+    rows = lambda c: [{"dt": 0.0, "corr": c, "n": 1000}]  # noqa: E731
+    tab = {(0, 1): rows(0.9), (0, 2): rows(0.9), (1, 2): rows(-0.9)}
+    R = fit_cross(tab, 3, min_pairs=100)["matrix"]
+    assert np.allclose(np.diag(R), 1) and np.linalg.eigvalsh(R).min() > 0
