@@ -160,21 +160,23 @@ $$
 
 Flow Matching(FM; Lipman et al., 2023)도 noise를 데이터로 옮기는 생성 모델이지만, 변환 $f$를 직접 정의하지 않는다. 대신 FM은 noise에서 데이터로 흘러가는 velocity field를 학습하고, 생성할 때 그 흐름을 따라간다.
 
-FM의 학습 방식은 다음과 같다. FM은 noise $z \sim p_Z$와 answer $y$를 직선 $y_\tau = (1-\tau)z + \tau y$로 잇고, 이 직선 위의 한 점 $y_\tau$에서 신경망 $v_\theta$가 직선의 속도 $u = y - z$를 맞히게 한다. $v_\theta$는 ProFITi와 같은 조건 embedding $x$를 입력으로 받는다. 손실 함수는 다음의 regression loss(conditional flow matching, CFM loss)이다.
+이 절의 기호는 Lipman et al.(2024, *Flow Matching Guide and Code*)을 따르고, 부록 C의 코드 주석도 같은 기호와 그 책의 식 번호를 쓴다. 이 절에서 "식 2.9"처럼 점이 있는 식 번호와 정리·명제·§ 번호는 그 책의 것이고, "식 3"은 이 보고서의 것이다. 원천(source) 분포에서 뽑은 noise를 $X_0 \sim p$, 목표(target)인 answer를 $X_1 = y \sim q$, 둘을 잇는 경로 위의 점을 $X_\tau$, 학습하는 velocity field를 $u^\theta_\tau$로 쓴다. A.3의 NF에서 $z$는 잠재 변수였지만, FM에서는 원천 쪽 끝점이므로 $X_0$로 구분한다. 흐름의 시각은 임상 시각 $t$와 겹치지 않도록 책의 $t$ 대신 $\tau \in [0, 1]$로 쓴다. 조건은 ProFITi와 같은 query별 조건 embedding $x = (x_1, \dots, x_K)$이다(코드의 `h`).
+
+FM의 학습 방식은 다음과 같다. FM은 $X_0$와 $X_1$을 직선 $X_\tau = \tau X_1 + (1-\tau) X_0$로 잇고(같은 책 식 2.3·4.48), 이 직선 위의 한 점 $X_\tau$에서 신경망 $u^\theta_\tau(\cdot \mid x)$가 직선의 속도 $X_1 - X_0$(식 4.33)를 맞히게 한다. 손실 함수는 다음의 regression loss(conditional flow matching, CFM loss)이다(식 2.9, 조건부 형태는 식 4.86).
 
 $$
-\ell_{\text{CFM}}(\theta) := \mathbb{E}_{\tau\sim U[0,1],\ z\sim p_Z,\ (x, y)\sim p}\ \sum_{k=1}^{K}\big(v_\theta(y_\tau, \tau; x)_k - u_k\big)^2 .
+\mathcal{L}_{\text{CFM}}(\theta) := \mathbb{E}_{\tau\sim U[0,1],\ X_0\sim p,\ (x, X_1)\sim q}\ \sum_{k=1}^{K}\Big(u^\theta_\tau(X_\tau \mid x)_k - \big(X_{1,k} - X_{0,k}\big)\Big)^2 .
 $$
 
-생성할 때 모델은 $z$에서 출발해 미분방정식 $dy/d\tau = v_\theta(y, \tau; x)$를 $\tau = 0$부터 1까지 midpoint method(16단계)로 numerical integration한다.
+이 loss의 gradient는 계산할 수 없는 주변 velocity $u_\tau(X_\tau) = \mathbb{E}[X_1 - X_0 \mid X_\tau]$에 대한 regression loss의 gradient와 같다(정리 4, 식 4.34). 실제로는 사례마다 $\tau$와 $X_0$를 하나씩 뽑아 이 기댓값을 Monte Carlo로 추정한다. 생성할 때 모델은 $X_0$에서 출발해 흐름 ODE $d\psi_\tau/d\tau = u^\theta_\tau(\psi_\tau \mid x)$, $\psi_0 = X_0$(식 3.19)를 $\tau = 0$부터 1까지 midpoint method(16단계, §3.4.2)로 numerical integration해 $X_1 = \psi_1(X_0)$를 얻는다.
 
-FM은 신경망이 invertible할 필요가 없어 구조를 자유롭게 고를 수 있다. 그 대신 FM은 식 3과 같은 exact likelihood를 계산해 최적화하지 않는다. 같은 $(x, y_\tau, \tau)$에서도 데이터마다 정답 속도가 다르므로, CFM loss는 아무리 학습해도 0이 되지 않고 데이터에 내재된 noise의 분산만큼 남는다. 그래서 생성 분포의 중심이 조금 어긋나는 systematic bias는 loss 전체에서 차지하는 비중이 작고, velocity field의 구조가 중심을 옮기는 정보(예: 측정 패턴)를 쓸 수 있으면 그 치우침이 잘 바로잡히지 않는다. VentFlow FM generator의 세 구성 요소와 그 이유는 다음 표와 같고, 각각의 이론적 근거는 A.4.1–A.4.3에서 설명한다.
+FM은 신경망이 invertible할 필요가 없어 구조를 자유롭게 고를 수 있다. 그 대신 이 실험의 FM은 식 3과 같은 exact likelihood를 계산해 최적화하지 않는다. 흐름 모델도 instantaneous change of variables(같은 책 식 3.31)로 likelihood를 계산할 수는 있지만, ODE를 거꾸로 적분하고 trace를 추정해야 해서(식 3.32–3.35) 학습과 epoch 선택에는 CFM loss를 썼다. 같은 $(x, X_\tau, \tau)$에서도 데이터마다 정답 속도가 다르므로, CFM loss는 아무리 학습해도 0이 되지 않고 데이터에 내재된 noise의 분산만큼 남는다. 그래서 생성 분포의 중심이 조금 어긋나는 systematic bias는 loss 전체에서 차지하는 비중이 작고, velocity field의 구조가 중심을 옮기는 정보(예: 측정 패턴)를 쓸 수 있으면 그 치우침이 잘 바로잡히지 않는다. 본 FM generator에서 성능 향상을 위해 변경한 세 요소와 그 이유는 다음 표와 같고, 각각의 이론적 근거는 A.4.1–A.4.3에서 설명한다.
 
-| 구성 요소 | 내용 | 이유 |
+| 변경한 요소 | 내용 | 이유 |
 |---|---|---|
-| Query별 중심과 잔차 mixing | Velocity를 query별 pointwise 네트워크(분포의 중심)와, 잔차 $y_{\tau,j} - \tau\, m(h_j)$에 적용하는 유계 선형 mixing(query 사이 상관)의 합으로 둔다. $m$은 $h_j$만 보는 평균 head | Query끼리 직접 참조하면 측정 패턴이 분포의 중심을 옮긴다. 측정 패턴을 mixing 계수에만 넣고 평균이 0인 잔차에 곱하면 중심은 옮기지 못한다 |
-| 마지막 관측값 중심 | $z \sim \mathcal{N}(\mu, \Sigma)$, $\mu$는 각 query 변수의 마지막 관측값 | 운반 거리를 줄여 가까운 시점의 오차를 줄인다 |
-| GP base noise | 변수 $w$마다 시간 커널 $K_w(\Delta t) = \rho_w + (1-\rho_w)\exp(-\lvert \Delta t\rvert/\ell_w)$의 독립 GP를 두고, 같은 시각의 변수 간 상관 행렬 $R$의 대칭 제곱근 $M = R^{1/2}$로 섞는다(linear model of coregionalization): $\mathrm{Cov}(z_k, z_j) = \sum_w M_{v_k w} M_{v_j w} K_w(t_k - t_j)$ | 독립 noise에서는 생성 경로가 시간마다 따로 흔들려 몇 시간에 걸친 일관된 변화(급변)가 드물고, 두 변수가 함께 기준을 넘어야 하는 event도 드물다. 같은 시각의 변수 간 상관은 정확히 $R$이고, 대각이 1이라 query별 분포는 그대로다 |
+| Query별 중심과 잔차 mixing | Velocity를 query별 pointwise 네트워크(분포의 중심)와, 잔차 $X_{\tau,j} - \tau\, m(x_j)$에 적용하는 유계 선형 mixing(query 사이 상관)의 합으로 둔다. $m$은 $x_j$만 보는 평균 head | Query끼리 직접 참조하면 측정 패턴이 분포의 중심을 옮긴다. 측정 패턴을 mixing 계수에만 넣고 평균이 0인 잔차에 곱하면 중심은 옮기지 못한다 |
+| 마지막 관측값 중심 | $X_0 \sim \mathcal{N}(\mu, \Sigma)$, $\mu$는 각 query 변수의 마지막 관측값 | 운반 거리를 줄여 가까운 시점의 오차를 줄인다 |
+| GP base noise | 변수 $w$마다 시간 커널 $K_w(\Delta t) = \rho_w + (1-\rho_w)\exp(-\lvert \Delta t\rvert/\ell_w)$의 독립 GP를 두고, 같은 시각의 변수 간 상관 행렬 $R$의 대칭 제곱근 $M = R^{1/2}$로 섞는다(linear model of coregionalization): $\mathrm{Cov}(X_{0,k}, X_{0,j}) = \sum_w M_{v_k w} M_{v_j w} K_w(t_k - t_j)$ | 독립 noise에서는 생성 경로가 시간마다 따로 흔들려 몇 시간에 걸친 일관된 변화(급변)가 드물고, 두 변수가 함께 기준을 넘어야 하는 event도 드물다. 같은 시각의 변수 간 상관은 정확히 $R$이고, 대각이 1이라 query별 분포는 그대로다 |
 
 GP의 모수는 CFM loss가 정해 주지 않으므로 학습 전에 정해 고정했다. 평균 head로 계산한 train split의 조건부 잔차에서, 같은 변수 query 짝의 상관을 시간 차이 구간별로 모아 $\rho_w$(24시간 내내 함께 움직이는 성분의 비율)와 $\ell_w$(단기 변동의 기억 길이)를 짝 수 가중 최소제곱으로 맞췄다(예: HR $\rho = 0.23$, $\ell = 3.0$시간; temperature $\rho = 0.21$, $\ell = 5.0$시간). $R$은 같은 사례에서 0.5시간 안에 잰 서로 다른 변수 짝의 잔차 상관으로 정했다. 강한 짝은 pH–PaCO₂ −0.64, RASS–GCS motor +0.37, HR–temperature +0.29, pH–lactate −0.27, SpO₂–PaO₂ +0.27이었다. 변수 간 상관은 시간이 지나면 각 변수의 시간 커널을 따라 줄어든다(실제 pH–PaCO₂ 잔차 상관: 0시간 −0.64, 4.6시간 −0.30).
 
@@ -185,33 +187,35 @@ Query끼리 attention하는 velocity field에서는 query $k$의 속도가 다�
 수정한 velocity field는 다음과 같다.
 
 $$
-v_\theta(y_\tau, \tau; x)_k = g_\theta(y_{\tau,k}, \tau, x_k) + c_\theta(x_k, \tau)\sum_{j \ne k} \alpha_{kj}(x, \tau)\,\big(y_{\tau,j} - \tau\, m_\theta(x_j)\big).
+u^\theta_\tau(X_\tau \mid x)_k = g_\theta(X_{\tau,k}, \tau, x_k) + c_\theta(x_k, \tau)\sum_{j \ne k} \alpha_{kj}(x, \tau)\,\big(X_{\tau,j} - \tau\, m_\theta(x_j)\big).
 $$
 
-$g_\theta$는 query $k$ 자신의 값과 조건만 보는 pointwise 네트워크이고, $m_\theta(x_j)$는 $x_j$만 보고 $y_j$의 조건부 평균을 regression으로 배우는 평균 head다. 직선 경로에서 $\mathbb{E}[y_{\tau,j} \mid x] = \tau\,\mathbb{E}[y_j \mid x_j]$이므로(base noise의 평균이 0일 때), $m_\theta$가 조건부 평균을 맞히면 mixing 항이 곱해지는 잔차의 평균은 0이다. 측정 패턴은 mixing 계수 $\alpha_{kj}$에만 들어가므로 상관의 세기는 바꿀 수 있어도 분포의 중심은 옮기지 못한다. Mixing은 SITA처럼 $\sum_j \lvert\alpha_{kj}\rvert < 1$로 묶은 선형 결합이다. 목표 분포가 Gaussian이면 최적 velocity는 $y_\tau$에 대해 선형이므로, 선형 mixing으로도 원리상 상관을 표현할 수 있다.
+$g_\theta$는 query $k$ 자신의 값과 조건만 보는 pointwise 네트워크이고, $m_\theta(x_j)$는 $x_j$만 보고 조건부 평균 $\mathbb{E}[X_{1,j} \mid x_j]$를 regression으로 배우는 평균 head다(조건부 기댓값의 학습, Lipman et al., 2024, 명제 1 식 4.25–4.26). 직선 경로에서 $\mathbb{E}[X_{\tau,j} \mid x] = \tau\,\mathbb{E}[X_{1,j} \mid x_j]$이므로($\mathbb{E}[X_0] = 0$일 때), $m_\theta$가 조건부 평균을 맞히면 mixing 항이 곱해지는 잔차의 평균은 0이다. 측정 패턴은 mixing 계수 $\alpha_{kj}$에만 들어가므로 상관의 세기는 바꿀 수 있어도 분포의 중심은 옮기지 못한다. Mixing은 SITA처럼 $\sum_j \lvert\alpha_{kj}\rvert < 1$로 묶은 선형 결합이다. 직선 경로의 주변 velocity는 $u_\tau(x) = (\mathbb{E}[X_1 \mid X_\tau = x] - x)/(1-\tau)$이고(식 4.56에 $\alpha_\tau = \tau$, $\sigma_\tau = 1-\tau$를 대입), 목표 분포가 Gaussian이면 $\mathbb{E}[X_1 \mid X_\tau = x]$가 $x$에 대해 affine이므로 최적 velocity도 $X_\tau$에 대해 affine이다. 그래서 선형 mixing으로도 원리상 상관을 표현할 수 있다.
 
 #### A.4.2 마지막 관측값을 중심으로 한 base noise
 
-Base noise를 $z \sim \mathcal{N}(\mu(x), \Sigma)$로 두고 $\mu$를 각 query 변수의 마지막 관측값으로 정하면, FM은 $y - \mu$를 학습하고 생성 뒤 $\mu$를 더하는 것과 같다. $\mu$는 이력에서만 정해지므로 조건의 일부로 볼 수 있고, 운반 거리가 짧아져 가까운 시점의 오차가 준다. Classifier-free guidance의 무조건 쪽에도 같은 $\mu$를 쓴다.
+원천을 $X_0 \sim \mathcal{N}(\mu(x), \Sigma)$로 두고 $\mu$를 각 query 변수의 마지막 관측값으로 정하면, FM은 $X_1 - \mu$를 학습하고 생성 뒤 $\mu$를 더하는 것과 같다. $Z \sim \mathcal{N}(0, \Sigma)$라 하면 경로는 $\tau(X_1 - \mu) + (1-\tau)Z + \mu = \tau X_1 + (1-\tau)(\mu + Z)$이고, 목표 velocity도 $(X_1 - \mu) - Z = X_1 - (\mu + Z)$로 같기 때문이다. $\mu$는 이력에서만 정해지므로 조건의 일부로 볼 수 있고, 조건이 주어졌을 때 $X_0$는 여전히 $X_1$과 독립이다. 원천의 중심 0에서 실제 값까지 옮겨야 할 거리가 멀면 바로 다음 시각의 예측이 특히 약했는데, 출발점을 마지막 관측값으로 옮기면 모델은 절대값 대신 마지막 값에서의 변화만 배우면 되어 운반 거리가 짧아지고 가까운 시점의 오차가 준다. Classifier-free guidance의 무조건 쪽에도 같은 $\mu$를 쓴다.
 
 #### A.4.3 Gaussian process base noise
 
-CFM의 학습 목적은 base 분포 $p_Z$가 표준 Gaussian이 아니어도 성립한다. 필요한 조건은 학습과 생성에서 같은 $p_Z$를 쓰고, $z$가 조건 $x$가 주어졌을 때 $y$와 독립이라는 것뿐이다. 그러면 $v_\theta$가 CFM loss를 최소화할 때 $z \sim p_Z(\cdot \mid x)$에서 출발한 흐름의 끝은 $p(y \mid x)$를 따른다. 이 실험은 같은 변수 $v$의 query끼리 공분산이
+Lipman et al.(2024)의 기본 원천은 query마다 독립인 $X_0 \sim \mathcal{N}(0, I)$(식 2.9)이다. 그런데 이 원천에서는 "1시간 전 값과 지금 값이 비슷하다" 같은 시간 상관을 velocity field가 처음부터 만들어야 하고, A.4.1의 mixing만으로는 부족해 생성 경로가 실제보다 시간마다 따로 흔들렸다. 그래서 원천 자체에 같은 변수의 시간 상관을 넣었다.
+
+CFM의 학습 목적은 원천 분포 $p$가 표준 Gaussian이 아니어도 성립한다. 필요한 조건은 학습과 생성에서 같은 $p$를 쓰고, $X_0$가 조건 $x$가 주어졌을 때 $X_1$과 독립(독립 coupling $\pi_{0,1} = p \otimes q$, 식 4.3)이라는 것, 그리고 $p$가 어디서나 양인 매끄러운 밀도라는 것이다(정리 6의 조건). 그러면 $u^\theta_\tau$가 CFM loss를 최소화할 때 $X_0 \sim p(\cdot \mid x)$에서 출발한 흐름의 끝은 $q(X_1 \mid x)$를 따른다. 이 실험은 같은 변수 $v$의 query끼리 공분산이
 
 $$
-\mathrm{Cov}(z_k, z_j) = \rho_v + (1 - \rho_v)\exp\!\big(-\lvert t_k - t_j\rvert/\ell_v\big)
+\mathrm{Cov}(X_{0,k}, X_{0,j}) = \rho_v + (1 - \rho_v)\exp\!\big(-\lvert t_k - t_j\rvert/\ell_v\big)
 $$
 
-인 Gaussian process를 쓰고, 다른 변수끼리는 0, 대각은 1로 두었다. 상수 kernel과 지수 kernel의 합이라 양의 준정부호이고, 대각이 1이라 query 하나만 보면 표준 Gaussian과 같다. 이 공분산은 query의 시각과 변수로만 정해지고 $y$를 보지 않으므로 위의 독립 조건을 지킨다. 이 점이 batch 안에서 $y$를 보고 noise를 다시 짝짓는 minibatch optimal transport coupling과 다르다. 조건이 사례마다 다른 이 문제에서 그런 coupling은 조건부 noise 분포를 $\mathcal{N}(0, I)$에서 벗어나게 해 학습과 생성이 어긋난다.
+인 Gaussian process를 쓰고, 다른 변수끼리는 0, 대각은 1로 두었다. 상수 kernel과 지수 kernel의 합이라 양의 준정부호이고, 대각이 1이라 query 하나만 보면 표준 Gaussian과 같다. 이 공분산은 query의 시각과 변수로만 정해지고 $X_1$을 보지 않으므로 위의 독립 조건을 지킨다. 이 점이 batch 안에서 $X_1$을 보고 noise를 다시 짝짓는 minibatch optimal transport coupling(같은 책 §4.9.2)과 다르다. 조건이 사례마다 다른 이 문제에서 그런 coupling은 조건부 noise 분포를 $\mathcal{N}(0, I)$에서 벗어나게 해 학습과 생성이 어긋난다.
 
 Gaussian process는 marginalization에 대해 일관된다. Query 집합에 query를 더해도 기존 query들의 결합 분포는 그대로다. 따라서 질의가 수십 개인 실제 측정 시각에서 학습하고 수백 개인 grid에서 생성해도, 같은 두 query의 noise 상관은 같다. 반면 query 사이 상관을 velocity의 mixing만으로 만들면, 정규화된 mixing 계수가 query 수에 따라 달라져 이런 일관성이 보장되지 않는다.
 
-Noise에 상관이 있으면 pointwise 네트워크 $g_\theta$만으로도 그 상관이 출력으로 대부분 전달된다. 그래서 상관을 mixing이 처음부터 만들 필요가 없고, mixing은 나머지만 보정한다. 부록 B.2.1에서 같은 변수의 1시간 lag 상관이 실제와 맞은 것은 이 때문이다. $\rho_v$와 $\ell_v$는 CFM loss가 정해 주지 못하므로(loss는 base 분포의 모수를 식별하지 않는다), 학습 전에 조건부 잔차의 상관에서 추정해 고정했다. 다만 생성 경로의 상관은 noise의 상관보다 작게 나오는 경향이 있어, 잔차 상관에 정확히 맞춘 모수가 생성 결과의 상관을 맞춰 주지는 않는다.
+Noise에 상관이 있으면 pointwise 네트워크 $g_\theta$만으로도 그 상관이 출력으로 대부분 전달된다. 그래서 상관을 mixing이 처음부터 만들 필요가 없고, mixing은 나머지만 보정한다. 부록 B.2.1에서 같은 변수의 1시간 lag 상관이 실제와 맞은 것은 이 때문이다. $\rho_v$와 $\ell_v$는 CFM loss가 정해 주지 못하므로(loss는 base 분포의 모수를 식별하지 않는다), 학습 전에 조건부 잔차의 상관에서 추정해 고정했다. 다만 생성 경로의 상관은 noise의 상관보다 작게 나오는 경향이 있어, 잔차 상관에 정확히 맞춘 모수가 생성 결과의 상관을 맞춰 주지는 않는다. 바로 옆 시각끼리의 측정 잡음 몫(nugget)을 더해 잔차 곡선을 더 정확히 맞춘 모수도 시험했지만, 생성 경로의 상관이 오히려 실제보다 약해져 최종 모델에서는 쓰지 않았다.
 
-변수 사이의 상관은 linear model of coregionalization(Álvarez et al., 2012)으로 넣는다. 변수 $w$마다 시간 커널 $K_w$를 갖는 서로 독립인 GP $\varepsilon_w$를 두고, 같은 시각의 변수 간 상관 행렬 $R$(대각 1, 양의 준정부호)의 대칭 제곱근 $M = R^{1/2}$로 섞어 $z_k = \sum_w M_{v_k w}\,\varepsilon_w(t_k)$로 둔다. 그러면
+같은 변수의 시간 상관만 넣으면 함께 움직여야 할 변수들이 따로 놀았다(예: pH가 내려갈 때 PaCO₂가 오르지 않음). 그래서 변수 사이의 상관을 linear model of coregionalization(Álvarez et al., 2012)으로 넣었다. 같은 변수 GP와 변수 간 상관 행렬을 단순히 가중합하면 변수 간 성분이 같은 변수 상관까지 덮어 버려서, 변수마다 자기 시간 커널을 가진 noise를 먼저 만든 뒤 섞는 방식을 택했다. 변수 $w$마다 시간 커널 $K_w$를 갖는 서로 독립인 GP $\varepsilon_w$를 두고, 같은 시각의 변수 간 상관 행렬 $R$(대각 1, 양의 준정부호)의 대칭 제곱근 $M = R^{1/2}$로 섞어 $X_{0,k} = \sum_w M_{v_k w}\,\varepsilon_w(t_k)$로 둔다. 그러면
 
 $$
-\mathrm{Cov}(z_k, z_j) = \sum_w M_{v_k w} M_{v_j w}\, K_w(t_k - t_j)
+\mathrm{Cov}(X_{0,k}, X_{0,j}) = \sum_w M_{v_k w} M_{v_j w}\, K_w(t_k - t_j)
 $$
 
 이다. $MM^\top = R$이므로 같은 시각의 변수 간 상관은 정확히 $R$이고, $M$의 행 노름이 1이라 대각은 1이다. 양의 준정부호 행렬 $m_w m_w^\top$과 $K_w$의 Schur 곱을 더한 것이라 공분산으로 유효하며, 각 $\varepsilon_w$가 GP이므로 주변화 일관성도 그대로다. $M$이 단위 행렬에 가까우면 같은 변수 안의 상관은 대체로 자기 커널 $K_v$를 따르고, 변수 간 상관은 시간이 지나면 섞인 커널들을 따라 줄어든다. $R = I$이면 변수 간 상관이 없는 위의 GP와 같다.
@@ -242,7 +246,7 @@ $$
 
 이 관계는 classifier guidance의 성격도 드러낸다. 경과 $Y$가 주어지면 첫 시각 state가 정해지므로 결정 $a$도 이미 확정된다. 따라서 이론적으로 올바른 classifier는 indicator function $\mathbf{1}[S_1 \in \mathcal{S}_a]$ 그 자체다. 결국 classifier guidance는 state-constrained conditioning과 같은 분포를 겨냥하며, 별도로 학습한 classifier는 근사 오차만 더할 뿐이다.
 
-**Classifier-free guidance(CFG; Ho & Salimans, 2022).** CFG는 학습할 때 확률 0.1로 조건 $c$(결정 $a$와, 생성된 state·treatment 경로)를 가려, 조건이 있는 모델과 없는 모델을 하나의 신경망으로 함께 학습한다. 생성할 때 CFG는 A.4의 FM이 학습하는 velocity field에서 조건부 velocity $v_c$와 조건 없는 velocity $v_\varnothing$를 $v_\varnothing + w\,(v_c - v_\varnothing)$으로 섞어 적분한다. 이 결합은 대략 다음 분포에서 표본을 뽑는 것에 해당한다.
+**Classifier-free guidance(CFG; Ho & Salimans, 2022).** CFG는 학습할 때 확률 0.1로 조건 $c$(결정 $a$와, 생성된 state·treatment 경로)를 가려, 조건이 있는 모델과 없는 모델을 하나의 신경망으로 함께 학습한다. 생성할 때 CFG는 A.4의 FM이 학습하는 velocity field에서 조건부 velocity $u^\theta_\tau(\cdot \mid c)$와 조건 없는 velocity $u^\theta_\tau(\cdot \mid \varnothing)$를 $(1-w)\,u^\theta_\tau(\cdot \mid \varnothing) + w\,u^\theta_\tau(\cdot \mid c)$로 섞어 적분한다(Lipman et al., 2024, 식 4.93). 이 결합은 대략 다음 분포에서 표본을 뽑는 것에 해당한다.
 
 $$
 p(Y \mid H, c)^w\, p(Y \mid H)^{1-w} = p(Y \mid H, c)\left[\frac{p(c \mid H, Y)}{p(c \mid H)}\right]^{w-1}
@@ -521,7 +525,7 @@ Validation split의 extubation 사례가 302건으로 적고, 각 실험 비교�
 
 ## 부록 C. 핵심 코드 (각주 포함)
 
-전체 코드는 https://github.com/seainthebottle/generative_proj 에 있다. 이 부록은 그중 핵심 코드를 별도 문서(appendix_code.md)로 첨부한다. 핵심 소스를 그대로 옮기고 묶음마다 본문과 연결되는 각주를 달았다. 수록 항목은 C.1 element-wise conditional affine, C.2 SITA와 row diagonal dominance, C.3 Shiesh, C.4 conditional triangular flow, C.5 log-likelihood의 분해와 flow density(식 3), C.6 generative order(state → treatment → 임상 변수, 부록 B.4), C.7 첫 state 제약, C.8 treatment 지정, C.9 conditional Flow Matching과 classifier-free guidance, C.10 classifier guidance, C.11 state-constrained conditioning, C.12 grid 생성과 실제 ABG 시각 판정, C.13 treatment를 지정한 생성, C.14 FM의 query별 중심과 잔차 mixing, C.15 GP base noise(변수 간 상관 포함), C.16 GP base noise 모수의 맞춤이다.
+전체 코드는 https://github.com/seainthebottle/generative_proj 에 있다. 이 부록은 그중 핵심 코드를 별도 문서(appendix_code.md)로 첨부한다. 핵심 소스를 그대로 옮기고, 주요 구성 요소별로 묶어 묶음과 항목마다 본문과 연결되는 각주를 달았다. 구성은 C.1 전체 모델 구성(log-likelihood의 분해, state → treatment → 임상 변수의 generative order), C.2 conditional normalizing flow(element-wise conditional affine, SITA와 row diagonal dominance, Shiesh, conditional triangular flow, exact density 식 3), C.3 conditional Flow Matching(CFM loss, 흐름 ODE 적분과 classifier-free guidance, query별 중심과 잔차 mixing, Gaussian process 원천 분포), C.4 결정 conditioning과 g-computation(첫 state 제약, state-constrained conditioning, treatment를 지정한 생성)이다.
 
 ## 부록 D. 참고문헌
 
@@ -536,6 +540,7 @@ Validation split의 extubation 사례가 302건으로 적고, 각 실험 비교�
 - Johnson, A., Bulgarelli, L., Pollard, T., Gow, B., Moody, B., Horng, S., Celi, L. A., & Mark, R. (2024). MIMIC-IV (version 3.1). PhysioNet.
 - Keil, A. P., Edwards, J. K., Richardson, D. B., Naimi, A. I., & Cole, S. R. (2014). The parametric g-formula for time-to-event data: intuition and a worked example. *Epidemiology*, 25(6), 889–897. https://pmc.ncbi.nlm.nih.gov/articles/PMC4310506/
 - Lipman, Y., Chen, R. T. Q., Ben-Hamu, H., Nickel, M., & Le, M. (2023). Flow Matching for Generative Modeling. *ICLR 2023*. arXiv:2210.02747.
+- Lipman, Y., Havasi, M., Holderrieth, P., Shaul, N., Le, M., Karrer, B., Chen, R. T. Q., Lopez-Paz, D., Ben-Hamu, H., & Gat, I. (2024). Flow Matching Guide and Code. arXiv:2412.06264.
 - Papamakarios, G., Nalisnick, E., Rezende, D. J., Mohamed, S., & Lakshminarayanan, B. (2021). Normalizing flows for probabilistic modeling and inference. *Journal of Machine Learning Research*, 22(57), 1–64.
 - Rasmussen, C. E., & Williams, C. K. I. (2006). *Gaussian Processes for Machine Learning*. MIT Press.
 - Robins, J. (1986). A new approach to causal inference in mortality studies with a sustained exposure period—application to control of the healthy worker survivor effect. *Mathematical Modelling*, 7(9–12), 1393–1512. https://doi.org/10.1016/0270-0255(86)90088-6
