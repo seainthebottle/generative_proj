@@ -72,13 +72,13 @@ Intensive care unit(ICU)에서 invasive mechanical ventilation을 언제 끝낼�
 
 ### A.2 전체 모델 구성
 
-모델은 invasive mechanical ventilation을 받는 ICU 환자의 decision 시점 $t_0$ 이전 48시간 이력을 받아 이후 24시간의 경과를 생성하며, 같은 이력에 유지와 extubation 두 결정을 각각 넣어 두 시나리오를 만든다. A.1의 $Y$를 이루는 세 요소는 성격이 서로 다르다. $S$와 $T$는 매시간 하나의 범주를 갖는 이산 변수인 반면, $Y_{\text{cont}}$는 변수마다 측정 시각과 빈도가 다른 불규칙한 연속값이다. 그래서 $Y$의 분포를 세 개의 조건부 분포로 나누고 각각을 다른 생성기로 학습했다.
+모델은 invasive mechanical ventilation을 받는 ICU 환자의 decision 시점 $t_0$ 이전 48시간 이력을 받아 이후 24시간의 경과를 생성하며, 같은 이력에 유지와 extubation 두 결정을 각각 넣어 두 시나리오를 만든다. A.1의 $Y$를 이루는 세 요소는 성격이 서로 다르다. $S$와 $T$는 매시간 하나의 범주를 갖는 이산 변수인 반면, $Y_{\text{cont}}$는 변수마다 측정 시각과 빈도가 다른 불규칙한 연속값이다. 그래서 $Y$의 분포를 세 개의 조건부 분포로 나누고 각각을 다른 generator로 학습했다.
 
 $$p(Y \mid H, a) = p(S \mid H, a)\,p(T \mid S, H, a)\,p(Y_{\text{cont}} \mid S, T, H, a)$$
 
 첫째 항과 둘째 항은 각각 24시간의 respiratory support state 경로와 시간별 treatment를 한 시각씩 차례로 뽑는 autoregressive categorical model이다. 셋째 항은 state와 treatment 경로가 정해진 뒤 24시간의 연속 임상 변수를 함께 생성한다. 따라서 시나리오는 state → treatment → 연속 임상 변수의 순서로 생성되며, B.4에서 다루는 treatment 지정 생성의 한계는 이 순서에서 비롯된다.
 
-셋째 항의 연속 임상 변수 생성기는 두 가지로 구현해 비교했다. 두 모델은 과거 관측과 query를 받아 query마다 조건 embedding을 만드는 조건 encoder, 그리고 앞의 두 항(state·treatment model)을 똑같이 쓰고, 조건 embedding을 받아 연속 임상 변수를 생성하는 마지막 부분만 다르다. 첫째는 ProFITi(Yalavarthi et al., 2025)를 이 자료에 맞게 고친 conditional normalizing flow(NF)로, 목표 1·2의 비교 기준이다(A.3). 둘째는 같은 조건 embedding 위에 이 실험에서 새로 만든 Flow Matching(FM) generator로, 최종 모델이다(A.4). NF는 가역 변환으로 exact likelihood를 계산해 학습하는 반면, FM은 noise를 데이터로 옮기는 속도를 regression loss로 학습하므로 신경망 구조를 자유롭게 고를 수 있다. A.3은 ProFiTi의 조건 encoder와 NF를, A.4는 FM generator를 설명한다.
+셋째 항의 연속 임상 변수 generator는 두 가지로 구현해 비교했다. 두 모델은 과거 관측과 query를 받아 query마다 조건 embedding을 만드는 조건 encoder, 그리고 앞의 두 항(state·treatment model)을 똑같이 쓰고, 조건 embedding을 받아 연속 임상 변수를 생성하는 마지막 부분만 다르다. 첫째는 ProFITi(Yalavarthi et al., 2025)를 이 자료에 맞게 고친 conditional normalizing flow(NF)로, 목표 1·2의 비교 기준이다(A.3). 둘째는 같은 조건 embedding 위에 이 실험에서 새로 만든 Flow Matching(FM) generator로, 최종 모델이다(A.4). NF는 가역 변환으로 exact likelihood를 계산해 학습하는 반면, FM은 noise를 데이터로 옮기는 속도를 regression loss로 학습하므로 신경망 구조를 자유롭게 고를 수 있다. A.3은 ProFiTi의 조건 encoder와 NF를, A.4는 FM generator를 설명한다.
 
 연속 임상 변수를 생성할 시각은 1시간 간격의 grid로 고정했다. 미래의 측정 시각은 그 자체로 정보를 담고 있어서, 예를 들어 FiO₂가 기록되었다는 사실만으로도 환자가 산소 치료 중임을 알 수 있다. 실제 측정 시각을 query로 주면 이런 미래 정보가 모델에 누출(leakage)되므로, 시나리오 생성과 평가를 모두 1시간 grid 위에서 수행했다.
 
@@ -361,7 +361,7 @@ Counterfactual 시나리오는 실제 관측값이 없어 채점할 수 없다. 
 | LOCF | 0.692 | 0.662 | 0.654 | 0.672 (0.665, 0.679) | 0.596 (0.574, 0.618) |
 | 확률적 LOCF | 0.861 | 0.846 | 0.851 | 0.853 (0.845, 0.861) | 0.789 (0.760, 0.815) |
 
-NF와의 비교는 같은 조건 encoder·state model·treatment model에 연속 임상 변수 생성기만 FM과 NF로 달리 한 두 모델을, 같은 test split에서 수행했다.
+NF와의 비교는 같은 조건 encoder·state model·treatment model에 연속 임상 변수 generator만 FM과 NF로 달리 한 두 모델을, 같은 test split에서 수행했다.
 
 | 지표 | FM | NF |
 |---|---|---|
@@ -507,7 +507,7 @@ FM은 같은 변수의 시간 상관과 같은 시각 pH–PaCO₂ 상관을 NF�
 
 Conditional exchangeability도 의심스럽다. Spontaneous breathing trial(SBT) 결과나 의료진의 임상 판단은 extubation 결정과 이후 경과에 모두 영향을 주지만, 기록된 이력 $H$에 충분히 담기지 않는다. 부록 B.4의 rank correlation 0.40–0.45(과거 이력으로 예측한 향후 24시간 임상 변수 변화의 크기와 실제 변화 크기 사이의 값)는 이력만으로 임상 변수 변화를 예측하기가 얼마나 어려운지를 보여 주는 지표다. 이 값만으로는 unmeasured confounding의 크기를 알 수 없다.
 
-**시간별 treatment.** VentFlow의 구현은 24시간 respiratory support state 경로 $S$를 먼저 생성하고, 그 경로에 따라 treatment $T$를 생성한 뒤, $(S, T)$를 조건으로 연속 임상 변수 $Y_{\mathrm{cont}}$를 생성한다. 이 구조에서 특정 $T$를 지정하는 일은, 이미 정해진 $S$ 경로 아래에서 임상 변수 생성기의 입력만 바꾼다.
+**시간별 treatment.** VentFlow의 구현은 24시간 respiratory support state 경로 $S$를 먼저 생성하고, 그 경로에 따라 treatment $T$를 생성한 뒤, $(S, T)$를 조건으로 연속 임상 변수 $Y_{\mathrm{cont}}$를 생성한다. 이 구조에서 특정 $T$를 지정하는 일은, 이미 정해진 $S$ 경로 아래에서 임상 변수 generator의 입력만 바꾼다.
 
 Vasopressor를 예로 들면 이 구조의 문제가 드러난다. 실제 기록에서 의료진은 혈압이 안정된 뒤에 vasopressor를 끊는 경우가 많다. 그러면 모델은 "vasopressor 중단"과 "안정된 생리값" 사이의 관찰상 연관성을 배운다. 부록 B.4.1의 "중단 − 유지" 비교는 이렇게 입력을 바꾼 데 대한 모델의 반응이며, 약을 끊었을 때의 효과가 아니다. 시간별 intervention을 평가하려면 모델이 A.7.1의 순서를 따라야 한다. 즉 treatment 직전의 생리 상태가 그 시점의 treatment 결정에 반영되고, 지정한 treatment가 이후의 생리 상태와 respiratory support state에 영향을 주어야 한다.
 

@@ -575,8 +575,8 @@ python -m ventflow.evaluate --classifier guided_base
 과제 조건(report/기말 프로젝트 안내.pdf): 수업의 생성 추론 이론 활용 검증, A4 3장 이내(가장 중요한 문장 5줄 이내 강조), 부록에 각주 단 코드 text, 참고문헌, AI 활용 전체 기록(RAW)과 AI·인간 기여 분리.
 
 1. **guidance는 최종 모델에 반드시 포함한다.** 최종 형식은 **FM의 classifier-free guidance**(학습 때 전략 조건을 일부 빼고, 생성 때 v_무조건 + w·(v_조건 − v_무조건))다. NF 쪽은 분류기 guidance와 상태 제약 조건화를 비교 대상으로 둔다.
-2. **처치를 이 저장소에서 생성한다.** 대상은 시간별 **진정제 지속 주입 on/off**(propofol·dexmedetomidine·benzodiazepine·ketamine, 마약성 진통제 제외)와 **승압제 on/off**(NE equivalent > 0). 상태 사슬 뒤에 처치 사슬 p(T | S, H, a)를 두고, 연속 생성기는 상태·처치 경로를 함께 조건으로 받는다. t₀ 이전 진정제·승압제는 시간별 이력 토큰으로 넣는다. 처치를 생성하지 않는 모델(같은 입력)과 생리 예측 지표로 비교한다. (TxFlow 별도 저장소 계획은 철회.)
-3. **NF 대 FM 비교는 반드시 한다.** 5.2의 3단계. 같은 이력 인코더·질의 구조·상태 사슬에서 연속 생성기만 ProFITi와 조건부 Flow Matching으로 바꿔 비교한다.
+2. **처치를 이 저장소에서 생성한다.** 대상은 시간별 **진정제 지속 주입 on/off**(propofol·dexmedetomidine·benzodiazepine·ketamine, 마약성 진통제 제외)와 **승압제 on/off**(NE equivalent > 0). 상태 사슬 뒤에 처치 사슬 p(T | S, H, a)를 두고, 연속값 generator는 상태·처치 경로를 함께 조건으로 받는다. t₀ 이전 진정제·승압제는 시간별 이력 토큰으로 넣는다. 처치를 생성하지 않는 모델(같은 입력)과 생리 예측 지표로 비교한다. (TxFlow 별도 저장소 계획은 철회.)
+3. **NF 대 FM 비교는 반드시 한다.** 5.2의 3단계. 같은 이력 인코더·질의 구조·상태 사슬에서 연속값 generator만 ProFITi와 조건부 Flow Matching으로 바꿔 비교한다.
 4. **시각화:** 버전·방식별 결과 비교와 사례별 경과를 볼 수 있게 한다(검토 화면 확장 + 결과 요약 화면).
 5. **보고서와 핵심 코드 정리:** 이론 정리(모델 분해, 전략 조건화와 guidance의 관계, NF·FM), 결과, 부록용 핵심 코드에 각주.
 

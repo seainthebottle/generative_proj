@@ -18,7 +18,7 @@ Conditional affine을 하나 더 둔다(ConditionalTriangularFlow).
 
 padding 질의는 모든 층에서 항등으로 두고, 기저 로그밀도와 log|det|에서 뺀다.
 ForecastModel(models/model.py)에는 ProFITiFlow(맨 아래)가 cfg.generator = "nf"로 등록되어 붙는다
-(models/generator.py의 공통 인터페이스). FM 생성기(models/fm.py)와 같은 골격을 공유한다.
+(models/generator.py의 공통 인터페이스). FM generator(models/fm.py)와 같은 골격을 공유한다.
 """
 
 from __future__ import annotations
@@ -29,7 +29,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from .encoder import ProFITiConfig
+from .config import ModelConfig
 from .generator import ContinuousGenerator, register
 
 # ============================================================================================================
@@ -116,7 +116,7 @@ class SITA(nn.Module):
       학습(Q ≤ 256)보다 훨씬 긴 격자 질의(Q = 336 이상)로 생성해도 표본이 발산하지 않는 이유다.
     - norm = "sqrt"는 이 제약을 넣기 전의 방식으로, 비대각을 행 위치의 제곱근 √i로 나눈다. 행 합이 √i 정도로
       자라 대각 우세가 보장되지 않으므로 긴 질의에서 역변환이 폭주했다(Q ≈ 900에서 표본이 1e16까지 커짐).
-      sita_norm이 없는 예전 체크포인트를 읽을 때만 쓴다(encoder.ProFITiConfig).
+      sita_norm이 없는 예전 체크포인트를 읽을 때만 쓴다(config.ModelConfig).
     """
     def __init__(self, d_model: int, d_attn: int, eps: float = 1e-3, norm: str = "row", rho: float = 0.9):
         super().__init__()
@@ -234,7 +234,7 @@ class ConditionalTriangularFlow(nn.Module):
     - inverse는 층을 거꾸로 따라가며 각 층의 inverse를 적용한다.
     논문 식 15의 블록은 Shiesh(EL(SITA(y)))로 SITA가 먼저지만, 이 구현은 affine을 SITA 앞에 둔다. 블록을 쌓으면
     affine → SITA → Shiesh → affine → … 로 세 층이 번갈아 놓이는 점은 같다."""
-    def __init__(self, cfg: ProFITiConfig):
+    def __init__(self, cfg: ModelConfig):
         super().__init__()
         layers: list[nn.Module] = []
         for _ in range(cfg.n_flow_blocks):
@@ -268,18 +268,18 @@ class ConditionalTriangularFlow(nn.Module):
 
 @register("nf")
 class ProFITiFlow(ConditionalTriangularFlow, ContinuousGenerator):
-    """NF 연속 생성기. ConditionalTriangularFlow에 ContinuousGenerator 인터페이스(FMGenerator와 같음)를 붙인다.
+    """NF 연속값 generator. ConditionalTriangularFlow에 ContinuousGenerator 인터페이스(FMGenerator와 같음)를 붙인다.
     상속이라 매개변수 이름(flow.layers.*)은 예전 체크포인트와 같다. time·var·anchor·generator는 쓰지 않는다.
     - loss: 연속 질의의 정확한 로그 밀도(논문 식 3) [N].
     - decode: 역변환. classifier-free guidance는 decode가 아니라 guidance_log_ratio의 밀도 비로
       재표집해서 한다(guidance/sampler.py의 CFGSampler).
     """
 
-    def __init__(self, cfg: ProFITiConfig):
+    def __init__(self, cfg: ModelConfig):
         if getattr(cfg, "fm_prior", "none") != "none":
-            raise ValueError("fm_prior는 FM 생성기(generator = 'fm')에서만 쓴다.")
+            raise ValueError("fm_prior는 FM generator(generator = 'fm')에서만 쓴다.")
         if getattr(cfg, "fm_noise", "iid") != "iid":
-            raise ValueError("fm_noise = 'gp'는 FM 생성기(generator = 'fm')에서만 쓴다.")
+            raise ValueError("fm_noise = 'gp'는 FM generator(generator = 'fm')에서만 쓴다.")
         super().__init__(cfg)
 
     def log_density(self, y: torch.Tensor, h: torch.Tensor, fmask: torch.Tensor) -> torch.Tensor:

@@ -22,7 +22,8 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from .encoder import ProFITiConfig, TimeEncoding, _safe_padding_mask
+from .config import ModelConfig
+from .encoder import TimeEncoding, _safe_padding_mask
 
 N_HOURS = 24
 N_STATES = 6  # 0..4 support_state, 5 사망
@@ -68,7 +69,7 @@ class CrossBlock(nn.Module):
 
 
 class StatePathModel(nn.Module):
-    def __init__(self, cfg: ProFITiConfig):
+    def __init__(self, cfg: ModelConfig):
         super().__init__()
         d = cfg.d_model
         self.time_enc = TimeEncoding(d, cfg.horizon_hours)
@@ -168,7 +169,7 @@ class PathConditioner(nn.Module):
     """흐름 조건 h에 상태 경로를 넣는다. 질의 시각의 상태 임베딩 + 경로 토큰(24개)에 cross-attention.
     abrupt_film이면 마지막에 급변 점수 FiLM을 더 건다."""
 
-    def __init__(self, cfg: ProFITiConfig):
+    def __init__(self, cfg: ModelConfig):
         super().__init__()
         d = cfg.d_model
         self.cur = nn.Embedding(N_STATES + 1, d)
@@ -228,7 +229,7 @@ class StateDecoder(nn.Module):
     흐름으로 낸 strategy_v2는 0.18–0.38). 이 decoder는 v2의 support_state 질의가 받던 것과 같은 깊이로 이력을 읽는다.
     """
 
-    def __init__(self, cfg: ProFITiConfig):
+    def __init__(self, cfg: ModelConfig):
         super().__init__()
         d = cfg.d_model
         self.time_enc = TimeEncoding(d, cfg.horizon_hours)
@@ -325,7 +326,7 @@ class TreatDecoder(nn.Module):
     사망 뒤와 관측 끝 뒤(상태 −1) 시각은 학습에서 뺀다.
     """
 
-    def __init__(self, cfg: ProFITiConfig):
+    def __init__(self, cfg: ModelConfig):
         super().__init__()
         d = cfg.d_model
         self.time_enc = TimeEncoding(d, cfg.horizon_hours)

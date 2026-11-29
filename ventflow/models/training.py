@@ -19,7 +19,7 @@ import torch
 from torch.utils.data import DataLoader
 
 from .batch import CaseExample, collate_examples
-from .encoder import ProFITiConfig
+from .config import ModelConfig
 from .model import ForecastModel, build_model
 
 
@@ -273,12 +273,20 @@ def _memory_note(device: torch.device) -> str:
     return ""
 
 
+ARCHITECTURE = "forecast_model"  # 체크포인트 표기(ForecastModel, 연속값 generator는 config의 generator)
+LEGACY_ARCHITECTURES = ("profiti",)  # 예전 표기(같은 형식, 읽기만 한다)
+
+
+def is_model_checkpoint(payload: dict) -> bool:
+    return payload.get("architecture") in (ARCHITECTURE, *LEGACY_ARCHITECTURES)
+
+
 def save_checkpoint(path: str | Path, model: ForecastModel, extra: dict | None = None) -> None:
     """가중치(CPU 텐서), 구조 설정, 부가 정보를 저장한다."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
-        "architecture": "profiti",
+        "architecture": ARCHITECTURE,
         "config": model.cfg.to_dict(),
         "state_dict": {k: v.detach().cpu() for k, v in model.state_dict().items()},
         "extra": copy.deepcopy(extra) if extra else {},
@@ -288,9 +296,9 @@ def save_checkpoint(path: str | Path, model: ForecastModel, extra: dict | None =
 
 def load_checkpoint(path: str | Path, device: torch.device | str = "cpu") -> tuple[ForecastModel, dict]:
     payload = torch.load(path, map_location=device, weights_only=False)
-    if payload.get("architecture") != "profiti":
-        raise ValueError(f"예측 모델(architecture = profiti) 체크포인트가 아닙니다: {payload.get('architecture')}")
-    model = build_model(ProFITiConfig.from_dict(payload["config"]))
+    if not is_model_checkpoint(payload):
+        raise ValueError(f"예측 모델 체크포인트가 아닙니다: architecture = {payload.get('architecture')}")
+    model = build_model(ModelConfig.from_dict(payload["config"]))
     model.load_state_dict(payload["state_dict"])
     return model.to(device), payload.get("extra", {})
 

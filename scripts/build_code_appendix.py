@@ -25,7 +25,7 @@ ITEMS = [
      "보고서 부록 A.3.3의 profiti-block. EL → SITA → Shiesh block을 쌓고 끝에 EL을 하나 더 둔다. forward는 데이터 y를 base noise z로 보내며 z와 log-determinant를 돌려주고, inverse는 z에서 y를 만드는 생성 방향이다."),
     ("Log-likelihood의 분해와 NF의 exact density", "ventflow/models/model.py",
      ["ForecastModel.log_prob_parts", "ventflow/models/nf.py::ProFITiFlow.log_density"],
-     "보고서 2장과 부록 A.2의 분해 log p(Y|H,a) = log p(S|H,a) + log p(T|S,H,a) + log p(Y_cont|S,T,H,a)를 구현한다. 세 성분(state 경로, treatment 경로, 연속 임상 변수)의 log-likelihood를 따로 계산하므로 epoch도 성분별로 고른다. 연속 임상 변수 생성기가 FM이면 그 성분의 log-likelihood 자리에 CFM loss의 −½배를 넣는다. ProFITiFlow.log_density는 보고서 부록 A.3.2 식 3의 change-of-variables 공식이다."),
+     "보고서 2장과 부록 A.2의 분해 log p(Y|H,a) = log p(S|H,a) + log p(T|S,H,a) + log p(Y_cont|S,T,H,a)를 구현한다. 세 성분(state 경로, treatment 경로, 연속 임상 변수)의 log-likelihood를 따로 계산하므로 epoch도 성분별로 고른다. 연속 임상 변수 generator가 FM이면 그 성분의 log-likelihood 자리에 CFM loss의 −½배를 넣는다. ProFITiFlow.log_density는 보고서 부록 A.3.2 식 3의 change-of-variables 공식이다."),
     ("Generative order: state → treatment → 연속 임상 변수", "ventflow/models/model.py", ["ForecastModel._sample_with_states"],
      "보고서 3장과 부록 B.4에서 treatment 지정 생성이 실패한 원인이 이 순서에 있다. 모델은 24시간 respiratory support state 경로를 먼저 뽑고, 그 경로를 조건으로 treatment 경로를 뽑은 뒤, 마지막으로 같은 시각의 treatment를 조건으로 연속 임상 변수를 생성한다. 그래서 treatment를 지정해도 state 경로는 바뀌지 않고, 연속 임상 변수는 그 treatment를 받은 환자 집단으로 conditioning될 뿐이다(intervention이 아니다)."),
     ("State model의 생성과 첫 state 제약", "ventflow/models/states.py", ["StateDecoder.sample"],

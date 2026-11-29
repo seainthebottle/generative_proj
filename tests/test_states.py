@@ -1,4 +1,4 @@
-"""이산 상태 사슬(ventflow.models.states)과 ProFITi 통합. 합성 사례만 쓴다."""
+"""이산 상태 사슬(ventflow.models.states)과 ForecastModel 통합. 합성 사례만 쓴다."""
 
 from dataclasses import replace
 
@@ -8,7 +8,7 @@ import torch
 
 from ventflow.config import seed_everything, select_device
 from ventflow.features.dataset import state_path
-from ventflow.models import ProFITi, collate_examples
+from ventflow.models import ForecastModel, collate_examples
 from ventflow.models.states import DEAD, START, StatePathModel, carry_alive, hour_index
 from ventflow.models.training import TrainConfig, evaluate_nll_parts, fit, load_checkpoint, save_checkpoint
 
@@ -60,7 +60,7 @@ def _examples(n, seed=0, with_state_queries=True):
 
 def _model(seed=0, **kw):
     seed_everything(seed)
-    return ProFITi(_cfg(**kw)).eval()
+    return ForecastModel(_cfg(**kw)).eval()
 
 
 V4 = dict(path_arch="decoder", state_encoder=True)
@@ -180,7 +180,7 @@ def test_training_learns_strategy_dependent_paths(arch):
     """발관 → 저유량 산소, 유지 → 침습 환기를 배우고, 사슬 NLL이 크게 줄어든다."""
     seed_everything(0)
     train, val = _examples(256, seed=1, with_state_queries=False), _examples(64, seed=2, with_state_queries=False)
-    m = ProFITi(_cfg(**arch))
+    m = ForecastModel(_cfg(**arch))
     cfg = TrainConfig(epochs=8, batch_size=32, lr=3e-3, patience=8, max_queries=32)
     dev = select_device("cpu")
     before = evaluate_nll_parts(m, val, cfg, dev)
@@ -223,7 +223,7 @@ def test_separate_components_have_disjoint_gradients():
 
 def test_fit_selects_epoch_per_component():
     seed_everything(0)
-    m = ProFITi(_cfg(**V4))
+    m = ForecastModel(_cfg(**V4))
     cfg = TrainConfig(epochs=4, batch_size=32, lr=3e-3, patience=4, max_queries=32)
     val = _examples(32, seed=2, with_state_queries=False)
     hist = fit(m, _examples(64, seed=1, with_state_queries=False), val, cfg, select_device("cpu"), log=lambda s: None)
@@ -234,12 +234,12 @@ def test_fit_selects_epoch_per_component():
 
 
 def test_old_discrete_config_defaults_to_ctx_shared():
-    from ventflow.models import ProFITiConfig
+    from ventflow.models import ModelConfig
 
     d = _cfg().to_dict()
     d.pop("path_arch")
     d.pop("state_encoder")
-    c = ProFITiConfig.from_dict(d)
+    c = ModelConfig.from_dict(d)
     assert c.path_arch == "ctx" and not c.state_encoder
 
 
@@ -247,13 +247,13 @@ def test_first_state_constraint_samples_only_allowed_first_state():
     import torch
 
     from ventflow.config import seed_everything
-    from ventflow.models import ProFITi, collate_examples
+    from ventflow.models import ForecastModel, collate_examples
     from tests.synthetic import make_examples, small_config
 
     seed_everything(0)
     cfg = small_config(discrete_states=True, ss_var=0, death_var=1, ss_center=3.0, ss_scale=1.0, n_path_layers=1,
                        path_arch="decoder", state_encoder=True)
-    m = ProFITi(cfg).eval()
+    m = ForecastModel(cfg).eval()
     b = collate_examples(make_examples(3, seed=1))
     allowed = torch.zeros(3, 6, dtype=torch.bool)
     allowed[0, [0, 1, 2, 3, 5]] = True  # 발관

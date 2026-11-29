@@ -1,4 +1,4 @@
-"""예측 모델 학습(project_plan.md 5.2의 1단계). 연속 생성기는 --generator nf(ProFITi) | fm.
+"""예측 모델 학습(project_plan.md 5.2의 1단계). 연속값 generator는 --generator nf(ProFITi) | fm.
 
     python -m ventflow.train --run profiti_base                 # p(Y | H)
     python -m ventflow.train --run profiti_strategy --strategy  # 전략 조건 기준선 p(Y | H, a) (5.5)
@@ -30,7 +30,7 @@ from ventflow.features.dataset import (
     prior_imv_episodes,
     sample_cases,
 )
-from ventflow.models import ProFITiConfig, build_model
+from ventflow.models import ModelConfig, build_model
 from ventflow.models.training import TrainConfig, fit, save_checkpoint, write_report
 
 NS = "datetime64[ns]"
@@ -40,7 +40,7 @@ TREAT_VARS = ("tx_sedation", "tx_vasopressor")  # data/treatments.py의 이력 �
 
 
 def load_fm_noise(path: str, out_vars: list[str]) -> dict:
-    """fit_fm_noise.py가 쓴 모수 파일 → ProFITiConfig의 fm_noise_rho·fm_noise_ell·fm_noise_nugget(변수 번호 순).
+    """fit_fm_noise.py가 쓴 모수 파일 → ModelConfig의 fm_noise_rho·fm_noise_ell·fm_noise_nugget(변수 번호 순).
     파일에 없는 변수(상태·사망 등 흐름 밖)는 ρ = 0, ℓ = 1e-3(사실상 독립), nugget이 없는 예전 파일은 η = 0."""
     full = json.loads(Path(path).read_text(encoding="utf-8"))
     d = full["vars"]
@@ -160,7 +160,7 @@ def main(argv=None) -> int:
     ap.add_argument("--treat-chain", action="store_true",
                     help="t₀ 이후 시간별 처치를 상태 경로 뒤에 생성하는 처치 사슬(strategy_v9). --treat-inputs를 함께 켠다")
     ap.add_argument("--generator", default="nf", choices=["nf", "fm"],
-                    help="연속 생성기: nf(ProFITi 정규화 흐름) | fm(조건부 Flow Matching, models/fm.py)")
+                    help="연속값 generator: nf(ProFITi 정규화 흐름) | fm(조건부 Flow Matching, models/fm.py)")
     ap.add_argument("--fm-layers", type=int, default=3, help="FM velocity 네트워크의 층 수(attn: self-attention 층, mix: pointwise 블록)")
     ap.add_argument("--fm-arch", default="attn", choices=["attn", "mix"],
                     help="FM velocity 구조(models/fm.py). attn: 질의 self-attention(예전, 측정 패턴을 볼 수 있음) | "
@@ -268,7 +268,7 @@ def main(argv=None) -> int:
         print(f"  epoch {epoch + 1} 사례 {len(pos):,} (발관 {n_ext:,}) 조립 {time.time() - t1:.0f}s", flush=True)
         return ex
 
-    cfg_model = ProFITiConfig(
+    cfg_model = ModelConfig(
         n_hist_vars=len(fs.hist_vars),
         n_out_vars=len(fs.out_vars),
         n_hist_feats=2,

@@ -1,7 +1,7 @@
 """Conditional Flow Matching Model
 
-ProFITi(정규화 흐름)와 같은 이력 인코더·질의별 조건 h_k·(시각, 변수) 정렬·상태/처치 사슬을 쓰고, 연속 질의를
-내는 부분만 바꾼다. 흐름 f 대신 질의 집합 위의 velocity 네트워크 v_θ(y_τ, τ; h)를 학습한다.
+ProFITi(NF, models/nf.py)와 대등한 연속값 generator다. 이력 인코더·질의별 조건 h_k·(시각, 변수) 정렬·상태/처치 사슬은
+공통 골격 ForecastModel(models/model.py)의 것을 같이 쓰고, 질의 집합 위의 velocity 네트워크 v_θ(y_τ, τ; h)를 학습한다.
 
 - 경로(조건부 최적 수송, 선형 보간): y_τ = (1 − τ)·z + τ·y, z ~ N(0, I), τ ~ U(0, 1). 목표 속도 u = y − z.
 - 학습 목적(Conditional Flow Matching): E_{τ,z} Σ_k ‖v_θ(y_τ, τ; h)_k − u_k‖² (연속 질의만).
@@ -15,7 +15,7 @@ ProFITi(정규화 흐름)와 같은 이력 인코더·질의별 조건 h_k·(시
     질의(사슬이 낸다)는 attention에서 뺀다. 각 질의의 속도가 다른 질의의 존재, 곧 "무엇이 언제 측정되었는가"를
     보므로, 실제 측정 시각으로 학습하고 모든 변수를 매시간 묻는 격자로 생성하면 학습 자료의 "잦은 측정 = 중증"
     패턴이 생성값의 중심을 중증 쪽으로 옮길 수 있다(encoder.py의 query_self_attn과 같은 문제).
-  - "mix"(MixVelocityField): ProFITi의 affine + SITA 분업을 따른다. 분포의 중심은 질의마다 자기 조건 h_k,
+  - "mix"(MixVelocityField): ProFITi NF의 affine + SITA 분업을 본떴다. 분포의 중심은 질의마다 자기 조건 h_k,
     자기 값 y_τ,k, τ만 보는 pointwise 네트워크가 정하고, 질의 사이의 상관은 다른 질의의 잔차
     r_j = y_τ,j − τ·m(h_j)에 거는 유계 선형 mixing이 맡는다. m(h_j)는 h_j만 보는 평균 head이고 보조 회귀
     손실로 배운다. 측정 패턴은 mixing 계수에만 들어가고 평균이 0인 잔차에 곱해지므로 중심을 옮기기 어렵다.
@@ -41,7 +41,7 @@ ProFITi(정규화 흐름)와 같은 이력 인코더·질의별 조건 h_k·(시
 모델 비교는 표본 기반 지표(격자 상태 Brier, event, CRPS)로 한다.
 
 ForecastModel(models/model.py)에는 FMGenerator(맨 아래)가 cfg.generator = "fm"으로 등록되어 붙는다. velocity
-네트워크, base noise, 사전 중심 μ(fm_prior), 적분 설정을 이것이 모두 갖고, NF 생성기 ProFITiFlow(models/nf.py)와
+네트워크, base noise, 사전 중심 μ(fm_prior), 적분 설정을 이것이 모두 갖고, NF generator ProFITiFlow(models/nf.py)와
 같은 인터페이스(models/generator.py의 ContinuousGenerator)를 낸다.
 """
 
@@ -52,7 +52,8 @@ import math
 import torch
 from torch import nn
 
-from .encoder import ProFITiConfig, _safe_padding_mask
+from .config import ModelConfig
+from .encoder import _safe_padding_mask
 from .generator import ContinuousGenerator, register
 
 
@@ -72,7 +73,7 @@ class TauEncoding(nn.Module):
 class VelocityField(nn.Module):
     """v_θ(y_τ, τ; h): 질의 집합 [N, Q] → 속도 [N, Q]."""
 
-    def __init__(self, cfg: ProFITiConfig):
+    def __init__(self, cfg: ModelConfig):
         super().__init__()
         d = cfg.d_model
         self.y_in = nn.Linear(1, d)
@@ -102,7 +103,7 @@ class MixVelocityField(nn.Module):
     출력 head(g의 마지막 층과 c)는 0으로 초기화해 학습 시작 때 속도가 0이다(생성이 항등).
     """
 
-    def __init__(self, cfg: ProFITiConfig):
+    def __init__(self, cfg: ModelConfig):
         super().__init__()
         d = cfg.d_model
         self.y_in = nn.Linear(1, d)
@@ -217,7 +218,7 @@ def correlated_noise(eps: torch.Tensor, time: torch.Tensor, var: torch.Tensor, m
     return (L @ eps.to(dt).unsqueeze(-1)).squeeze(-1).to(eps.dtype)
 
 
-def make_velocity_field(cfg: ProFITiConfig) -> nn.Module:
+def make_velocity_field(cfg: ModelConfig) -> nn.Module:
     """cfg.fm_arch에 맞는 velocity 네트워크. 키가 없는 예전 체크포인트는 "attn"."""
     arch = getattr(cfg, "fm_arch", "attn")
     if arch == "attn":
@@ -272,7 +273,7 @@ def integrate(field: nn.Module, z: torch.Tensor, h: torch.Tensor, mask: torch.Te
 
 @register("fm")
 class FMGenerator(ContinuousGenerator):
-    """FM 연속 생성기: velocity 네트워크(field) + base noise(cfg.fm_noise) + 사전 중심 μ(cfg.fm_prior) + 적분 단계 수.
+    """FM 연속값 generator: velocity 네트워크(field) + base noise(cfg.fm_noise) + 사전 중심 μ(cfg.fm_prior) + 적분 단계 수.
 
     ContinuousGenerator 인터페이스(ProFITiFlow와 같음)를 낸다. time·var [N, Q]는 정렬된 질의의 시각·변수,
     anchor [N, V_out, 3]는 출력 변수별 [마지막 정규화 값, log1p(경과 h), 관측 여부]다.
@@ -284,7 +285,7 @@ class FMGenerator(ContinuousGenerator):
     읽을 때 "flow.field.*"로 바꾼다(_legacy_keys).
     """
 
-    def __init__(self, cfg: ProFITiConfig):
+    def __init__(self, cfg: ModelConfig):
         super().__init__()
         self.field = make_velocity_field(cfg)
         self.steps = int(getattr(cfg, "fm_steps", 16))  # 생성 때 적분 단계 수(evaluate.py가 바꿀 수 있다)

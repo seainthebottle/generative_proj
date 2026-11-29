@@ -13,7 +13,7 @@ from ventflow.guidance.sampler import GuidanceConfig, GuidedSampler, effective_s
 from ventflow.guidance.train_classifier import (
     ClfTrainConfig, calibration_metrics, fit_classifier, fit_temperature, make_items, predict_logits,
 )
-from ventflow.models import CaseExample, ProFITi
+from ventflow.models import CaseExample, ForecastModel
 
 from .synthetic import make_examples, small_config
 
@@ -95,7 +95,7 @@ class _HrLover(StrategyClassifier):
 
 def _sampler(fs, **cfg):
     seed_everything(0)
-    base = ProFITi(small_config())
+    base = ForecastModel(small_config())
     g = torch.Generator().manual_seed(1)
     with torch.no_grad():  # 흐름을 흔들어 표본에 변동을 준다
         for p in base.flow.parameters():
@@ -143,7 +143,7 @@ def test_base_ext_weight_shifts_classifier_odds():
 
 def test_guidance_rejects_strategy_conditioned_base():
     seed_everything(0)
-    base = ProFITi(small_config(n_strategies=2))
+    base = ForecastModel(small_config(n_strategies=2))
     clf = StrategyClassifier(ClassifierConfig(d_model=32, n_grid_vars=2))
     with pytest.raises(ValueError):
         GuidedSampler(base, clf, _fs(), GVARS, torch.device("cpu"))
@@ -152,7 +152,7 @@ def test_guidance_rejects_strategy_conditioned_base():
 def test_fit_classifier_learns_strategy_signal():
     """합성 사례는 전략에 따라 값의 추세가 달라진다. 고정한 인코더 위의 분류기가 그 차이를 배워야 한다."""
     seed_everything(0)
-    base = ProFITi(small_config())
+    base = ForecastModel(small_config())
     codes = [0, 1]
     train = make_items(make_examples(400, seed=1, n_queries=(30, 60)), codes)
     val = make_items(make_examples(200, seed=2, n_queries=(30, 60)), codes)

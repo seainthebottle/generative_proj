@@ -16,7 +16,7 @@
 | strategy_v7 | 11-26 00:19 | `d4d8566` | v6 + s에 RR 추가 + 흐름 FiLM 조건 | val NLL 최저이나 격자 지표는 v6보다 약간 나쁨 |
 | strategy_v8 | 11-26 11:00 | `51e0c48` | v6 기반: 급변 예측기 가중 20·이전 구간 통계, 유도 지표 토큰 | 급변 예측기·유지 RF 보정 개선, 유지 상태 skill·사망은 v6보다 나쁨 |
 | strategy_v9 | 11-26 20:14 | `00e5cc2` | v8 기반: treatment 사슬 + treatment 이력 입력(NF) | 보고서의 NF 비교 모델 |
-| strategy_v10 | 11-26 21:33 | `00e5cc2` | v9 + FM 연속 생성기(질의 attention velocity) + CFG | 격자에서 측정 패턴으로 중심이 치우침(CRPS FM/NF 1.05) |
+| strategy_v10 | 11-26 21:33 | `00e5cc2` | v9 + FM 연속값 generator(질의 attention velocity) + CFG | 격자에서 측정 패턴으로 중심이 치우침(CRPS FM/NF 1.05) |
 | strategy_v11 | – | `b153a14` | NF classifier-free guidance(밀도 비 importance resampling) | outputs 없음 |
 | strategy_v12 | 11-28 18:51 | `58f3441` | v10 + query별 중심·잔차 mixing(`--fm-arch mix`) | 치우침 해소, CRPS FM/NF 0.966 |
 | strategy_v13 | 11-28 20:28 | `e6b7955` | v12 + 마지막 관측값 중심 base noise(`--fm-prior locf`) | 가까운 시점 개선, 시간 상관 부족(급변 경로 4.7%) |

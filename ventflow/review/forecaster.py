@@ -110,9 +110,13 @@ def _report_summary(run_dir: Path) -> dict:
     return out
 
 
-# ----------------------------------------------------------------------------- ProFITi
-class ProFITiForecaster:
-    kind = "ProFITi"
+# ----------------------------------------------------------------------------- ForecastModel(NF·FM)
+class ModelForecaster:
+    """ForecastModel 어댑터. 연속값 generator(NF = ProFITi, FM)와 무관하게 같고, kind만 generator를 표시한다."""
+
+    @property
+    def kind(self) -> str:
+        return "FM" if self.model.is_fm else "NF (ProFITi)"
 
     def __init__(self, name: str, model, fs: "FeatureSpace", device: torch.device, info: dict | None = None,
                  batch_size: int = 16, max_history: int = 1024):
@@ -201,13 +205,15 @@ class ProFITiForecaster:
         return np.stack(outs, axis=1)  # [n, B, Q]. 정합성 필터로 모자란 표본은 NaN
 
 
-class GuidedForecaster(ProFITiForecaster):
+class GuidedForecaster(ModelForecaster):
     """p(Y|H) 기반 모델 + 전략 분류기 guidance(5.2의 2단계). 발관·유지를 각각 생성한다.
 
     격자 질의에 분류기 격자(hr·map·rr·spo2 1시간)와 첫 1시간 support_state가 이미 들어 있어 그대로 쓴다.
     """
 
-    kind = "ProFITi + guidance"
+    @property
+    def kind(self) -> str:
+        return f"{super().kind} + guidance"
 
     def __init__(self, name, model, fs, device, sampler, info=None):
         super().__init__(name, model, fs, device, info=info, batch_size=sampler.cfg.batch_size,
@@ -242,11 +248,12 @@ def _load_guided(run_dir: Path, device: torch.device) -> GuidedForecaster:
     return GuidedForecaster(run_dir.name, model, fs, device, sampler, info=info)
 
 
-@register("profiti")
-def _load_profiti(run_dir: Path, device: torch.device) -> ProFITiForecaster:
+@register("forecast_model")
+@register("profiti")  # 예전 체크포인트 표기
+def _load_model(run_dir: Path, device: torch.device) -> ModelForecaster:
     from ventflow.features.dataset import FeatureSpace
     from ventflow.models.training import load_checkpoint
 
     model, extra = load_checkpoint(run_dir / "model.pt", device)
     fs = FeatureSpace.from_dict(extra["feature_space"])
-    return ProFITiForecaster(run_dir.name, model, fs, device, info=_report_summary(run_dir))
+    return ModelForecaster(run_dir.name, model, fs, device, info=_report_summary(run_dir))

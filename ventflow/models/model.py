@@ -1,17 +1,17 @@
 """예측 모델의 공통 골격: ForecastModel과 build_model.
 
-ForecastModel = 이력 인코더(encoder.py) + (상태·처치 사슬, states.py) + 연속 생성기(generator.py의 ContinuousGenerator).
-연속 생성기는 cfg.generator로 고른다: "nf"는 ProFITi 정규화 흐름(nf.py), "fm"은 조건부 Flow Matching(fm.py).
-인코더·사슬·classifier-free guidance·생성 순서는 생성기와 무관하게 이 파일 하나에 있으므로, NF와 FM의 비교는
-연속 생성기만 다른 비교다.
+ForecastModel = 이력 인코더(encoder.py) + (상태·처치 사슬, states.py) + 연속값 generator(generator.py의 ContinuousGenerator).
+연속값 generator는 cfg.generator로 고른다: "nf"는 ProFITi 정규화 흐름(nf.py), "fm"은 조건부 Flow Matching(fm.py).
+인코더·사슬·classifier-free guidance·생성 순서는 generator와 무관하게 이 파일 하나에 있으므로, NF와 FM의 비교는
+연속값 generator만 다른 비교다.
 
-discrete_states(models/states.py): support_state·death 질의를 연속 생성기에서 빼고 시간별 6상태 사슬로 낸다.
+discrete_states(models/states.py): support_state·death 질의를 연속값 generator에서 빼고 시간별 6상태 사슬로 낸다.
     log p(Y | H, a) = log p(S | H, a) + log p(Y_연속 | S, H, a)
-연속 생성기의 조건 h에는 경로가 들어간다(학습은 관측 경로, 생성은 사슬에서 뽑은 경로). 생성할 때 support_state·death
-질의 자리에는 뽑은 경로의 ⌈t⌉시 값(정규화 단위)을 넣으므로, 출력 형식은 연속 생성기만 쓰는 모델과 같다.
+연속값 generator의 조건 h에는 경로가 들어간다(학습은 관측 경로, 생성은 사슬에서 뽑은 경로). 생성할 때 support_state·death
+질의 자리에는 뽑은 경로의 ⌈t⌉시 값(정규화 단위)을 넣으므로, 출력 형식은 연속값 generator만 쓰는 모델과 같다.
 
-체크포인트 호환: 연속 생성기의 속성 이름은 생성기와 무관하게 flow라 매개변수 키가 flow.*이고, 예전 이름 ProFITi
-(이 클래스의 별칭)와 체크포인트 표기 "architecture": "profiti"를 그대로 쓴다.
+체크포인트: 연속값 generator의 속성 이름은 generator와 무관하게 flow라 매개변수 키가 flow.*이다. 체크포인트 표기는
+"architecture": "forecast_model"이고, 예전 표기 "profiti"도 읽는다(training.py).
 """
 
 from __future__ import annotations
@@ -23,7 +23,8 @@ import torch
 from torch import nn
 
 from .batch import ForecastBatch
-from .encoder import ConditionEncoder, ProFITiConfig
+from .config import ModelConfig
+from .encoder import ConditionEncoder
 from .generator import ContinuousGenerator, build_generator
 from .states import (DEAD, N_HOURS, N_TX, TX_UNKNOWN, PathConditioner, StateDecoder, StatePathModel, TreatDecoder,
                      carry_alive, hour_index)
@@ -31,22 +32,22 @@ from .states import (DEAD, N_HOURS, N_TX, TX_UNKNOWN, PathConditioner, StateDeco
 _LOG_2PI = math.log(2 * math.pi)
 
 # ============================================================================================================
-# 전체 모델: 이력 인코더 + (상태·treatment 사슬) + 연속 생성기(NF 또는 FM)
+# 전체 모델: 이력 인코더 + (상태·treatment 사슬) + 연속값 generator(NF 또는 FM)
 # ============================================================================================================
 
 class ForecastModel(nn.Module):
     """p(Y | H) (n_strategies = 0) 또는 전략 조건 기준선 p(Y | H, a) (n_strategies = 2).
 
-    generator를 주지 않으면 cfg.generator에 맞는 연속 생성기를 만든다(build_generator).
+    generator를 주지 않으면 cfg.generator에 맞는 연속값 generator를 만든다(build_generator).
     """
 
-    def __init__(self, cfg: ProFITiConfig, generator: ContinuousGenerator | None = None):
+    def __init__(self, cfg: ModelConfig, generator: ContinuousGenerator | None = None):
         super().__init__()
         self.cfg = cfg
         self.encoder = ConditionEncoder(cfg)
-        # 연속 생성기(generator.py의 인터페이스 loss·decode·guidance_log_ratio만 부른다). 생성기 전용 설정
-        # (NF의 n_flow_blocks·sita_*, FM의 fm_*)의 검증과 상태는 생성기 안에 있다.
-        # 속성 이름은 생성기와 무관하게 flow로 두어 성분(흐름) 구분·체크포인트 키 규칙을 같게 한다
+        # 연속값 generator(generator.py의 인터페이스 loss·decode·guidance_log_ratio만 부른다). generator 전용 설정
+        # (NF의 n_flow_blocks·sita_*, FM의 fm_*)의 검증과 상태는 generator 안에 있다.
+        # 속성 이름은 generator와 무관하게 flow로 두어 성분(흐름) 구분·체크포인트 키 규칙을 같게 한다
         self.flow = generator if generator is not None else build_generator(cfg)
         if getattr(cfg, "cfg_drop", 0.0) > 0:
             if cfg.n_strategies == 0:
@@ -191,8 +192,8 @@ class ForecastModel(nn.Module):
         return getattr(self.cfg, "generator", "nf") == "fm"
 
     def flow_inputs(self, batch: ForecastBatch) -> dict[str, torch.Tensor]:
-        """연속 생성기의 입력(정렬 순서): y, h, fmask, time, var [B, Q(, d)]. h는 log_prob_parts와 같은 조건
-        (관측된 상태·처치 경로, cfg_drop 없음)이다. 생성기별 진단(예: FM 잔차, fit_fm_noise.py)에 쓴다."""
+        """연속값 generator의 입력(정렬 순서): y, h, fmask, time, var [B, Q(, d)]. h는 log_prob_parts와 같은 조건
+        (관측된 상태·처치 경로, cfg_drop 없음)이다. generator별 진단(예: FM 잔차, fit_fm_noise.py)에 쓴다."""
         c = self.condition(batch)
         h = c["h"]
         if self.cfg.discrete_states:
@@ -359,9 +360,7 @@ class ForecastModel(nn.Module):
         return torch.where(var == self.cfg.death_var, dead, y)
 
 
-def build_model(cfg: ProFITiConfig) -> ForecastModel:
-    """cfg(cfg.generator 포함)에 맞는 완성 모델: 공통 골격 + 등록된 연속 생성기."""
+def build_model(cfg: ModelConfig) -> ForecastModel:
+    """cfg(cfg.generator 포함)에 맞는 완성 모델: 공통 골격 + 등록된 연속값 generator."""
     return ForecastModel(cfg, build_generator(cfg))
 
-
-ProFITi = ForecastModel  # 예전 이름(기존 코드·문서 호환)

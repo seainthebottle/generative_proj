@@ -80,7 +80,7 @@ class SITA(nn.Module):
       학습(Q ≤ 256)보다 훨씬 긴 격자 질의(Q = 336 이상)로 생성해도 표본이 발산하지 않는 이유다.
     - norm = "sqrt"는 이 제약을 넣기 전의 방식으로, 비대각을 행 위치의 제곱근 √i로 나눈다. 행 합이 √i 정도로
       자라 대각 우세가 보장되지 않으므로 긴 질의에서 역변환이 폭주했다(Q ≈ 900에서 표본이 1e16까지 커짐).
-      sita_norm이 없는 예전 체크포인트를 읽을 때만 쓴다(encoder.ProFITiConfig).
+      sita_norm이 없는 예전 체크포인트를 읽을 때만 쓴다(config.ModelConfig).
     """
     def __init__(self, d_model: int, d_attn: int, eps: float = 1e-3, norm: str = "row", rho: float = 0.9):
         super().__init__()
@@ -204,7 +204,7 @@ class ConditionalTriangularFlow(nn.Module):
     - inverse는 층을 거꾸로 따라가며 각 층의 inverse를 적용한다.
     논문 식 15의 블록은 Shiesh(EL(SITA(y)))로 SITA가 먼저지만, 이 구현은 affine을 SITA 앞에 둔다. 블록을 쌓으면
     affine → SITA → Shiesh → affine → … 로 세 층이 번갈아 놓이는 점은 같다."""
-    def __init__(self, cfg: ProFITiConfig):
+    def __init__(self, cfg: ModelConfig):
         super().__init__()
         layers: list[nn.Module] = []
         for _ in range(cfg.n_flow_blocks):
@@ -238,7 +238,7 @@ class ConditionalTriangularFlow(nn.Module):
 
 ## C.5 Log-likelihood의 분해와 NF의 exact density
 
-【주 5】 보고서 2장과 부록 A.2의 분해 log p(Y|H,a) = log p(S|H,a) + log p(T|S,H,a) + log p(Y_cont|S,T,H,a)를 구현한다. 세 성분(state 경로, treatment 경로, 연속 임상 변수)의 log-likelihood를 따로 계산하므로 epoch도 성분별로 고른다. 연속 임상 변수 생성기가 FM이면 그 성분의 log-likelihood 자리에 CFM loss의 −½배를 넣는다. ProFITiFlow.log_density는 보고서 부록 A.3.2 식 3의 change-of-variables 공식이다.
+【주 5】 보고서 2장과 부록 A.2의 분해 log p(Y|H,a) = log p(S|H,a) + log p(T|S,H,a) + log p(Y_cont|S,T,H,a)를 구현한다. 세 성분(state 경로, treatment 경로, 연속 임상 변수)의 log-likelihood를 따로 계산하므로 epoch도 성분별로 고른다. 연속 임상 변수 generator가 FM이면 그 성분의 log-likelihood 자리에 CFM loss의 −½배를 넣는다. ProFITiFlow.log_density는 보고서 부록 A.3.2 식 3의 change-of-variables 공식이다.
 
 파일: `ventflow/models/model.py`, `ventflow/models/nf.py`
 
@@ -400,7 +400,7 @@ def sample(self, memory, memory_valid, u: torch.Tensor, t0: torch.Tensor, spath:
 class VelocityField(nn.Module):
     """v_θ(y_τ, τ; h): 질의 집합 [N, Q] → 속도 [N, Q]."""
 
-    def __init__(self, cfg: ProFITiConfig):
+    def __init__(self, cfg: ModelConfig):
         super().__init__()
         d = cfg.d_model
         self.y_in = nn.Linear(1, d)
@@ -714,7 +714,7 @@ class MixVelocityField(nn.Module):
     출력 head(g의 마지막 층과 c)는 0으로 초기화해 학습 시작 때 속도가 0이다(생성이 항등).
     """
 
-    def __init__(self, cfg: ProFITiConfig):
+    def __init__(self, cfg: ModelConfig):
         super().__init__()
         d = cfg.d_model
         self.y_in = nn.Linear(1, d)

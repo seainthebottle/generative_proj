@@ -41,7 +41,7 @@ python -m ventflow.evaluate --run q_tx --grid --batch-size 8 --samples 100
 
 ## 3단계. NF 대 FM (약 1–1.5시간)
 
-같은 설정에서 연속 생성기만 다르다. FM 평가는 느려서 발관 전부 + 유지 1,000개(`--max-maintain 1000`)로 채점하고, NF도 같은 표본으로 다시 채점한다.
+같은 설정에서 연속값 generator만 다르다. FM 평가는 느려서 발관 전부 + 유지 1,000개(`--max-maintain 1000`)로 채점하고, NF도 같은 표본으로 다시 채점한다.
 
 ```powershell
 python -m ventflow.train --run q_fm --strategy --discrete-states --derived-inputs all --generator fm --cfg-drop 0.1 --epochs 12
