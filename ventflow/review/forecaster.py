@@ -124,7 +124,8 @@ class ProFITiForecaster:
         self.max_history = max_history  # 평가(ventflow.evaluate)와 같은 이력 상한
         cfg = model.cfg
         self.conditions = (UNCONDITIONAL,) if cfg.n_strategies == 0 else (EXTUBATION, MAINTAIN)
-        self.info = {"sita_norm": cfg.sita_norm, "n_flow_blocks": cfg.n_flow_blocks, "d_model": cfg.d_model,
+        self.info = {"generator": getattr(cfg, "generator", "nf"), "fm_noise": getattr(cfg, "fm_noise", None),
+                     "sita_norm": cfg.sita_norm, "n_flow_blocks": cfg.n_flow_blocks, "d_model": cfg.d_model,
                      "discrete_states": bool(getattr(cfg, "discrete_states", False)),
                      "query_self_attn": bool(getattr(cfg, "query_self_attn", True)),
                      **(info or {})}
