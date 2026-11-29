@@ -238,7 +238,7 @@ class ConditionalTriangularFlow(nn.Module):
 
 ## C.5 Log-likelihood의 분해와 NF의 exact density
 
-【주 5】 보고서 2장과 부록 A.2의 분해 log p(Y|H,a) = log p(S|H,a) + log p(T|S,H,a) + log p(Y_cont|S,T,H,a)를 구현한다. 세 성분(state 경로, treatment 경로, 연속 임상 변수)의 log-likelihood를 따로 계산하므로 epoch도 성분별로 고른다. 연속 임상 변수 생성기가 FM이면 그 성분의 log-likelihood 자리에 CFM loss의 −½배를 넣는다. _flow_log_density는 보고서 부록 A.3.2 식 3의 change-of-variables 공식이다.
+【주 5】 보고서 2장과 부록 A.2의 분해 log p(Y|H,a) = log p(S|H,a) + log p(T|S,H,a) + log p(Y_cont|S,T,H,a)를 구현한다. 세 성분(state 경로, treatment 경로, 연속 임상 변수)의 log-likelihood를 따로 계산하므로 epoch도 성분별로 고른다. 연속 임상 변수 생성기가 FM이면 그 성분의 log-likelihood 자리에 CFM loss의 −½배를 넣는다. NFGenerator.log_density는 보고서 부록 A.3.2 식 3의 change-of-variables 공식이다.
 
 파일: `ventflow/models/profiti.py`
 
@@ -247,7 +247,6 @@ def log_prob_parts(self, batch: ForecastBatch) -> dict[str, torch.Tensor]:
     """사례별 로그우도 성분: flow(연속 질의, 이산 사슬이 없으면 전부)와 path(상태 사슬), 각 개수.
     FM이면 flow 자리는 CFM 손실의 −½배다(models/fm.py). 학습 중 cfg_drop이면 흐름 쪽 조건(전략·상태 경로·
     처치 경로)을 그 확률로 뺀다(NF·FM 공통). 상태·처치 사슬은 전용 인코더로 늘 전략을 본다."""
-    fm = self.is_fm
     fb, drop = batch, None
     if self.training and getattr(self.cfg, "cfg_drop", 0.0) > 0:
         # 무조건 쪽은 전략 정보를 모두 뺀다: 전략 임베딩 + 흐름에 들어가는 상태·처치 경로(사슬 학습은 그대로)
@@ -281,21 +280,16 @@ def log_prob_parts(self, batch: ForecastBatch) -> dict[str, torch.Tensor]:
             out["treat"], out["treat_n"] = self.treats.log_prob(mem, valid, tp, batch.treat0, path)
             h = self._with_treat(h, c["time"], unk(tp))
         h = self.path_cond(h, c["time"], unk(path), s)
-    if fm:
-        gen = None if self.training else torch.Generator().manual_seed(0)  # 검증 손실은 같은 τ·z로
-        mu = self._fm_prior_mean(batch.anchor, c["var"])
-        out["flow"] = cfm_loss(self.flow, y if mu is None else y - mu, h, fmask, gen, c["time"], c["var"],
-                               self._fm_noise_fn(c["time"], c["var"], fmask))
-    else:
-        out["flow"] = self._flow_log_density(y, h, fmask)
+    gen = None if self.training else torch.Generator().manual_seed(0)  # FM 검증 손실은 같은 τ·z로(NF는 안 씀)
+    out["flow"] = self.flow.loss(y, h, fmask, time=c["time"], var=c["var"], anchor=batch.anchor, generator=gen)
     out["flow_n"] = fmask.sum(-1)
     return out
 ```
 
 ```python
-def _flow_log_density(self, y, h, fmask) -> torch.Tensor:
-    """NF 연속 질의의 정확한 로그 밀도(논문 식 3) [N]."""
-    z, logdet = self.flow(y, h, fmask)
+def log_density(self, y: torch.Tensor, h: torch.Tensor, fmask: torch.Tensor) -> torch.Tensor:
+    """log p(y | h) = Σ_k log N(z_k; 0, 1) + log|det ∂z/∂y| [N](fmask 밖 제외)."""
+    z, logdet = self(y, h, fmask)
     return _masked(-0.5 * (z**2 + _LOG_2PI), fmask).sum(-1) + logdet
 ```
 
@@ -323,11 +317,11 @@ def _sample_with_states(self, batch, c, z, h, mask, n, generator, first_allowed=
     if h_null is not None:  # 무조건 쪽: 전략·상태·처치 경로 모두 모름(학습의 cfg_drop과 같게)
         h_null = self.path_cond(h_null, time, torch.full_like(path, -1), s)
     hc = self.path_cond(h, time, path, s)
-    y = self._decode(z, hc, fmask, h_null, self._fm_prior_mean(self._expand(batch.anchor, n), var), time, var)
-    if h_null is not None and not self.is_fm:
-        # NF: 정확한 밀도 비. CFGSampler가 [·]^(w−1)로 재표집해 p(Y|H,c)^w p(Y|H)^(1−w)에서 뽑는다
-        self.last_log_ratio = (self._flow_log_density(y, hc, fmask)
-                               - self._flow_log_density(y, h_null, fmask)).reshape(n, B)
+    y = self.flow.decode(z, hc, fmask, time=time, var=var, anchor=self._expand(batch.anchor, n),
+                         h_null=h_null, w=self.cfg_w)
+    if h_null is not None:  # NF만 밀도 비를 낸다(FM은 decode의 속도 결합으로 이미 guidance했다)
+        r = self.flow.guidance_log_ratio(y, hc, h_null, fmask)
+        self.last_log_ratio = None if r is None else r.reshape(n, B)
     idx = hour_index(time)
     dead = (path.gather(1, idx) == DEAD).to(y.dtype)
     ss = carry_alive(path).gather(1, idx).to(y.dtype)
@@ -398,7 +392,7 @@ def sample(self, memory, memory_valid, u: torch.Tensor, t0: torch.Tensor, spath:
 
 ## C.9 Conditional Flow Matching과 classifier-free guidance
 
-【주 9】 보고서 2장과 부록 A.4의 FM. Noise z와 데이터 y를 잇는 직선 경로 y_τ = (1−τ)z + τy 위에서 목표 속도 y − z를 regression으로 배우고, 생성할 때는 midpoint method로 적분한다. 조건을 모두 가린 embedding h_null을 주면 classifier-free guidance로 v_∅ + w(v_c − v_∅)를 쓴다(v_c: 조건부 velocity, v_∅: 조건 없는 velocity).
+【주 9】 보고서 2장과 부록 A.4의 FM. Noise z와 데이터 y를 잇는 직선 경로 y_τ = (1−τ)z + τy 위에서 목표 속도 y − z를 regression으로 배우고, 생성할 때는 midpoint method로 적분한다. 조건을 모두 가린 embedding h_null을 주면 classifier-free guidance로 v_∅ + w(v_c − v_∅)를 쓴다(v_c: 조건부 velocity, v_∅: 조건 없는 velocity). FMGenerator는 base noise 변환과 중심 μ의 빼기·더하기를 학습(loss)과 생성(decode)에 같이 적용한다.
 
 파일: `ventflow/models/fm.py`
 
@@ -417,9 +411,8 @@ class VelocityField(nn.Module):
         nn.init.zeros_(self.out[1].weight)
         nn.init.zeros_(self.out[1].bias)
 
-    def forward(self, y: torch.Tensor, tau: torch.Tensor, h: torch.Tensor, mask: torch.Tensor,
-                time: torch.Tensor | None = None, var: torch.Tensor | None = None) -> torch.Tensor:
-        """y [N, Q], tau [N], h [N, Q, d], mask [N, Q](True = 연속 질의) → v [N, Q](mask 밖은 0). time·var는 쓰지 않는다."""
+    def forward(self, y: torch.Tensor, tau: torch.Tensor, h: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        """y [N, Q], tau [N], h [N, Q, d], mask [N, Q](True = 연속 질의) → v [N, Q](mask 밖은 0)."""
         x = h + self.y_in(y.unsqueeze(-1)) + self.tau(tau).unsqueeze(1)
         x = self.layers(x, src_key_padding_mask=_safe_padding_mask(mask))
         v = self.out(x).squeeze(-1)
@@ -428,11 +421,9 @@ class VelocityField(nn.Module):
 
 ```python
 def cfm_loss(field: nn.Module, y: torch.Tensor, h: torch.Tensor, mask: torch.Tensor,
-             generator: torch.Generator | None = None, time: torch.Tensor | None = None,
-             var: torch.Tensor | None = None, noise=None) -> torch.Tensor:
+             generator: torch.Generator | None = None, noise=None) -> torch.Tensor:
     """사례별 CFM 손실의 합. -1/2·Σ_k ‖v_θ(y_τ, τ; h)_k − (y_k − z_k)‖² (연속 질의만).
     y: [N, Q] 연속 질의, h: [N, Q, d] 조건, mask: [N, Q] bool(연속 질의), generator: 난수 생성기,
-    time·var: [N, Q] 질의 시각·변수(velocity 네트워크에 그대로 넘긴다),
     noise: 독립 표준 정규 [N, Q] → base noise z로 바꾸는 함수(상관 base noise, fm_noise = "gp"). None이면 z = 독립 N(0, I)
     field가 aux_loss를 가지면(MixVelocityField) 평균 head의 제곱 오차도 같은 −½배로 더한다.
     """
@@ -443,7 +434,7 @@ def cfm_loss(field: nn.Module, y: torch.Tensor, h: torch.Tensor, mask: torch.Ten
         z = noise(z)  # z ~ N(0, Σ): Σ는 질의 시각·변수로만 정해진다
     y0 = torch.where(mask, y, torch.zeros_like(y)) # padding 질의는 0으로 두어 항등 변환이 되게 한다
     yt = (1 - tau[:, None]) * z + tau[:, None] * y0 # y_τ = (1 − τ)·z + τ·y
-    v = field(torch.where(mask, yt, torch.zeros_like(yt)), tau, h, mask, time, var) # v_θ(y_τ, τ; h)
+    v = field(torch.where(mask, yt, torch.zeros_like(yt)), tau, h, mask) # v_θ(y_τ, τ; h)
     err = torch.where(mask, (v - (y0 - z)) ** 2, torch.zeros_like(v)) # 연속 질의만 제곱 오차를 계산
     total = err.sum(-1)
     if hasattr(field, "aux_loss"):
@@ -454,15 +445,13 @@ def cfm_loss(field: nn.Module, y: torch.Tensor, h: torch.Tensor, mask: torch.Ten
 ```python
 @torch.no_grad()
 def integrate(field: nn.Module, z: torch.Tensor, h: torch.Tensor, mask: torch.Tensor, steps: int = 16,
-              h_null: torch.Tensor | None = None, w: float = 1.0, time: torch.Tensor | None = None,
-              var: torch.Tensor | None = None) -> torch.Tensor:
-    """dy/dτ = v(y, τ)를 τ = 0 → 1로 중점법 적분. h_null을 주면 classifier-free guidance(세기 w).
-    time·var [N, Q]: 질의 시각·변수(velocity 네트워크에 그대로 넘긴다)."""
+              h_null: torch.Tensor | None = None, w: float = 1.0) -> torch.Tensor:
+    """dy/dτ = v(y, τ)를 τ = 0 → 1로 중점법 적분. h_null을 주면 classifier-free guidance(세기 w)."""
     def vel(y, tau):
         t = torch.full((y.shape[0],), tau, device=y.device, dtype=y.dtype)
-        v = field(y, t, h, mask, time, var)
+        v = field(y, t, h, mask)
         if h_null is not None and w != 1.0:
-            v0 = field(y, t, h_null, mask, time, var)
+            v0 = field(y, t, h_null, mask)
             v = v0 + w * (v - v0)
         return v
 
@@ -473,6 +462,26 @@ def integrate(field: nn.Module, z: torch.Tensor, h: torch.Tensor, mask: torch.Te
         mid = y + 0.5 * dt * vel(y, tau)
         y = y + dt * vel(mid, tau + 0.5 * dt)
     return torch.where(mask, y, torch.zeros_like(y))
+```
+
+```python
+def loss(self, y: torch.Tensor, h: torch.Tensor, fmask: torch.Tensor, *, time: torch.Tensor | None = None,
+         var: torch.Tensor | None = None, anchor: torch.Tensor | None = None,
+         generator: torch.Generator | None = None) -> torch.Tensor:
+    """사례별 −½·CFM 손실 [N]. y − μ 공간에서 배운다. generator를 주면 τ·z를 그것으로 뽑는다(검증 손실 고정)."""
+    mu = self.prior_mean(anchor, var)
+    return cfm_loss(self.field, y if mu is None else y - mu, h, fmask, generator,
+                    lambda eps: self.base_noise(eps, time, var, fmask))
+```
+
+```python
+def decode(self, z: torch.Tensor, h: torch.Tensor, fmask: torch.Tensor, *, time: torch.Tensor | None = None,
+           var: torch.Tensor | None = None, anchor: torch.Tensor | None = None,
+           h_null: torch.Tensor | None = None, w: float = 1.0) -> torch.Tensor:
+    """독립 표준 정규 z [N, Q] → base noise → ODE 적분(y − μ 공간) → μ를 더한 연속 질의 값 [N, Q]."""
+    y = integrate(self.field, self.base_noise(z, time, var, fmask), h, fmask, self.steps, h_null, w)
+    mu = self.prior_mean(anchor, var)
+    return y if mu is None else y + torch.where(fmask, mu, torch.zeros_like(mu))
 ```
 
 ## C.10 Classifier guidance
@@ -734,10 +743,8 @@ class MixVelocityField(nn.Module):
         err = (self.mean_of(h) - y) ** 2
         return torch.where(mask, err, torch.zeros_like(err)).sum(-1)
 
-    def forward(self, y: torch.Tensor, tau: torch.Tensor, h: torch.Tensor, mask: torch.Tensor,
-                time: torch.Tensor | None = None, var: torch.Tensor | None = None) -> torch.Tensor:
-        """y [N, Q], tau [N], h [N, Q, d], mask [N, Q](True = 연속 질의) → v [N, Q](mask 밖은 0).
-        time·var는 쓰지 않는다(VelocityField와 같은 호출 형식)."""
+    def forward(self, y: torch.Tensor, tau: torch.Tensor, h: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        """y [N, Q], tau [N], h [N, Q, d], mask [N, Q](True = 연속 질의) → v [N, Q](mask 밖은 0)."""
         te = self.tau(tau).unsqueeze(1)  # [N, 1, d]
         x = h + self.y_in(y.unsqueeze(-1)) + te
         for blk in self.blocks:

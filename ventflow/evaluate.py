@@ -487,8 +487,8 @@ def main(argv=None) -> int:
     if getattr(model, "is_fm", False):
         model.cfg_w = args.cfg_w
         if args.fm_steps:
-            model.fm_steps = args.fm_steps
-        print(f"FM 생성: 적분 {model.fm_steps}단계, classifier-free guidance w = {model.cfg_w:g}")
+            model.flow.steps = args.fm_steps
+        print(f"FM 생성: 적분 {model.flow.steps}단계, classifier-free guidance w = {model.cfg_w:g}")
     elif args.cfg_w != 1.0:
         if sampler is not None or getattr(model.encoder, "strategy_null", None) is None:
             ap.error("NF의 --cfg-w에는 --cfg-drop으로 학습한 전략 조건 모델이 필요하다(--classifier·--constrained와 함께 못 씀).")

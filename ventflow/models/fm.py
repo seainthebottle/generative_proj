@@ -21,7 +21,7 @@ ProFITi(정규화 흐름)와 같은 이력 인코더·질의별 조건 h_k·(시
     손실로 배운다. 측정 패턴은 mixing 계수에만 들어가고 평균이 0인 잔차에 곱해지므로 중심을 옮기기 어렵다.
     mixing 계수는 다른 모든 질의의 점수 합으로 행 정규화하므로 질의가 많은 격자에서 조금 희석된다. 이웃만으로
     정규화하는 안(fm_mix_norm = "local")을 만들었으나, strategy_v12 격자 대 실제 시각 채점에서 희석의 몫이 작아
-    학습하지 않고 지웠다(fm_plan.md 1b). forward·cfm_loss·integrate의 time·var는 상관 base noise가 쓴다.
+    학습하지 않고 지웠다(fm_plan.md 1b).
 
 - base noise(cfg.fm_noise): "iid"(기본)는 질의마다 독립인 N(0, 1)이다. 그러면 질의 사이 상관은 모두 velocity가
   새로 만들어야 하는데, mix 구조의 mixing은 이를 충분히 만들지 못했다(strategy_v12·v13에서 같은 변수 1시간 lag
@@ -39,6 +39,9 @@ ProFITi(정규화 흐름)와 같은 이력 인코더·질의별 조건 h_k·(시
 
 정확한 로그우도를 내지 않으므로 학습·epoch 선택의 "흐름 NLL" 자리에는 CFM 손실(−½·제곱 오차 합)을 둔다.
 모델 비교는 표본 기반 지표(격자 상태 Brier, event, CRPS)로 한다.
+
+ProFITi는 FMGenerator(맨 아래)만 부른다. velocity 네트워크, base noise, 사전 중심 μ(fm_prior), 적분 설정을 이것이
+모두 갖고, NF 쪽 NFGenerator(profiti.py)와 같은 인터페이스(loss·decode·guidance_log_ratio)를 낸다.
 """
 
 from __future__ import annotations
@@ -78,9 +81,8 @@ class VelocityField(nn.Module):
         nn.init.zeros_(self.out[1].weight)
         nn.init.zeros_(self.out[1].bias)
 
-    def forward(self, y: torch.Tensor, tau: torch.Tensor, h: torch.Tensor, mask: torch.Tensor,
-                time: torch.Tensor | None = None, var: torch.Tensor | None = None) -> torch.Tensor:
-        """y [N, Q], tau [N], h [N, Q, d], mask [N, Q](True = 연속 질의) → v [N, Q](mask 밖은 0). time·var는 쓰지 않는다."""
+    def forward(self, y: torch.Tensor, tau: torch.Tensor, h: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        """y [N, Q], tau [N], h [N, Q, d], mask [N, Q](True = 연속 질의) → v [N, Q](mask 밖은 0)."""
         x = h + self.y_in(y.unsqueeze(-1)) + self.tau(tau).unsqueeze(1)
         x = self.layers(x, src_key_padding_mask=_safe_padding_mask(mask))
         v = self.out(x).squeeze(-1)
@@ -127,10 +129,8 @@ class MixVelocityField(nn.Module):
         err = (self.mean_of(h) - y) ** 2
         return torch.where(mask, err, torch.zeros_like(err)).sum(-1)
 
-    def forward(self, y: torch.Tensor, tau: torch.Tensor, h: torch.Tensor, mask: torch.Tensor,
-                time: torch.Tensor | None = None, var: torch.Tensor | None = None) -> torch.Tensor:
-        """y [N, Q], tau [N], h [N, Q, d], mask [N, Q](True = 연속 질의) → v [N, Q](mask 밖은 0).
-        time·var는 쓰지 않는다(VelocityField와 같은 호출 형식)."""
+    def forward(self, y: torch.Tensor, tau: torch.Tensor, h: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        """y [N, Q], tau [N], h [N, Q, d], mask [N, Q](True = 연속 질의) → v [N, Q](mask 밖은 0)."""
         te = self.tau(tau).unsqueeze(1)  # [N, 1, d]
         x = h + self.y_in(y.unsqueeze(-1)) + te
         for blk in self.blocks:
@@ -226,11 +226,9 @@ def make_velocity_field(cfg: ProFITiConfig) -> nn.Module:
 
 
 def cfm_loss(field: nn.Module, y: torch.Tensor, h: torch.Tensor, mask: torch.Tensor,
-             generator: torch.Generator | None = None, time: torch.Tensor | None = None,
-             var: torch.Tensor | None = None, noise=None) -> torch.Tensor:
+             generator: torch.Generator | None = None, noise=None) -> torch.Tensor:
     """사례별 CFM 손실의 합. -1/2·Σ_k ‖v_θ(y_τ, τ; h)_k − (y_k − z_k)‖² (연속 질의만).
     y: [N, Q] 연속 질의, h: [N, Q, d] 조건, mask: [N, Q] bool(연속 질의), generator: 난수 생성기,
-    time·var: [N, Q] 질의 시각·변수(velocity 네트워크에 그대로 넘긴다),
     noise: 독립 표준 정규 [N, Q] → base noise z로 바꾸는 함수(상관 base noise, fm_noise = "gp"). None이면 z = 독립 N(0, I)
     field가 aux_loss를 가지면(MixVelocityField) 평균 head의 제곱 오차도 같은 −½배로 더한다.
     """
@@ -241,7 +239,7 @@ def cfm_loss(field: nn.Module, y: torch.Tensor, h: torch.Tensor, mask: torch.Ten
         z = noise(z)  # z ~ N(0, Σ): Σ는 질의 시각·변수로만 정해진다
     y0 = torch.where(mask, y, torch.zeros_like(y)) # padding 질의는 0으로 두어 항등 변환이 되게 한다
     yt = (1 - tau[:, None]) * z + tau[:, None] * y0 # y_τ = (1 − τ)·z + τ·y
-    v = field(torch.where(mask, yt, torch.zeros_like(yt)), tau, h, mask, time, var) # v_θ(y_τ, τ; h)
+    v = field(torch.where(mask, yt, torch.zeros_like(yt)), tau, h, mask) # v_θ(y_τ, τ; h)
     err = torch.where(mask, (v - (y0 - z)) ** 2, torch.zeros_like(v)) # 연속 질의만 제곱 오차를 계산
     total = err.sum(-1)
     if hasattr(field, "aux_loss"):
@@ -251,15 +249,13 @@ def cfm_loss(field: nn.Module, y: torch.Tensor, h: torch.Tensor, mask: torch.Ten
 
 @torch.no_grad()
 def integrate(field: nn.Module, z: torch.Tensor, h: torch.Tensor, mask: torch.Tensor, steps: int = 16,
-              h_null: torch.Tensor | None = None, w: float = 1.0, time: torch.Tensor | None = None,
-              var: torch.Tensor | None = None) -> torch.Tensor:
-    """dy/dτ = v(y, τ)를 τ = 0 → 1로 중점법 적분. h_null을 주면 classifier-free guidance(세기 w).
-    time·var [N, Q]: 질의 시각·변수(velocity 네트워크에 그대로 넘긴다)."""
+              h_null: torch.Tensor | None = None, w: float = 1.0) -> torch.Tensor:
+    """dy/dτ = v(y, τ)를 τ = 0 → 1로 중점법 적분. h_null을 주면 classifier-free guidance(세기 w)."""
     def vel(y, tau):
         t = torch.full((y.shape[0],), tau, device=y.device, dtype=y.dtype)
-        v = field(y, t, h, mask, time, var)
+        v = field(y, t, h, mask)
         if h_null is not None and w != 1.0:
-            v0 = field(y, t, h_null, mask, time, var)
+            v0 = field(y, t, h_null, mask)
             v = v0 + w * (v - v0)
         return v
 
@@ -270,3 +266,108 @@ def integrate(field: nn.Module, z: torch.Tensor, h: torch.Tensor, mask: torch.Te
         mid = y + 0.5 * dt * vel(y, tau)
         y = y + dt * vel(mid, tau + 0.5 * dt)
     return torch.where(mask, y, torch.zeros_like(y))
+
+
+class FMGenerator(nn.Module):
+    """FM 연속 생성기: velocity 네트워크(field) + base noise(cfg.fm_noise) + 사전 중심 μ(cfg.fm_prior) + 적분 단계 수.
+
+    ProFITi에는 NFGenerator(profiti.py)와 같은 인터페이스를 낸다. time·var [N, Q]는 정렬된 질의의 시각·변수,
+    anchor [N, V_out, 3]는 출력 변수별 [마지막 정규화 값, log1p(경과 h), 관측 여부]다.
+    - loss: 사례별 −½·CFM 손실 [N](NF의 로그밀도 자리).
+    - decode: base noise z → 연속 질의 값 [N, Q]. h_null을 주면 classifier-free guidance(세기 w).
+    - guidance_log_ratio: None. FM은 속도 결합으로 guidance하므로 재표집에 쓸 밀도 비가 없다.
+    μ를 빼고 더하는 일과 독립 noise → base noise 변환이 모두 이 안에 있어, 학습과 생성이 같은 공간(y − μ)과 같은
+    noise 분포를 쓴다. 매개변수는 field에만 있다. field가 ProFITi.flow 자체였던 예전 체크포인트의 키 "flow.*"는
+    읽을 때 "flow.field.*"로 바꾼다(_legacy_keys).
+    """
+
+    def __init__(self, cfg: ProFITiConfig):
+        super().__init__()
+        self.field = make_velocity_field(cfg)
+        self.steps = int(getattr(cfg, "fm_steps", 16))  # 생성 때 적분 단계 수(evaluate.py가 바꿀 수 있다)
+        self.prior = getattr(cfg, "fm_prior", "none")
+        if self.prior not in ("none", "locf"):
+            raise ValueError(f"fm_prior: {self.prior}")
+        self.noise_kind = getattr(cfg, "fm_noise", "iid")
+        if self.noise_kind not in ("iid", "gp"):
+            raise ValueError(f"fm_noise: {self.noise_kind}")
+        if self.noise_kind == "gp":
+            V = cfg.n_out_vars
+            rho = torch.as_tensor(cfg.fm_noise_rho, dtype=torch.float32)
+            ell = torch.as_tensor(cfg.fm_noise_ell, dtype=torch.float32)
+            if rho.shape != (V,) or ell.shape != (V,):
+                raise ValueError("fm_noise_rho·fm_noise_ell은 길이 n_out_vars여야 한다.")
+            nug = torch.as_tensor(getattr(cfg, "fm_noise_nugget", ()) or (0.0,) * V, dtype=torch.float32)
+            if nug.shape != (V,):
+                raise ValueError("fm_noise_nugget은 비어 있거나 길이 n_out_vars여야 한다.")
+            if (rho < 0).any() or (rho >= 1).any() or (ell <= 0).any() or (nug < 0).any() or (nug >= 1).any():
+                raise ValueError("fm_noise_rho·fm_noise_nugget은 [0, 1), fm_noise_ell은 0보다 커야 한다.")
+            # cfg에서 다시 만들므로 체크포인트에는 넣지 않는다
+            self.register_buffer("rho", rho, persistent=False)
+            self.register_buffer("ell", ell, persistent=False)
+            self.register_buffer("nugget", nug, persistent=False)
+            cross = getattr(cfg, "fm_noise_cross", ())
+            if cross:
+                R = torch.as_tensor(cross, dtype=torch.float64)
+                if R.numel() != V * V:
+                    raise ValueError("fm_noise_cross는 n_out_vars × n_out_vars여야 한다.")
+                R = R.reshape(V, V)
+                if (not torch.allclose(R, R.T, atol=1e-6) or not torch.allclose(R.diagonal(), torch.ones(V, dtype=R.dtype))
+                        or torch.linalg.eigvalsh(R).min() < -1e-6):
+                    raise ValueError("fm_noise_cross는 대각 1인 대칭 양의 준정부호 행렬이어야 한다.")
+                self.register_buffer("mix", coregionalization_mix(R).float(), persistent=False)
+            else:
+                self.mix = None
+        self._register_load_state_dict_pre_hook(self._legacy_keys)
+
+    @staticmethod
+    def _legacy_keys(state_dict, prefix, *_):
+        """예전 체크포인트: field의 매개변수가 prefix 바로 아래에 있다 → prefix + "field."로 옮긴다."""
+        for k in [k for k in state_dict if k.startswith(prefix) and not k.startswith(prefix + "field.")]:
+            state_dict[prefix + "field." + k[len(prefix):]] = state_dict.pop(k)
+
+    def prior_mean(self, anchor: torch.Tensor | None, var: torch.Tensor) -> torch.Tensor | None:
+        """사전 중심 μ [N, Q](fm_prior = "locf"): 질의 변수의 마지막 정규화 관측값, 관측이 없으면 0. "none"이면 None.
+        μ는 이력에서만 정해지므로 classifier-free guidance의 무조건 쪽에도 같은 μ를 쓴다."""
+        if self.prior == "none":
+            return None
+        idx = var.clamp(0, anchor.shape[1] - 1).unsqueeze(-1).expand(-1, -1, anchor.shape[-1])
+        a = torch.gather(anchor, 1, idx)  # [N, Q, 3]
+        return a[..., 0] * a[..., 2]
+
+    def base_noise(self, eps: torch.Tensor, time: torch.Tensor | None, var: torch.Tensor | None,
+                   fmask: torch.Tensor) -> torch.Tensor:
+        """독립 표준 정규 eps [N, Q] → base noise z. "iid"면 그대로, "gp"면 질의 시각·변수로 정한 상관 noise."""
+        if self.noise_kind == "iid":
+            return eps
+        if time is None or var is None:
+            raise ValueError("fm_noise = 'gp'에는 질의 시각·변수(time, var)가 필요하다.")
+        return correlated_noise(eps, time, var, fmask, self.rho, self.ell, self.nugget, self.mix)
+
+    def loss(self, y: torch.Tensor, h: torch.Tensor, fmask: torch.Tensor, *, time: torch.Tensor | None = None,
+             var: torch.Tensor | None = None, anchor: torch.Tensor | None = None,
+             generator: torch.Generator | None = None) -> torch.Tensor:
+        """사례별 −½·CFM 손실 [N]. y − μ 공간에서 배운다. generator를 주면 τ·z를 그것으로 뽑는다(검증 손실 고정)."""
+        mu = self.prior_mean(anchor, var)
+        return cfm_loss(self.field, y if mu is None else y - mu, h, fmask, generator,
+                        lambda eps: self.base_noise(eps, time, var, fmask))
+
+    def decode(self, z: torch.Tensor, h: torch.Tensor, fmask: torch.Tensor, *, time: torch.Tensor | None = None,
+               var: torch.Tensor | None = None, anchor: torch.Tensor | None = None,
+               h_null: torch.Tensor | None = None, w: float = 1.0) -> torch.Tensor:
+        """독립 표준 정규 z [N, Q] → base noise → ODE 적분(y − μ 공간) → μ를 더한 연속 질의 값 [N, Q]."""
+        y = integrate(self.field, self.base_noise(z, time, var, fmask), h, fmask, self.steps, h_null, w)
+        mu = self.prior_mean(anchor, var)
+        return y if mu is None else y + torch.where(fmask, mu, torch.zeros_like(mu))
+
+    def guidance_log_ratio(self, y, h, h_null, fmask) -> None:
+        return None
+
+    def residuals(self, y: torch.Tensor, h: torch.Tensor, fmask: torch.Tensor, *, var: torch.Tensor,
+                  anchor: torch.Tensor | None = None) -> torch.Tensor:
+        """mix 구조의 조건부 잔차 e = (y − μ) − m(h) [N, Q](fmask 밖은 NaN). 상관 base noise 모수 추정용."""
+        if not hasattr(self.field, "mean_of"):
+            raise ValueError("잔차에는 FM mix 구조(fm_arch = 'mix')가 필요하다.")
+        mu = self.prior_mean(anchor, var)
+        e = (y if mu is None else y - mu) - self.field.mean_of(h)
+        return torch.where(fmask, e, torch.full_like(e, float("nan")))

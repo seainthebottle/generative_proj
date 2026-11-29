@@ -35,7 +35,7 @@ from torch import nn
 
 from .batch import ForecastBatch
 from .encoder import ConditionEncoder, ProFITiConfig
-from .fm import cfm_loss, coregionalization_mix, correlated_noise, integrate, make_velocity_field
+from .fm import FMGenerator
 from .states import (DEAD, N_HOURS, N_TX, TX_UNKNOWN, PathConditioner, StateDecoder, StatePathModel, TreatDecoder,
                      carry_alive, hour_index)
 
@@ -273,6 +273,37 @@ class ConditionalTriangularFlow(nn.Module):
         return z
 
 
+class NFGenerator(ConditionalTriangularFlow):
+    """NF 연속 생성기. ConditionalTriangularFlow에 FMGenerator(models/fm.py)와 같은 인터페이스를 붙인다.
+    상속이라 매개변수 이름(flow.layers.*)은 예전 체크포인트와 같다. time·var·anchor·generator는 쓰지 않는다.
+    - loss: 연속 질의의 정확한 로그 밀도(논문 식 3) [N].
+    - decode: 역변환. classifier-free guidance는 decode가 아니라 guidance_log_ratio의 밀도 비로
+      재표집해서 한다(guidance/sampler.py의 CFGSampler).
+    """
+
+    def __init__(self, cfg: ProFITiConfig):
+        if getattr(cfg, "fm_prior", "none") != "none":
+            raise ValueError("fm_prior는 FM 생성기(generator = 'fm')에서만 쓴다.")
+        if getattr(cfg, "fm_noise", "iid") != "iid":
+            raise ValueError("fm_noise = 'gp'는 FM 생성기(generator = 'fm')에서만 쓴다.")
+        super().__init__(cfg)
+
+    def log_density(self, y: torch.Tensor, h: torch.Tensor, fmask: torch.Tensor) -> torch.Tensor:
+        """log p(y | h) = Σ_k log N(z_k; 0, 1) + log|det ∂z/∂y| [N](fmask 밖 제외)."""
+        z, logdet = self(y, h, fmask)
+        return _masked(-0.5 * (z**2 + _LOG_2PI), fmask).sum(-1) + logdet
+
+    def loss(self, y, h, fmask, *, time=None, var=None, anchor=None, generator=None) -> torch.Tensor:
+        return self.log_density(y, h, fmask)
+
+    def decode(self, z, h, fmask, *, time=None, var=None, anchor=None, h_null=None, w=1.0) -> torch.Tensor:
+        return self.inverse(z, h, fmask)
+
+    def guidance_log_ratio(self, y, h, h_null, fmask) -> torch.Tensor:
+        """log p(y | H, c) − log p(y | H, ∅) [N]. CFGSampler가 [·]^(w−1)로 재표집해 p(y|H,c)^w p(y|H)^(1−w)에서 뽑는다."""
+        return self.log_density(y, h, fmask) - self.log_density(y, h_null, fmask)
+
+
 # ============================================================================================================
 # 전체 모델: 이력 인코더 + (상태·treatment 사슬) + 연속 생성기(위의 flow 또는 Flow Matching)
 # ============================================================================================================
@@ -287,45 +318,10 @@ class ProFITi(nn.Module):
         gen = getattr(cfg, "generator", "nf")
         if gen not in ("nf", "fm"):
             raise ValueError(f"generator: {gen}")
-        # 연속 생성기. 이름은 둘 다 flow로 두어 성분(흐름) 구분·체크포인트 키 규칙을 같게 한다
-        self.flow = make_velocity_field(cfg) if gen == "fm" else ConditionalTriangularFlow(cfg)
-        prior = getattr(cfg, "fm_prior", "none")
-        if prior not in ("none", "locf"):
-            raise ValueError(f"fm_prior: {prior}")
-        if prior != "none" and gen != "fm":
-            raise ValueError("fm_prior는 FM 생성기(generator = 'fm')에서만 쓴다.")
-        noise = getattr(cfg, "fm_noise", "iid")
-        if noise not in ("iid", "gp"):
-            raise ValueError(f"fm_noise: {noise}")
-        if noise == "gp":
-            if gen != "fm":
-                raise ValueError("fm_noise = 'gp'는 FM 생성기(generator = 'fm')에서만 쓴다.")
-            rho = torch.as_tensor(cfg.fm_noise_rho, dtype=torch.float32)
-            ell = torch.as_tensor(cfg.fm_noise_ell, dtype=torch.float32)
-            if rho.shape != (cfg.n_out_vars,) or ell.shape != (cfg.n_out_vars,):
-                raise ValueError("fm_noise_rho·fm_noise_ell은 길이 n_out_vars여야 한다.")
-            nug = torch.as_tensor(getattr(cfg, "fm_noise_nugget", ()) or (0.0,) * cfg.n_out_vars, dtype=torch.float32)
-            if nug.shape != (cfg.n_out_vars,):
-                raise ValueError("fm_noise_nugget은 비어 있거나 길이 n_out_vars여야 한다.")
-            if (rho < 0).any() or (rho >= 1).any() or (ell <= 0).any() or (nug < 0).any() or (nug >= 1).any():
-                raise ValueError("fm_noise_rho·fm_noise_nugget은 [0, 1), fm_noise_ell은 0보다 커야 한다.")
-            # cfg에서 다시 만들므로 체크포인트에는 넣지 않는다
-            self.register_buffer("fm_rho", rho, persistent=False)
-            self.register_buffer("fm_ell", ell, persistent=False)
-            self.register_buffer("fm_nug", nug, persistent=False)
-            V = cfg.n_out_vars
-            cross = getattr(cfg, "fm_noise_cross", ())
-            if cross:
-                R = torch.as_tensor(cross, dtype=torch.float64)
-                if R.numel() != V * V:
-                    raise ValueError("fm_noise_cross는 n_out_vars × n_out_vars여야 한다.")
-                R = R.reshape(V, V)
-                if (not torch.allclose(R, R.T, atol=1e-6) or not torch.allclose(R.diagonal(), torch.ones(V, dtype=R.dtype))
-                        or torch.linalg.eigvalsh(R).min() < -1e-6):
-                    raise ValueError("fm_noise_cross는 대각 1인 대칭 양의 준정부호 행렬이어야 한다.")
-                self.register_buffer("fm_mix", coregionalization_mix(R).float(), persistent=False)
-            else:
-                self.fm_mix = None
+        # 연속 생성기. NFGenerator와 FMGenerator는 인터페이스(loss·decode·guidance_log_ratio)가 같아 아래 코드는
+        # 둘을 가리지 않는다. FM 전용 설정(fm_prior·fm_noise·fm_steps)의 검증과 상태도 생성기 안에 있다.
+        # 이름은 둘 다 flow로 두어 성분(흐름) 구분·체크포인트 키 규칙을 같게 한다
+        self.flow = FMGenerator(cfg) if gen == "fm" else NFGenerator(cfg)
         if getattr(cfg, "cfg_drop", 0.0) > 0:
             if cfg.n_strategies == 0:
                 raise ValueError("cfg_drop(classifier-free guidance)은 전략 조건 모델에서만 쓴다.")
@@ -335,7 +331,6 @@ class ProFITi(nn.Module):
         # guidance/sampler.py의 CFGSampler가 한다
         self.cfg_w = 1.0
         self.last_log_ratio: torch.Tensor | None = None  # NF: 마지막 생성의 log p(Y_연속|H,c) − log p(Y_연속|H,∅) [n, B]
-        self.fm_steps = int(getattr(cfg, "fm_steps", 16))
         if cfg.discrete_states:
             if cfg.ss_var < 0 or cfg.death_var < 0:
                 raise ValueError("discrete_states에는 ss_var·death_var(출력 변수 번호)가 필요합니다.")
@@ -427,7 +422,6 @@ class ProFITi(nn.Module):
         """사례별 로그우도 성분: flow(연속 질의, 이산 사슬이 없으면 전부)와 path(상태 사슬), 각 개수.
         FM이면 flow 자리는 CFM 손실의 −½배다(models/fm.py). 학습 중 cfg_drop이면 흐름 쪽 조건(전략·상태 경로·
         처치 경로)을 그 확률로 뺀다(NF·FM 공통). 상태·처치 사슬은 전용 인코더로 늘 전략을 본다."""
-        fm = self.is_fm
         fb, drop = batch, None
         if self.training and getattr(self.cfg, "cfg_drop", 0.0) > 0:
             # 무조건 쪽은 전략 정보를 모두 뺀다: 전략 임베딩 + 흐름에 들어가는 상태·처치 경로(사슬 학습은 그대로)
@@ -461,45 +455,14 @@ class ProFITi(nn.Module):
                 out["treat"], out["treat_n"] = self.treats.log_prob(mem, valid, tp, batch.treat0, path)
                 h = self._with_treat(h, c["time"], unk(tp))
             h = self.path_cond(h, c["time"], unk(path), s)
-        if fm:
-            gen = None if self.training else torch.Generator().manual_seed(0)  # 검증 손실은 같은 τ·z로
-            mu = self._fm_prior_mean(batch.anchor, c["var"])
-            out["flow"] = cfm_loss(self.flow, y if mu is None else y - mu, h, fmask, gen, c["time"], c["var"],
-                                   self._fm_noise_fn(c["time"], c["var"], fmask))
-        else:
-            out["flow"] = self._flow_log_density(y, h, fmask)
+        gen = None if self.training else torch.Generator().manual_seed(0)  # FM 검증 손실은 같은 τ·z로(NF는 안 씀)
+        out["flow"] = self.flow.loss(y, h, fmask, time=c["time"], var=c["var"], anchor=batch.anchor, generator=gen)
         out["flow_n"] = fmask.sum(-1)
         return out
 
-    def _flow_log_density(self, y, h, fmask) -> torch.Tensor:
-        """NF 연속 질의의 정확한 로그 밀도(논문 식 3) [N]."""
-        z, logdet = self.flow(y, h, fmask)
-        return _masked(-0.5 * (z**2 + _LOG_2PI), fmask).sum(-1) + logdet
-
     @property
     def is_fm(self) -> bool:
-        return getattr(self.cfg, "generator", "nf") == "fm"
-
-    def _decode(self, z, h, fmask, h_null=None, mu=None, time=None, var=None):
-        """기저 잡음 z → 연속 질의 값. NF는 역변환, FM은 ODE 적분(h_null이면 classifier-free guidance).
-        mu [N, Q]를 주면(FM의 fm_prior) 적분 결과(y − μ 공간)에 μ를 더한다. time·var [N, Q]: 질의 시각·변수
-        (FM 상관 base noise가 쓴다)."""
-        if self.is_fm:
-            noise = self._fm_noise_fn(time, var, fmask)
-            if noise is not None:
-                z = noise(z)
-            y = integrate(self.flow, z, h, fmask, self.fm_steps, h_null, self.cfg_w, time, var)
-            return y if mu is None else y + torch.where(fmask, mu, torch.zeros_like(mu))
-        return self.flow.inverse(z, h, fmask)
-
-    def _fm_noise_fn(self, time, var, fmask):
-        """fm_noise = "gp"이면 독립 표준 정규 → 상관 base noise로 바꾸는 함수, 아니면 None.
-        학습(cfm_loss)과 생성(_decode)이 같은 함수를 쓴다."""
-        if not self.is_fm or getattr(self.cfg, "fm_noise", "iid") != "gp":
-            return None
-        if time is None or var is None:
-            raise ValueError("fm_noise = 'gp'에는 질의 시각·변수(time, var)가 필요하다.")
-        return lambda eps: correlated_noise(eps, time, var, fmask, self.fm_rho, self.fm_ell, self.fm_nug, self.fm_mix)
+        return isinstance(self.flow, FMGenerator)
 
     @torch.no_grad()
     def fm_residuals(self, batch: ForecastBatch) -> dict[str, torch.Tensor]:
@@ -508,8 +471,8 @@ class ProFITi(nn.Module):
         상관 base noise의 모수를 추정할 때 쓴다(fit_fm_noise.py). h는 log_prob_parts와 같은 조건(관측된 상태·처치
         경로, cfg_drop 없음)이고, m은 MixVelocityField의 평균 head, μ는 fm_prior의 중심(없으면 0)이다.
         """
-        if not self.is_fm or not hasattr(self.flow, "mean_of"):
-            raise ValueError("fm_residuals에는 FM mix 구조(fm_arch = 'mix')가 필요하다.")
+        if not self.is_fm:
+            raise ValueError("fm_residuals에는 FM 생성기(generator = 'fm', fm_arch = 'mix')가 필요하다.")
         c = self.condition(batch)
         y = torch.gather(batch.query_value, 1, c["perm"])
         fmask = self.flow_mask(c["var"], c["mask"])
@@ -519,19 +482,8 @@ class ProFITi(nn.Module):
             if self.treats is not None:
                 h = self._with_treat(h, c["time"], batch.treat_path)
             h = self.path_cond(h, c["time"], batch.state_path, s)
-        mu = self._fm_prior_mean(batch.anchor, c["var"])
-        e = (y if mu is None else y - mu) - self.flow.mean_of(h)
-        return {"e": torch.where(fmask, e, torch.full_like(e, float("nan"))), "time": c["time"], "var": c["var"]}
-
-    def _fm_prior_mean(self, anchor: torch.Tensor, var: torch.Tensor) -> torch.Tensor | None:
-        """FM base noise의 중심 μ [N, Q](cfg.fm_prior = "locf"): 질의 변수의 마지막 정규화 관측값.
-        anchor [N, V_out, 3] = [마지막 값, log1p(경과 h), 관측 여부], var [N, Q]. 관측이 없으면 0. "none"이면 None.
-        μ는 이력에서만 정해지므로 classifier-free guidance의 무조건 쪽에도 같은 μ를 쓴다."""
-        if not self.is_fm or getattr(self.cfg, "fm_prior", "none") == "none":
-            return None
-        idx = var.clamp(0, anchor.shape[1] - 1).unsqueeze(-1).expand(-1, -1, anchor.shape[-1])
-        a = torch.gather(anchor, 1, idx)  # [N, Q, 3]
-        return a[..., 0] * a[..., 2]
+        e = self.flow.residuals(y, h, fmask, var=c["var"], anchor=batch.anchor)
+        return {"e": e, "time": c["time"], "var": c["var"]}
 
     def log_prob(self, batch: ForecastBatch, abrupt_weight: float = 1.0) -> tuple[torch.Tensor, torch.Tensor]:
         """사례별 log p(Y | H) [B]와 로그우도에 들어간 항 수 [B](흐름 질의 + 상태 사슬 시각 + 급변 점수).
@@ -580,10 +532,10 @@ class ProFITi(nn.Module):
             y_sorted = self._sample_with_states(batch, c, z, h, mask, n_samples, generator,
                                                 first_allowed, h_null).reshape(n_samples, B, Q)
         else:
-            mu = self._fm_prior_mean(batch.anchor, c["var"])
-            mu = None if mu is None else self._expand(mu, n_samples)
-            y_sorted = self._decode(z, h, mask, h_null, mu, self._expand(c["time"], n_samples),
-                                    self._expand(c["var"], n_samples)).reshape(n_samples, B, Q)
+            y_sorted = self.flow.decode(z, h, mask, time=self._expand(c["time"], n_samples),
+                                        var=self._expand(c["var"], n_samples),
+                                        anchor=self._expand(batch.anchor, n_samples), h_null=h_null,
+                                        w=self.cfg_w).reshape(n_samples, B, Q)
 
         perm = c["perm"].unsqueeze(0).expand(n_samples, B, Q)
         y = torch.empty_like(y_sorted).scatter_(-1, perm, y_sorted)
@@ -677,11 +629,11 @@ class ProFITi(nn.Module):
         if h_null is not None:  # 무조건 쪽: 전략·상태·처치 경로 모두 모름(학습의 cfg_drop과 같게)
             h_null = self.path_cond(h_null, time, torch.full_like(path, -1), s)
         hc = self.path_cond(h, time, path, s)
-        y = self._decode(z, hc, fmask, h_null, self._fm_prior_mean(self._expand(batch.anchor, n), var), time, var)
-        if h_null is not None and not self.is_fm:
-            # NF: 정확한 밀도 비. CFGSampler가 [·]^(w−1)로 재표집해 p(Y|H,c)^w p(Y|H)^(1−w)에서 뽑는다
-            self.last_log_ratio = (self._flow_log_density(y, hc, fmask)
-                                   - self._flow_log_density(y, h_null, fmask)).reshape(n, B)
+        y = self.flow.decode(z, hc, fmask, time=time, var=var, anchor=self._expand(batch.anchor, n),
+                             h_null=h_null, w=self.cfg_w)
+        if h_null is not None:  # NF만 밀도 비를 낸다(FM은 decode의 속도 결합으로 이미 guidance했다)
+            r = self.flow.guidance_log_ratio(y, hc, h_null, fmask)
+            self.last_log_ratio = None if r is None else r.reshape(n, B)
         idx = hour_index(time)
         dead = (path.gather(1, idx) == DEAD).to(y.dtype)
         ss = carry_alive(path).gather(1, idx).to(y.dtype)
