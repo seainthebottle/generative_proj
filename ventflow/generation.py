@@ -17,7 +17,7 @@ import numpy as np
 import torch
 
 from ventflow.guidance.grid import ensure_queries
-from ventflow.models import ProFITi, collate_examples
+from ventflow.models import ForecastModel, collate_examples
 from ventflow.models.batch import CaseExample
 
 
@@ -35,7 +35,7 @@ class FilterConfig:
 
 
 class ConditionalSampler:
-    def __init__(self, model: ProFITi, fs, device: torch.device, cfg: FilterConfig = FilterConfig()):
+    def __init__(self, model: ForecastModel, fs, device: torch.device, cfg: FilterConfig = FilterConfig()):
         self.model, self.fs, self.device, self.cfg = model.eval(), fs, device, cfg
         self.conditional = model.cfg.n_strategies > 0
         self.ss_code = fs.out_codes["support_state"]

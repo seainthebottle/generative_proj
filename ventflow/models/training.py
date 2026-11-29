@@ -1,4 +1,4 @@
-"""ProFITi 학습 루프와 체크포인트(project_plan.md 5.2의 1단계, 5.3, 8장).
+"""예측 모델(ForecastModel) 학습 루프와 체크포인트(project_plan.md 5.2의 1단계, 5.3, 8장).
 
 - 손실: 실제 질의 하나당 평균 음의 로그우도.
 - 검증 NLL로 early stopping과 epoch 선택(5.3).
@@ -20,7 +20,7 @@ from torch.utils.data import DataLoader
 
 from .batch import CaseExample, collate_examples
 from .encoder import ProFITiConfig
-from .profiti import ProFITi
+from .model import ForecastModel, build_model
 
 
 @dataclass
@@ -39,7 +39,7 @@ class TrainConfig:
     # 발관 사례(strategy 0)의 손실 가중치. 1이면 관찰 분포 그대로. 전략 조건 모델에서만 쓴다(train.py에서 막는다).
     # 학습·검증 모두 같은 가중 목적으로 epoch를 고른다. 가중하지 않은 검증 NLL과 전략별 NLL은 따로 기록한다.
     ext_weight: float = 1.0
-    # 급변 점수 항의 학습 가중(ProFITi.log_prob). 사슬 성분의 epoch 선택(pathall_weighted)에도 같은 가중을 쓴다.
+    # 급변 점수 항의 학습 가중(ForecastModel.log_prob). 사슬 성분의 epoch 선택(pathall_weighted)에도 같은 가중을 쓴다.
     abrupt_weight: float = 1.0
     # 학습률을 epochs에 걸쳐 cosine으로 0까지 줄인다. 이때 흐름 성분(또는 성분을 나누지 않는 모델 전체)은
     # 검증 손실 최저 epoch 대신 마지막 epoch를 쓰고 early stopping 없이 epochs를 다 돈다.
@@ -84,7 +84,7 @@ def case_weights(batch, ext_weight: float) -> torch.Tensor:
 
 
 @torch.no_grad()
-def evaluate_nll_parts(model: ProFITi, examples: list[CaseExample], cfg: TrainConfig, device) -> dict[str, float]:
+def evaluate_nll_parts(model: ForecastModel, examples: list[CaseExample], cfg: TrainConfig, device) -> dict[str, float]:
     """질의 하나당 평균 NLL: 가중(학습 목적과 같음), 가중하지 않음, 전략별. 질의 부분집합은 고정 seed."""
     from tqdm import tqdm
 
@@ -136,13 +136,13 @@ def evaluate_nll_parts(model: ProFITi, examples: list[CaseExample], cfg: TrainCo
     return {k: (t / c if c > 0 else float("nan")) for k, (t, c) in acc.items()}
 
 
-def evaluate_nll(model: ProFITi, examples: list[CaseExample], cfg: TrainConfig, device) -> float:
+def evaluate_nll(model: ForecastModel, examples: list[CaseExample], cfg: TrainConfig, device) -> float:
     """질의 하나당 평균 NLL(학습 목적과 같은 가중). ext_weight = 1이면 보통의 평균 NLL."""
     return evaluate_nll_parts(model, examples, cfg, device)["weighted"]
 
 
 def fit(
-    model: ProFITi,
+    model: ForecastModel,
     train_examples: list[CaseExample] | Callable[[int], list[CaseExample]],
     val_examples: list[CaseExample],
     cfg: TrainConfig,
@@ -273,7 +273,7 @@ def _memory_note(device: torch.device) -> str:
     return ""
 
 
-def save_checkpoint(path: str | Path, model: ProFITi, extra: dict | None = None) -> None:
+def save_checkpoint(path: str | Path, model: ForecastModel, extra: dict | None = None) -> None:
     """가중치(CPU 텐서), 구조 설정, 부가 정보를 저장한다."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -286,11 +286,11 @@ def save_checkpoint(path: str | Path, model: ProFITi, extra: dict | None = None)
     torch.save(payload, path)
 
 
-def load_checkpoint(path: str | Path, device: torch.device | str = "cpu") -> tuple[ProFITi, dict]:
+def load_checkpoint(path: str | Path, device: torch.device | str = "cpu") -> tuple[ForecastModel, dict]:
     payload = torch.load(path, map_location=device, weights_only=False)
     if payload.get("architecture") != "profiti":
-        raise ValueError(f"ProFITi 체크포인트가 아닙니다: {payload.get('architecture')}")
-    model = ProFITi(ProFITiConfig.from_dict(payload["config"]))
+        raise ValueError(f"예측 모델(architecture = profiti) 체크포인트가 아닙니다: {payload.get('architecture')}")
+    model = build_model(ProFITiConfig.from_dict(payload["config"]))
     model.load_state_dict(payload["state_dict"])
     return model.to(device), payload.get("extra", {})
 

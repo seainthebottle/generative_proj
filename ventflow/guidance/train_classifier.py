@@ -33,7 +33,7 @@ import torch.nn.functional as F
 
 from ventflow.config import seed_everything, select_device
 from ventflow.config.settings import PROJECT_ROOT
-from ventflow.models import ProFITi, collate_examples
+from ventflow.models import ForecastModel, collate_examples
 from ventflow.models.batch import CaseExample
 
 from .classifier import ClassifierConfig, StrategyClassifier, save_classifier
@@ -64,7 +64,7 @@ def _batches(items: list[Item], bs: int, rng: np.random.Generator | None):
         yield [items[i] for i in order[s : s + bs]]
 
 
-def _encode(base: ProFITi, chunk: list[Item], cfg: ClfTrainConfig, device):
+def _encode(base: ForecastModel, chunk: list[Item], cfg: ClfTrainConfig, device):
     batch = collate_examples([c[0] for c in chunk], max_queries=1, max_history=cfg.max_history,
                              rng=np.random.default_rng(0), pad_multiple=64).to(device)
     with torch.no_grad():
@@ -75,7 +75,7 @@ def _encode(base: ProFITi, chunk: list[Item], cfg: ClfTrainConfig, device):
 
 
 @torch.no_grad()
-def predict_logits(base: ProFITi, clf: StrategyClassifier, items: list[Item], cfg: ClfTrainConfig, device) -> np.ndarray:
+def predict_logits(base: ForecastModel, clf: StrategyClassifier, items: list[Item], cfg: ClfTrainConfig, device) -> np.ndarray:
     clf.eval()
     out = []
     from tqdm import tqdm
@@ -113,7 +113,7 @@ def calibration_metrics(p_maint: np.ndarray, y: np.ndarray, n_bins: int = 10) ->
 
 
 def fit_classifier(
-    base: ProFITi,
+    base: ForecastModel,
     clf: StrategyClassifier,
     train_items: list[Item] | Callable[[int], list[Item]],
     val_items: list[Item],

@@ -6,7 +6,7 @@
 
 【주 1】 보고서 부록 A.3.3의 EL. Query마다 조건 embedding h로부터 scale과 shift를 만들어 값 y를 변환한다. Log scale을 tanh로 ±3 안에 묶어 inverse가 수치적으로 안정되게 했다.
 
-파일: `ventflow/models/profiti.py`
+파일: `ventflow/models/nf.py`
 
 ```python
 class ConditionalAffine(nn.Module):
@@ -51,7 +51,7 @@ class ConditionalAffine(nn.Module):
 
 【주 2】 보고서 부록 A.3.3의 SITA. Lower-triangular 행렬이므로 determinant는 대각 원소의 곱이고, inverse는 전진 대입으로 구한다. 이 연구는 각 행의 off-diagonal 절댓값 합을 대각 원소의 ρ = 0.9배 미만으로 묶어(row diagonal dominance), 학습 때보다 긴 grid query 목록을 생성할 때도 inverse가 발산하지 않게 했다(보고서 부록 A.3 표).
 
-파일: `ventflow/models/profiti.py`
+파일: `ventflow/models/nf.py`
 
 ```python
 class SITA(nn.Module):
@@ -67,7 +67,7 @@ class SITA(nn.Module):
         · Diagonal이 모두 양수여서 det A가 0이 되지 않아 가역이다. log|det A| = Σ_i log A_ii로 O(Q)에 계산된다(forward가 돌려주는 logdet).
         · 역변환은 전진 대입(solve_triangular)으로 O(Q²)에 저렴한 비용으로 계산된다. dense 행렬이면 O(Q³)이다.
     - 하삼각 구조는 질의 순서에 의존하므로, 순서를 바꾸면 결과가 달라져 permutation invariance가 깨진다.
-      그래서 이 층에 들어오기 전에 ProFITi._sort_order가 질의를 (시각, 변수 ID) 순으로 정렬해 순서를 고정한다.
+      그래서 이 층에 들어오기 전에 ForecastModel._sort_order(models/model.py)가 질의를 (시각, 변수 ID) 순으로 정렬해 순서를 고정한다.
       이 클래스는 정렬된 입력을 가정한다.
     - padding 질의는 대각 1, 비대각 0으로 두어 항등 변환이 되게 하고, logdet에서도 뺀다.
 
@@ -132,7 +132,7 @@ class SITA(nn.Module):
 
 【주 3】 보고서 부록 A.3.3의 Shiesh. ODE ∂v/∂τ = tanh(b·v)의 해로 만든, invertible하고 실수 전체를 덮는 activation이다. Inverse와 log 미분이 닫힌 형태여서 exact log-likelihood 계산에 그대로 들어간다.
 
-파일: `ventflow/models/profiti.py`
+파일: `ventflow/models/nf.py`
 
 ```python
 def _shiesh_core(x: torch.Tensor, c: float) -> torch.Tensor:
@@ -195,7 +195,7 @@ class Shiesh(nn.Module):
 
 【주 4】 보고서 부록 A.3.3의 profiti-block. EL → SITA → Shiesh block을 쌓고 끝에 EL을 하나 더 둔다. forward는 데이터 y를 base noise z로 보내며 z와 log-determinant를 돌려주고, inverse는 z에서 y를 만드는 생성 방향이다.
 
-파일: `ventflow/models/profiti.py`
+파일: `ventflow/models/nf.py`
 
 ```python
 class ConditionalTriangularFlow(nn.Module):
@@ -238,9 +238,9 @@ class ConditionalTriangularFlow(nn.Module):
 
 ## C.5 Log-likelihood의 분해와 NF의 exact density
 
-【주 5】 보고서 2장과 부록 A.2의 분해 log p(Y|H,a) = log p(S|H,a) + log p(T|S,H,a) + log p(Y_cont|S,T,H,a)를 구현한다. 세 성분(state 경로, treatment 경로, 연속 임상 변수)의 log-likelihood를 따로 계산하므로 epoch도 성분별로 고른다. 연속 임상 변수 생성기가 FM이면 그 성분의 log-likelihood 자리에 CFM loss의 −½배를 넣는다. NFGenerator.log_density는 보고서 부록 A.3.2 식 3의 change-of-variables 공식이다.
+【주 5】 보고서 2장과 부록 A.2의 분해 log p(Y|H,a) = log p(S|H,a) + log p(T|S,H,a) + log p(Y_cont|S,T,H,a)를 구현한다. 세 성분(state 경로, treatment 경로, 연속 임상 변수)의 log-likelihood를 따로 계산하므로 epoch도 성분별로 고른다. 연속 임상 변수 생성기가 FM이면 그 성분의 log-likelihood 자리에 CFM loss의 −½배를 넣는다. ProFITiFlow.log_density는 보고서 부록 A.3.2 식 3의 change-of-variables 공식이다.
 
-파일: `ventflow/models/profiti.py`
+파일: `ventflow/models/model.py`, `ventflow/models/nf.py`
 
 ```python
 def log_prob_parts(self, batch: ForecastBatch) -> dict[str, torch.Tensor]:
@@ -297,7 +297,7 @@ def log_density(self, y: torch.Tensor, h: torch.Tensor, fmask: torch.Tensor) -> 
 
 【주 6】 보고서 3장과 부록 B.4에서 treatment 지정 생성이 실패한 원인이 이 순서에 있다. 모델은 24시간 respiratory support state 경로를 먼저 뽑고, 그 경로를 조건으로 treatment 경로를 뽑은 뒤, 마지막으로 같은 시각의 treatment를 조건으로 연속 임상 변수를 생성한다. 그래서 treatment를 지정해도 state 경로는 바뀌지 않고, 연속 임상 변수는 그 treatment를 받은 환자 집단으로 conditioning될 뿐이다(intervention이 아니다).
 
-파일: `ventflow/models/profiti.py`
+파일: `ventflow/models/model.py`
 
 ```python
 def _sample_with_states(self, batch, c, z, h, mask, n, generator, first_allowed=None, h_null=None) -> torch.Tensor:

@@ -167,6 +167,18 @@ def fit_curve(rows: list[dict], min_pairs: int, nugget: bool = True) -> dict:
             "pairs": int(n.sum()), "rmse": round(rmse, 4)}
 
 
+@torch.no_grad()
+def batch_residuals(model, batch) -> dict[str, torch.Tensor]:
+    """FM mix 구조의 조건부 잔차 e = (y − μ) − m(h) [B, Q](흐름 질의 밖은 NaN)와 질의 시각·변수(정렬 순서).
+    h는 관측된 상태·처치 경로를 조건으로 한 연속 생성기 입력(ForecastModel.flow_inputs), m은 MixVelocityField의
+    평균 head, μ는 fm_prior의 중심(없으면 0)이다(FMGenerator.residuals)."""
+    if not hasattr(model.flow, "residuals"):
+        raise ValueError("잔차에는 FM 생성기(generator = 'fm', fm_arch = 'mix')가 필요하다.")
+    x = model.flow_inputs(batch)
+    e = model.flow.residuals(x["y"], x["h"], x["fmask"], var=x["var"], anchor=batch.anchor)
+    return {"e": e, "time": x["time"], "var": x["var"]}
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="FM 상관 base noise 모수 추정(평균 head 잔차)")
     ap.add_argument("--run", default="strategy_v13", help="FM mix 모델 실행 이름(평균 head를 쓴다)")
@@ -206,7 +218,7 @@ def main(argv=None) -> int:
     for s in tqdm(range(0, len(pos), args.batch_size), desc="평균 head 잔차(학습 분할)", unit="묶음"):
         exs = [asm.example(i, rng=None) for i in pos[s : s + args.batch_size]]
         b = collate_examples(exs, max_queries=None, max_history=args.max_history).to(device)
-        r = model.fm_residuals(b)
+        r = batch_residuals(model, b)
         e, t, v = (r[k].float().cpu().numpy() for k in ("e", "time", "var"))
         for i in range(e.shape[0]):
             ok = np.isfinite(e[i])

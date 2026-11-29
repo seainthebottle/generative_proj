@@ -18,7 +18,7 @@ from dataclasses import dataclass
 import numpy as np
 import torch
 
-from ventflow.models import ProFITi, collate_examples
+from ventflow.models import ForecastModel, collate_examples
 from ventflow.models.batch import CaseExample
 
 from .classifier import StrategyClassifier
@@ -52,7 +52,7 @@ def resample(weights: np.ndarray, n: int, gen: torch.Generator) -> np.ndarray:
 
 
 class GuidedSampler:
-    def __init__(self, base: ProFITi, clf: StrategyClassifier, fs, variables, device: torch.device,
+    def __init__(self, base: ForecastModel, clf: StrategyClassifier, fs, variables, device: torch.device,
                  cfg: GuidanceConfig = GuidanceConfig(), base_ext_weight: float = 1.0):
         """base_ext_weight: 기반 모델 학습 때의 발관 손실 가중(체크포인트 extra의 ext_weight).
         분류기는 실제 자료 분포에서 p(a | H, Y)를 배우고, 가중 학습한 기반은 결정별 경과 p(Y | H, a)는 같고
@@ -138,7 +138,7 @@ class ConstrainedSampler:
     진단: p_extubation_given_H = p(S_1 ∈ A_0 | H)(사슬의 첫 시각 분포). positivity 확인용.
     """
 
-    def __init__(self, base: ProFITi, fs, device: torch.device, n_out: int = 100, batch_size: int = 4,
+    def __init__(self, base: ForecastModel, fs, device: torch.device, n_out: int = 100, batch_size: int = 4,
                  max_history: int | None = 1024, positivity=(0.05, 0.95)):
         if base.cfg.n_strategies:
             raise ValueError("상태 제약 조건화의 기반 모델은 전략 조건이 없는 p(Y|H) 모델이어야 한다.")
@@ -187,7 +187,7 @@ class CFGSampler:
     진단: ess(재표집 가중치의 유효 표본 수), log_ratio_sd(r의 사례 안 표준편차: 클수록 가중치가 쏠린다).
     """
 
-    def __init__(self, model: ProFITi, fs, device: torch.device, w: float, n_out: int = 100,
+    def __init__(self, model: ForecastModel, fs, device: torch.device, w: float, n_out: int = 100,
                  n_proposals: int = 200, batch_size: int = 4, max_history: int | None = 1024,
                  ess_min_frac: float = 0.1):
         if model.is_fm:

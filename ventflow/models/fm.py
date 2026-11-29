@@ -40,8 +40,9 @@ ProFITi(정규화 흐름)와 같은 이력 인코더·질의별 조건 h_k·(시
 정확한 로그우도를 내지 않으므로 학습·epoch 선택의 "흐름 NLL" 자리에는 CFM 손실(−½·제곱 오차 합)을 둔다.
 모델 비교는 표본 기반 지표(격자 상태 Brier, event, CRPS)로 한다.
 
-ProFITi는 FMGenerator(맨 아래)만 부른다. velocity 네트워크, base noise, 사전 중심 μ(fm_prior), 적분 설정을 이것이
-모두 갖고, NF 쪽 NFGenerator(profiti.py)와 같은 인터페이스(loss·decode·guidance_log_ratio)를 낸다.
+ForecastModel(models/model.py)에는 FMGenerator(맨 아래)가 cfg.generator = "fm"으로 등록되어 붙는다. velocity
+네트워크, base noise, 사전 중심 μ(fm_prior), 적분 설정을 이것이 모두 갖고, NF 생성기 ProFITiFlow(models/nf.py)와
+같은 인터페이스(models/generator.py의 ContinuousGenerator)를 낸다.
 """
 
 from __future__ import annotations
@@ -52,6 +53,7 @@ import torch
 from torch import nn
 
 from .encoder import ProFITiConfig, _safe_padding_mask
+from .generator import ContinuousGenerator, register
 
 
 class TauEncoding(nn.Module):
@@ -268,16 +270,17 @@ def integrate(field: nn.Module, z: torch.Tensor, h: torch.Tensor, mask: torch.Te
     return torch.where(mask, y, torch.zeros_like(y))
 
 
-class FMGenerator(nn.Module):
+@register("fm")
+class FMGenerator(ContinuousGenerator):
     """FM 연속 생성기: velocity 네트워크(field) + base noise(cfg.fm_noise) + 사전 중심 μ(cfg.fm_prior) + 적분 단계 수.
 
-    ProFITi에는 NFGenerator(profiti.py)와 같은 인터페이스를 낸다. time·var [N, Q]는 정렬된 질의의 시각·변수,
+    ContinuousGenerator 인터페이스(ProFITiFlow와 같음)를 낸다. time·var [N, Q]는 정렬된 질의의 시각·변수,
     anchor [N, V_out, 3]는 출력 변수별 [마지막 정규화 값, log1p(경과 h), 관측 여부]다.
     - loss: 사례별 −½·CFM 손실 [N](NF의 로그밀도 자리).
     - decode: base noise z → 연속 질의 값 [N, Q]. h_null을 주면 classifier-free guidance(세기 w).
     - guidance_log_ratio: None. FM은 속도 결합으로 guidance하므로 재표집에 쓸 밀도 비가 없다.
     μ를 빼고 더하는 일과 독립 noise → base noise 변환이 모두 이 안에 있어, 학습과 생성이 같은 공간(y − μ)과 같은
-    noise 분포를 쓴다. 매개변수는 field에만 있다. field가 ProFITi.flow 자체였던 예전 체크포인트의 키 "flow.*"는
+    noise 분포를 쓴다. 매개변수는 field에만 있다. field가 ForecastModel.flow 자체였던 예전 체크포인트의 키 "flow.*"는
     읽을 때 "flow.field.*"로 바꾼다(_legacy_keys).
     """
 
@@ -359,9 +362,6 @@ class FMGenerator(nn.Module):
         y = integrate(self.field, self.base_noise(z, time, var, fmask), h, fmask, self.steps, h_null, w)
         mu = self.prior_mean(anchor, var)
         return y if mu is None else y + torch.where(fmask, mu, torch.zeros_like(mu))
-
-    def guidance_log_ratio(self, y, h, h_null, fmask) -> None:
-        return None
 
     def residuals(self, y: torch.Tensor, h: torch.Tensor, fmask: torch.Tensor, *, var: torch.Tensor,
                   anchor: torch.Tensor | None = None) -> torch.Tensor:
