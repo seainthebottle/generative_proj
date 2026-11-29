@@ -1,7 +1,7 @@
-"""예측 모델의 공통 골격: ForecastModel과 build_model.
+"""예측 모델의 공통 컨테이너: ForecastModel과 build_model.
 
 ForecastModel = 이력 인코더(encoder.py) + (상태·처치 사슬, states.py) + 연속값 generator(generator.py의 ContinuousGenerator).
-연속값 generator는 cfg.generator로 고른다: "nf"는 ProFITi 정규화 흐름(nf.py), "fm"은 조건부 Flow Matching(fm.py).
+연속값 generator는 cfg.generator로 고른다: "nf"는 ProFITi Normalizing Flow(nf.py), "fm"은 조건부 Flow Matching(fm.py).
 인코더·사슬·classifier-free guidance·생성 순서는 generator와 무관하게 이 파일 하나에 있으므로, NF와 FM의 비교는
 연속값 generator만 다른 비교다.
 
@@ -192,8 +192,9 @@ class ForecastModel(nn.Module):
         return getattr(self.cfg, "generator", "nf") == "fm"
 
     def flow_inputs(self, batch: ForecastBatch) -> dict[str, torch.Tensor]:
-        """연속값 generator의 입력(정렬 순서): y, h, fmask, time, var [B, Q(, d)]. h는 log_prob_parts와 같은 조건
-        (관측된 상태·처치 경로, cfg_drop 없음)이다. generator별 진단(예: FM 잔차, fit_fm_noise.py)에 쓴다."""
+        """연속값 generator의 입력(정렬 순서): y, h, fmask, time, var [B, Q(, d)]. 
+        h는 log_prob_parts와 같은 조건(관측된 상태·처치 경로, cfg_drop 없음)이다. 
+        Generator별 진단(예: FM 잔차, fit_fm_noise.py)에 쓴다."""
         c = self.condition(batch)
         h = c["h"]
         if self.cfg.discrete_states:
@@ -221,7 +222,7 @@ class ForecastModel(nn.Module):
         logp, n = self.log_prob(batch)
         return -logp.sum() / n.sum().clamp(min=1)
 
-    # ----- 생성 -----
+    # ----- 샘플링(생성) -----
     @torch.no_grad()
     def sample(
         self,
@@ -235,6 +236,7 @@ class ForecastModel(nn.Module):
         잡음은 CPU에서 만들어 장치로 옮기므로, 같은 seed면 장치가 달라도 같은 잡음을 쓴다.
         first_allowed [B, 6] bool: 상태 사슬의 첫 시각 상태를 제한한다(상태 제약 조건화, guidance/sampler.py).
         """
+        # 첫 상태 제약(first_allowed)은 discrete_states가 있어야 한다. 이산 상태 사슬이 없으면 첫 상태 제약은 무시한다.
         if first_allowed is not None and not self.cfg.discrete_states:
             raise ValueError("첫 상태 제약에는 이산 상태 사슬(discrete_states)이 필요합니다.")
         c = self.condition(batch)
@@ -244,9 +246,11 @@ class ForecastModel(nn.Module):
         z = torch.randn(n_samples * B, Q, generator=generator).to(h.device, h.dtype)
         h_null = None
         self.last_log_ratio = None
+        # classifier-free guidance를 쓰면 조건을 모두 가린 h_null을 만든다. 학습 때는 이미 무작위로 뺐으므로 생성 때만 한다.
         if self.cfg_w != 1.0 and self.encoder.strategy_null is not None:
             c0 = self.condition(replace(batch, strategy=torch.full_like(batch.strategy, -1)))
             h_null = c0["h"].unsqueeze(0).expand(n_samples, B, Q, d).reshape(n_samples * B, Q, d)
+        # 급변 점수는 예측 분포에서 뽑거나(batch.abrupt) 실제 점수를 쓴다. 실제 점수를 쓰면 생성이 그만큼 급격해지는지 보는 점검용이다(실제 미래 정보를 쓰므로 예측 성능 평가에는 쓰지 않는다).
         if self.cfg.discrete_states:
             y_sorted = self._sample_with_states(batch, c, z, h, mask, n_samples, generator,
                                                 first_allowed, h_null).reshape(n_samples, B, Q)
@@ -256,10 +260,12 @@ class ForecastModel(nn.Module):
                                         anchor=self._expand(batch.anchor, n_samples), h_null=h_null,
                                         w=self.cfg_w).reshape(n_samples, B, Q)
 
+        # 정렬된 질의 순서로 되돌린다. padding 질의는 NaN으로 채운다.
         perm = c["perm"].unsqueeze(0).expand(n_samples, B, Q)
         y = torch.empty_like(y_sorted).scatter_(-1, perm, y_sorted)
         valid = batch.query_mask.unsqueeze(0).expand(n_samples, B, Q)
         return torch.where(valid, y, torch.full_like(y, float("nan")))
+
 
     def _expand(self, x: torch.Tensor, n: int) -> torch.Tensor:
         return x.unsqueeze(0).expand(n, *x.shape).reshape(n * x.shape[0], *x.shape[1:])

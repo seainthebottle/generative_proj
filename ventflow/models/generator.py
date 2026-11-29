@@ -1,10 +1,10 @@
-"""연속 생성기의 공통 인터페이스와 등록부.
+"""연속값 Generator의 공통 인터페이스와 등록부.
 
 ForecastModel(models/model.py)은 이력 인코더·상태/처치 사슬·classifier-free guidance·생성 순서를 맡고, 연속 질의
 값의 학습과 생성은 여기의 ContinuousGenerator 하나에 맡긴다. 생성기는 cfg.generator 이름으로 고른다.
 
-    "nf": ProFITiFlow(models/nf.py)   조건부 삼각 정규화 흐름(ProFITi). 정확한 로그 밀도.
-    "fm": FMGenerator(models/fm.py)   조건부 Flow Matching. CFM 손실, ODE 적분으로 생성.
+    "nf": ProFITiFlow(models/nf.py)   Conditional Triangular Normalizing Flow(ProFITi). 정확한 로그 밀도.
+    "fm": FMGenerator(models/fm.py)   Conditional Flow Matching. CFM 손실, ODE 적분으로 생성.
 
 새 생성기는 ContinuousGenerator를 상속하고 @register("이름")을 붙이면 ForecastModel을 고치지 않고 쓸 수 있다.
 두 생성기가 같은 골격을 공유하므로 NF와 FM의 비교는 연속 생성기만 다른 비교다.
@@ -19,7 +19,7 @@ from torch import nn
 
 
 class ContinuousGenerator(nn.Module, ABC):
-    """조건 h로 연속 질의 값을 학습·생성하는 부분. ForecastModel은 이 인터페이스만 부른다.
+    """조건 h로 continuous한 질의값을 학습·생성하는 부분. ForecastModel은 이 인터페이스만 부른다.
 
     공통 인자: y·z [N, Q](정렬된 질의), h [N, Q, d](질의별 조건), fmask [N, Q](True = 생성기가 맡는 연속 질의),
     time·var [N, Q](질의 시각·변수 번호), anchor [N, V_out, 3](변수별 [마지막 정규화 값, log1p(경과 h), 관측 여부]).
@@ -43,9 +43,8 @@ class ContinuousGenerator(nn.Module, ABC):
         """재표집형 guidance의 밀도 비 log p(y|H,c) − log p(y|H,∅) [N]. 정확한 밀도가 없으면 None."""
         return None
 
-
+# GENERATORS는 register() decorator로 등록된 생성기 클래스의 이름과 클래스를 매핑하는 사전이다. build_generator()가 사용한다.
 GENERATORS: dict[str, type[ContinuousGenerator]] = {}
-
 
 def register(name: str):
     """생성기 클래스를 cfg.generator 이름으로 등록하는 decorator."""
@@ -58,10 +57,10 @@ def register(name: str):
 
 
 def build_generator(cfg) -> ContinuousGenerator:
-    """cfg.generator(키가 없는 예전 체크포인트는 "nf")에 맞는 연속 생성기."""
+    """cfg.generator(키가 없는 예전 체크포인트는 "nf")에 맞는 generator를 생성한다. ForecastModel은 이 함수를 부른다."""
     from . import fm, nf  # noqa: F401  (등록)
 
-    name = getattr(cfg, "generator", "nf")
+    name = getattr(cfg, "generator", "nf") # [상목] cfg에 generator 키가 없으면 "nf"를 기본으로 한다.
     if name not in GENERATORS:
         raise ValueError(f"generator: {name} (등록된 생성기: {sorted(GENERATORS)})")
     return GENERATORS[name](cfg)
