@@ -498,6 +498,7 @@ def sample(self, examples: list[CaseExample], strategies, seed: int) -> tuple[li
         picked = props.gather(-1, idx.unsqueeze(0).expand(M, -1, -1))  # [M, B, T·V + 1]
         grid = picked[..., : self.T * self.V].reshape(M * B, self.T, self.V)
         logit = self.clf(ctx.unsqueeze(0).expand(M, -1, -1).reshape(M * B, -1), grid).reshape(M, B)
+        logit = logit + self.logit_shift
         a = torch.as_tensor(np.asarray(strategies[s : s + B]), device=logit.device)
         logp = StrategyClassifier.log_prob(logit, a.unsqueeze(0).expand(M, -1)).cpu().numpy()  # [M, B]
         ss1 = self.fs.to_raw("support_state", picked[..., -1].cpu().numpy())  # [M, B]
@@ -684,7 +685,7 @@ def summarize(arr: dict[str, np.ndarray], grid: QueryGrid, kind: str) -> tuple[p
 
 ## C.14 FM의 query별 중심과 잔차 mixing
 
-【주 14】 보고서 2장과 부록 A.4. 분포의 중심은 query 자신의 값과 조건만 보는 pointwise 네트워크 g가 정하고, query 사이의 상관은 평균 head m으로 중심을 뺀 잔차에 거는 유계 선형 mixing이 맡는다. 측정 패턴은 mixing 계수에만 들어가고 평균이 0인 잔차에 곱해지므로 분포의 중심을 옮기지 못한다(보충 자료 5.1). 출력 head는 0으로 초기화해 학습 시작 때 생성이 항등이다.
+【주 14】 보고서 2장과 부록 A.4. 분포의 중심은 query 자신의 값과 조건만 보는 pointwise 네트워크 g가 정하고, query 사이의 상관은 평균 head m으로 중심을 뺀 잔차에 거는 유계 선형 mixing이 맡는다. 측정 패턴은 mixing 계수에만 들어가고 평균이 0인 잔차에 곱해지므로 분포의 중심을 옮기지 못한다(부록 A.4.1). 출력 head는 0으로 초기화해 학습 시작 때 생성이 항등이다.
 
 파일: `ventflow/models/fm.py`
 
@@ -754,7 +755,7 @@ class MixVelocityField(nn.Module):
 
 ## C.15 GP base noise와 모수 추정
 
-【주 15】 보고서 부록 A.4·B.2.1과 보충 자료 5.3. 변수마다 시간 커널 K_w = ρ_w + (1 − ρ_w)·exp(−|Δt|/ℓ_w)의 독립 GP를 같은 시각 변수 간 상관 행렬 R의 대칭 제곱근 M = R^½로 섞은 공분산 Σ_w M[v_k, w]·M[v_j, w]·K_w(Δt)(linear model of coregionalization)의 Cholesky 인수로 독립 noise를 변환한다. 공분산은 query의 시각·변수로만 정해져 학습(cfm_loss)과 생성(integrate 앞)에서 같은 함수를 쓴다. ρ_v·ℓ_v는 학습 전에 직전 모델의 평균 head 잔차에서 같은 변수 짝의 상관을 시간 차이별로 모아 맞춘다(아래 fit_curve).
+【주 15】 보고서 부록 A.4·B.2.1과 부록 A.4.3. 변수마다 시간 커널 K_w = ρ_w + (1 − ρ_w)·exp(−|Δt|/ℓ_w)의 독립 GP를 같은 시각 변수 간 상관 행렬 R의 대칭 제곱근 M = R^½로 섞은 공분산 Σ_w M[v_k, w]·M[v_j, w]·K_w(Δt)(linear model of coregionalization)의 Cholesky 인수로 독립 noise를 변환한다. 공분산은 query의 시각·변수로만 정해져 학습(cfm_loss)과 생성(integrate 앞)에서 같은 함수를 쓴다. ρ_v·ℓ_v는 학습 전에 직전 모델의 평균 head 잔차에서 같은 변수 짝의 상관을 시간 차이별로 모아 맞춘다(아래 fit_curve).
 
 파일: `ventflow/models/fm.py`
 
