@@ -193,6 +193,22 @@ python -m ventflow.evaluate --run strategy_v19 --grid --batch-size 8 --samples 5
 
 v18 대비 `heldout_pairs`의 sd_diff_ratio(1 근처로), event 비율(호흡부전 `_abgobs` 관측 10.8%, 빈호흡 4.0%), 발관 급변 AUROC(v18 0.75)를 본다.
 
+## 사후 conditioning 재검증: 발관 가중 p(Y|H) (v19 학습이 끝난 뒤)
+
+결정은 첫 시각 상태로 정해지므로, 발관 가중은 p(a|H)만 바꾸고 결정별 경과 p(Y|H,a)는 그대로 둔다. 1단계의 사후 conditioning이 실패한 원인이 "결정 없이 학습한 모델이 드문 발관 갈래를 덜 배운 것"인지 확인한다. 가중 15는 학습 사례 중 발관 비중을 약 6%에서 약 50%로 올린다. 분류기 guidance는 기반의 ext_weight로 분류기 발관 odds를 자동 보정한다. 1단계와 같은 축소 설정(NF, epoch 12)이다.
+
+```powershell
+python -m ventflow.train --run q_base_w15 --discrete-states --derived-inputs all --epochs 12 --ext-weight 15
+python -m ventflow.guidance.train_classifier --base q_base_w15 --run q_guided_w15 --epochs 10
+python -m ventflow.evaluate --run q_base_w15 --constrained --grid --batch-size 8 --samples 100
+python -m ventflow.evaluate --classifier q_guided_w15 --grid --batch-size 8 --samples 100 --proposals 200
+```
+
+| 비교 | 보는 것 |
+|---|---|
+| `heldout_state_brier_val_constrained_grid.csv`(q_base_w15 대 q_base) | 발관 state skill 0–1h·0–6h·12–24h가 direct conditioning(q_strat 0.155 / 0.095 / 0.073)에 다가가는가 |
+| `outputs/q_guided_w15/heldout_state_brier_val_grid.csv` | 분류기 guidance도 같은 방향인가, rejection 비율·ESS(`guidance_diagnostics_*.csv`) |
+
 ## 5단계. 화면 생성
 
 ```powershell

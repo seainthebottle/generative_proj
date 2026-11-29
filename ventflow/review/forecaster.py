@@ -236,7 +236,8 @@ def _load_guided(run_dir: Path, device: torch.device) -> GuidedForecaster:
     base_dir = run_dir.parent / payload["base_run"]
     model, extra = load_checkpoint(base_dir / "model.pt", device)
     fs = FeatureSpace.from_dict(extra["feature_space"])
-    sampler = GuidedSampler(model, clf, fs, payload["variables"], device, GuidanceConfig())
+    sampler = GuidedSampler(model, clf, fs, payload["variables"], device, GuidanceConfig(),
+                            base_ext_weight=float(extra.get("ext_weight", 1.0)))
     info = {"base_run": payload["base_run"], **_report_summary(run_dir)}
     return GuidedForecaster(run_dir.name, model, fs, device, sampler, info=info)
 

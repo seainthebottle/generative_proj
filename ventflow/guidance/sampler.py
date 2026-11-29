@@ -53,12 +53,19 @@ def resample(weights: np.ndarray, n: int, gen: torch.Generator) -> np.ndarray:
 
 class GuidedSampler:
     def __init__(self, base: ProFITi, clf: StrategyClassifier, fs, variables, device: torch.device,
-                 cfg: GuidanceConfig = GuidanceConfig()):
+                 cfg: GuidanceConfig = GuidanceConfig(), base_ext_weight: float = 1.0):
+        """base_ext_weight: 기반 모델 학습 때의 발관 손실 가중(체크포인트 extra의 ext_weight).
+        분류기는 실제 자료 분포에서 p(a | H, Y)를 배우고, 가중 학습한 기반은 결정별 경과 p(Y | H, a)는 같고
+        p(a | H)만 발관 쪽으로 base_ext_weight배(odds) 옮긴 분포에서 제안한다. 따라서 목표
+        p(Y | H, a) ∝ p_w(Y | H)·p_w(a | H, Y)를 맞추려면 분류기의 발관 odds에 base_ext_weight를 곱한다."""
+        if base_ext_weight <= 0:
+            raise ValueError("base_ext_weight는 0보다 커야 한다.")
         if base.cfg.n_strategies:
             raise ValueError("guidance의 기반 모델은 전략 조건이 없는 p(Y|H) 모델이어야 한다.")
         if not clf.uses_grid or not variables:
             raise ValueError("이력만 보는 positivity 분류기 p(a|H)는 guidance에 쓸 수 없다.")
         self.base, self.clf, self.fs, self.device, self.cfg = base.eval(), clf.eval(), fs, device, cfg
+        self.logit_shift = -float(np.log(base_ext_weight))  # 분류기 logit은 유지(1)의 log odds
         self.var_codes = [fs.out_codes[v] for v in variables]
         self.ss_code = fs.out_codes["support_state"]
         self.pairs = grid_pairs(self.var_codes) + [(1.0, self.ss_code)]
@@ -84,6 +91,7 @@ class GuidedSampler:
             picked = props.gather(-1, idx.unsqueeze(0).expand(M, -1, -1))  # [M, B, T·V + 1]
             grid = picked[..., : self.T * self.V].reshape(M * B, self.T, self.V)
             logit = self.clf(ctx.unsqueeze(0).expand(M, -1, -1).reshape(M * B, -1), grid).reshape(M, B)
+            logit = logit + self.logit_shift
             a = torch.as_tensor(np.asarray(strategies[s : s + B]), device=logit.device)
             logp = StrategyClassifier.log_prob(logit, a.unsqueeze(0).expand(M, -1)).cpu().numpy()  # [M, B]
             ss1 = self.fs.to_raw("support_state", picked[..., -1].cpu().numpy())  # [M, B]
