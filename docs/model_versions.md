@@ -1,4 +1,4 @@
-# 전략 조건 모델 버전 기록 (strategy_v2 – v8)
+# 전략 조건 모델 버전 기록 (strategy_v2 – v19)
 
 나중에 참고하기 위한 정리다. 수치는 모두 `outputs/<run>/`의 검증 분할(val, 사례 4,603 중 발관 302, 환자 발관 288·유지 1,099) 결과이며, seed 7 한 번씩만 학습했다. 발관 쪽 skill 차이 0.01–0.02는 잡음 범위일 수 있다.
 
@@ -15,8 +15,19 @@
 | strategy_v6 | 11-25 21:36 | `d95772b` | v5 + 급변 점수 s 조건(HR·MAP·SpO₂) | **유지 skill 최고, 발관 RF 과대 가장 적음** |
 | strategy_v7 | 11-26 00:19 | `d4d8566` | v6 + s에 RR 추가 + 흐름 FiLM 조건 | val NLL 최저이나 격자 지표는 v6보다 약간 나쁨 |
 | strategy_v8 | 11-26 11:00 | `51e0c48` | v6 기반: 급변 예측기 가중 20·이전 구간 통계, 유도 지표 토큰 | 급변 예측기·유지 RF 보정 개선, 유지 상태 skill·사망은 v6보다 나쁨 |
+| strategy_v9 | 11-26 20:14 | `00e5cc2` | v8 기반: treatment 사슬 + treatment 이력 입력(NF) | 보고서의 NF 비교 모델 |
+| strategy_v10 | 11-26 21:33 | `00e5cc2` | v9 + FM 연속 생성기(질의 attention velocity) + CFG | 격자에서 측정 패턴으로 중심이 치우침(CRPS FM/NF 1.05) |
+| strategy_v11 | – | `b153a14` | NF classifier-free guidance(밀도 비 importance resampling) | outputs 없음 |
+| strategy_v12 | 11-28 18:51 | `58f3441` | v10 + query별 중심·잔차 mixing(`--fm-arch mix`) | 치우침 해소, CRPS FM/NF 0.966 |
+| strategy_v13 | 11-28 20:28 | `b750bd3` | v12 + 마지막 관측값 중심 base noise(`--fm-prior locf`) | 가까운 시점 개선, 시간 상관 부족(급변 경로 4.7%) |
+| strategy_v15 | 11-28 22:19 | `549b96c`(추정) | v13 + GP base noise 2모수(`--fm-noise gp`) | 급변 경로 비율 회복(12.6%), AUROC 0.72 |
+| strategy_v16 | 11-28 23:18 | `549b96c` | v13 + GP base noise nugget 3모수 | v15와 차이는 표본 안, lag1 상관 낮아짐 |
+| strategy_v17 | 11-29 00:04 | `168ee9a`(추정) | v15 + `--ext-weight` | 이른 epoch 선택으로 나빠짐. 버림 |
+| strategy_v18 | 11-29 01:17 | `c8ae535` | v15 + 변수 간 상관(LMC) GP noise | **현재 최종 FM**(보고서 기준). 경로가 거칠어 event 과대 |
+| strategy_v19 | 학습 중 | `02b9a67` | v18 + `--lr-cosine`(cosine 학습률, 흐름은 마지막 epoch) | 결과 대기 |
+| q_base_w15 | 미학습 | `d0ac990` | 결정 없는 p(Y\|H)(NF) + 발관 가중 15 | 사후 conditioning 재검증용 |
 
-학습 시각은 `model.pt` 수정 시각이다. 커밋은 그 시점에 쓰인 코드로, 학습 직후 커밋된 경우(v3, v4)도 포함한다. 각 커밋에는 run 이름과 같은 로컬 git tag(`strategy_v2` … `strategy_v8`)가 붙어 있다(2026-11-26).
+학습 시각은 `model.pt` 수정 시각이다. 커밋은 그 시점에 쓰인 코드로, 학습 직후 커밋된 경우(v3, v4)도 포함한다. 각 커밋에는 run 이름과 같은 git tag(`strategy_v2` … `strategy_v19`, `q_base_w15`)가 붙어 있고 원격에도 올렸다(2026-11-29). v12–v19 모델 코드 커밋의 메시지는 run 이름 접두어로 고쳤다(2026-11-29, 이력 재작성으로 해시가 바뀜). (추정)은 학습 시작 시각을 몰라 커밋을 시각으로 짐작한 것이다.
 
 ### 커밋·태그 규칙 (v8부터)
 
