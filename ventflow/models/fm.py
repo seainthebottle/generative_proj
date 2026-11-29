@@ -192,7 +192,7 @@ def gp_covariance(time: torch.Tensor, var: torch.Tensor, mask: torch.Tensor, rho
 
 
 def coregionalization_mix(R: torch.Tensor) -> torch.Tensor:
-    """변수 간 상관 행렬 R(대각 1, 대칭 양의 준정부호) → 대칭 제곱근 M = R^½. M Mᵀ = R이라 M의 행 노름은 1이다."""
+    """변수 간 상관 행렬 R(대각 1, 대칭 양의 준정부호) → 대칭 제곱근 M = R^½. M Mᵀ = R이라 M의 행 norm은 1이다."""
     lam, U = torch.linalg.eigh(R.double())
     return (U @ torch.diag(lam.clamp_min(0).sqrt()) @ U.T).to(R.dtype)
 
