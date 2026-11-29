@@ -342,6 +342,17 @@ def main(argv=None) -> int:
     # 급변 지수: 급변 기준이 있는 첫 모델의 기준으로 실제 경과를 재고, 급변 조건 모델은 이력만으로 낸 예측도 넣는다
     abrupt_pre = None
     ab = next((f for f in forecasters if getattr(f, "abrupt_ref", None) is not None), None)
+    if ab is None and forecasters and hasattr(forecasters[0], "fs"):
+        # 급변 기준이 있는 모델이 없으면 평가(ventflow.evaluate)와 같은 규칙·표본으로 학습 분할에서 맞춘다
+        from ventflow.features.dataset import fit_abrupt_reference, sample_cases
+
+        ab = forecasters[0]
+        ref = fit_abrupt_reference(ctx.assembler(ab.fs),
+                                   sample_cases(ctx.cases, "train", 4, np.random.default_rng(args.seed + 7)))
+        for f in forecasters:
+            if hasattr(f, "abrupt_ref"):
+                f.abrupt_ref = ref
+        print("급변 점수 기준: 모델에 없어 학습 분할에서 맞춤")
     if ab is not None:
         ref, asm = ab.abrupt_ref, ctx.assembler(ab.fs)
         parts = [asm.abrupt_parts(int(p), ref.hours, ref.vars) for p in pos]
