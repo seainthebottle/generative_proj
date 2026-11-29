@@ -7,8 +7,8 @@
 - 독자는 프로젝트 이력을 모른다: 내부 버전 이름·실행 이름·파일 경로·내부 용어를 본문에 쓰지 않는다.
 - 주요 용어(임상·인과추론·ML)는 한국어로 옮기지 않고 영어로 쓴다(extubation, counterfactual, treatment, conditioning 등).
 - 최종 FM은 GP base noise에 변수 간 상관(linear model of coregionalization)을 넣은 구성. 상태·처치 사슬은 검증 손실 최저 epoch,
-  흐름은 cosine 학습률 60 epoch의 마지막 가중치(두 성분은 매개변수를 공유하지 않음). 목표 1의 NF 비교와 목표 2·3·4는 전체
-  validation(extubation 302건, 유지 4,301건, 사례당 표본 100개), 목표 1의 LOCF 비교는 test split 결과(2026-11-29).
+  흐름은 cosine 학습률 60 epoch의 마지막 가중치(두 성분은 매개변수를 공유하지 않음). 목표 1·2(LOCF·NF 비교 포함)는 test split(extubation 247건,
+  유지 4,290건), 목표 3·4는 validation split, 사례당 표본 100개(2026-11-29).
 -->
 
 # VentFlow: 불규칙·희소한 중환자실 자료에서 Flow Matching으로 중환자 인공호흡기 발관 후 예측 경과 생성
@@ -37,18 +37,18 @@ Intensive care unit(ICU)에서 invasive mechanical ventilation을 언제 끝낼�
 
 ## 3. 결과와 해석
 
-아래 표는 네 목표의 결과를 요약한 것이다. 목표 1의 LOCF·확률적 LOCF 비교는 test split, 나머지는 validation split의 결과이며, 세부 결과는 부록 B에 있다.
+아래 표는 네 목표의 결과를 요약한 것이다. 목표 1·2는 test split, 목표 3·4는 validation split의 결과이며, 세부 결과는 부록 B에 있다.
 
 | 목표 | 판정 | 핵심 수치 | 해석 |
 |---|---|---|---|
 | 1. 연속 임상 변수의 생성 정확도 | 성립 | Test CRPS가 LOCF의 0.67배, 확률적 LOCF의 0.85배, NF의 0.95배 | 평균 수준을 다른 query 없이 정해 분포의 중심이 실제에 가까움 |
-| 2. Extubation 뒤 급변의 재현 | 대부분 성립 | 급변 경로 비율 11.0%(실제 12.3%, NF 12.6%). 급변 판별 AUROC 0.74(NF 0.77) | 급변의 상당 부분은 이력으로 예측되지 않음 |
+| 2. Extubation 뒤 급변의 재현 | 성립 | 급변 경로 비율 10.9%(실제 11.4%, NF 12.2%). 급변 판별 AUROC 0.77(NF 0.74) | 급변의 상당 부분은 이력으로 예측되지 않음 |
 | 3. 희소한 결정의 conditioning | 성립 | Extubation 직후 1시간 state skill: direct conditioning 0.16, state-constrained 0.07·classifier guidance 0.05 | 결정 없이 학습하면 드문 extubation 경과를 덜 배움 |
 | 4. g-computation | 실패 | 유지 사례의 72%에서 extubation 확률 < 0.05. Vasopressor 중단 시 MAP +1.5 mmHg | 비슷한 이력의 extubation 사례가 드묾. "Vasopressor 중단"이 "이미 안정된 환자"로 인식 |
 
-목표 1에서 FM은 12개 변수 모두에서 LOCF보다 정확했고, 확률적 LOCF보다는 FiO₂의 12–24시간(1.02배, 차이 없음)을 뺀 모든 변수·시간 구간에서 정확했다. NF와의 격차는 예측 시점이 멀수록 커졌고(12–24시간 0.92배), 생성 분포의 중심도 실제에 가까웠다(12–24시간 PaCO₂ bias −0.28 mmHg, NF −1.36 mmHg).
+목표 1에서 FM은 12개 변수 모두에서 LOCF보다 정확했고, 확률적 LOCF보다는 FiO₂의 12–24시간(1.02배, 차이 없음)을 뺀 모든 변수·시간 구간에서 정확했다. NF와의 격차는 예측 시점이 멀수록 커졌고(12–24시간 0.92배), 생성 분포의 중심도 실제에 가까웠다(12–24시간 MAP bias −1.3 mmHg, NF −3.0 mmHg).
 
-목표 2에서 FM은 변수 간 상관도 실제에 가깝게 재현했고(같은 시각 pH–PaCO₂ 상관 −0.33, 실제 −0.39), respiratory failure와 tachypnea를 실제 빈도로 생성했다. 판별력은 두 모델 모두 이력만으로 급변의 크기를 예측하는 상한(rank correlation 0.40–0.45) 근처였고, AUROC 차이(0.03)는 표준오차보다 작았다. 다만 생성한 SpO₂의 1시간 변화량이 실제보다 커서(SD 1.11배) SpO₂ 저산소를 실제의 2.7배로 생성했다. 결국 FM은 NF보다 정확하면서 급변을 대등하게 재현했다.
+목표 2에서 FM은 시간·변수 간 상관을 NF보다 실제에 가깝게 재현했고(같은 시각 pH–PaCO₂ 상관 −0.47, 실제 −0.56, NF −0.27), respiratory failure와 tachypnea도 NF보다 실제 빈도에 가깝게 생성했다. 급변 판별 AUROC는 test에서 FM이 0.03 높았고 validation에서는 NF가 0.03 높아, 두 차이 모두 표준오차(약 0.05) 안이었다. 두 모델 모두 이력만으로 급변의 크기를 예측하는 상한(rank correlation 0.40–0.45) 근처에 있다. 다만 생성한 SpO₂의 1시간 변화량이 실제보다 커서(SD 1.21배) SpO₂ 저산소를 실제의 1.6배로 생성했다. 결국 FM은 NF보다 정확하면서 급변을 대등하게 재현했다.
 
 목표 3에서 결정 없이 학습한 모델은 extubation 경과도 유지 쪽으로 생성해, 생성 뒤에 결정을 반영해도 관측 비율 baseline에 못 미쳤다(state skill −0.21, −0.24). 결정은 첫 시각 state로 정해지므로 extubation 사례에 가중을 주어도 결정별 경과는 바뀌지 않으며, 이렇게 학습하자 두 사후 방법 모두 baseline을 넘었다. **사후 conditioning의 실패는 방법이 아니라 드문 extubation 경과를 덜 배운 탓이었고, 가장 정확한 방법은 direct conditioning이었다.** 최종 모델의 reintubation 비율은 9.1%(실제 10.6%)였다.
 
@@ -58,7 +58,7 @@ Intensive care unit(ICU)에서 invasive mechanical ventilation을 언제 끝낼�
 
 새로 만든 FM generator는 불규칙·희소한 ICU 자료에서 연속 임상 변수를 baseline과 NF보다 정확하게 생성하고 extubation 뒤 급변을 실제 빈도로 재현했으며, 드문 결정은 direct conditioning으로 반영하는 것이 가장 정확했다. 그러나 positivity 위반과 생성 순서 때문에 시나리오를 counterfactual로 해석할 근거는 얻지 못했다. 따라서 이 모델은 실제로 내려진 결정 아래의 경과와 급변 가능성을 예측하는 데에는 쓸 수 있지만, 두 결정의 효과를 비교하는 도구로 쓰기는 아직 이르다.
 
-이 실험에는 한계도 있다. Extubation 사례가 적고(validation 302건), 모든 비교를 학습 seed 하나로만 수행했으며, LOCF와 NF 외의 생성 모델과는 비교하지 않았다(부록 B.5). FM이 생성한 MAP·SpO₂는 1시간 변화량의 SD가 실제의 1.21배·1.11배로 커서 SpO₂ 저산소를 과대 생성했다. 또한 treatment의 intervention 효과를 추정하려면 상태와 treatment를 시각마다 번갈아 생성하는 sequential 구조가 필요하다.
+이 실험에는 한계도 있다. Extubation 사례가 적고(validation 302건, test 247건), 모든 비교를 학습 seed 하나로만 수행했으며, LOCF와 NF 외의 생성 모델과는 비교하지 않았다(부록 B.5). FM이 생성한 MAP·SpO₂는 1시간 변화량의 SD가 실제의 1.22배·1.21배로 커서 SpO₂ 저산소를 과대 생성했다. 또한 treatment의 intervention 효과를 추정하려면 상태와 treatment를 시각마다 번갈아 생성하는 sequential 구조가 필요하다.
 
 ---
 
@@ -346,11 +346,11 @@ $$
 
 급변 점수는 HR·MAP·RR·SpO₂마다 $t_0$ 직전 6시간과 직후 6시간의 평균 변화와 변동(SD) 변화를 train split 유지 사례의 분포(중앙값·MAD)로 표준화한 뒤, 그 제곱 평균의 제곱근으로 낸다. 생성 표본에도 같은 함수를 1시간 grid의 값에 적용하며, 유지 사례 95백분위를 넘으면 급변 경로로 본다. ABG 기준 respiratory failure는 grid에서 매시간 판정하면 실제(하루 평균 약 1.2회 측정)보다 판정 기회가 많아지므로, 사례마다 실제로 ABG를 잰 시각에서만 판정했다.
 
-Counterfactual 시나리오는 실제 관측값이 없어 채점할 수 없다. 따라서 모든 평가는 실제로 내려진 결정을 조건으로 사례당 표본 100개를 생성해 수행했다. 평가 사례는 split마다 extubation 전부와, 환자당 최대 4건의 유지 사례로 구성했다(validation: extubation 302건, 유지 4,301건; test: extubation 247건, 유지 4,290건). 모델과 설정은 모두 validation split에서 골랐고, test split은 최종 모델의 연속 임상 변수 CRPS 비율(목표 1)을 잴 때 한 번만 썼다. 결정 conditioning 방법의 비교는 짧은 학습(12 epoch)으로 수행했다. 최종 모델의 state·treatment model과 FM generator는 매개변수를 공유하지 않아 따로 학습하고 골랐다. State·treatment model은 validation loss가 가장 낮은 epoch를, FM generator는 학습률을 cosine으로 0까지 줄이며 60 epoch 학습한 마지막 가중치를 썼다. CFM loss는 일찍 평평해져, 학습률을 고정하면 최저 epoch가 학습률에 따른 가중치의 출렁임으로 정해지기 때문이다. NF는 early stopping까지 학습했다.
+Counterfactual 시나리오는 실제 관측값이 없어 채점할 수 없다. 따라서 모든 평가는 실제로 내려진 결정을 조건으로 사례당 표본 100개를 생성해 수행했다. 평가 사례는 split마다 extubation 전부와, 환자당 최대 4건의 유지 사례로 구성했다(validation: extubation 302건, 유지 4,301건; test: extubation 247건, 유지 4,290건). 모델과 설정은 모두 validation split에서 골랐고, test split은 모델 선택이 끝난 뒤 최종 모델과 NF의 목표 1·2 비교에 한 번만 썼다. 결정 conditioning 방법의 비교는 짧은 학습(12 epoch)으로 수행했다. 최종 모델의 state·treatment model과 FM generator는 매개변수를 공유하지 않아 따로 학습하고 골랐다. State·treatment model은 validation loss가 가장 낮은 epoch를, FM generator는 학습률을 cosine으로 0까지 줄이며 60 epoch 학습한 마지막 가중치를 썼다. CFM loss는 일찍 평평해져, 학습률을 고정하면 최저 epoch가 학습률에 따른 가중치의 출렁임으로 정해지기 때문이다. NF는 early stopping까지 학습했다.
 
 ## 부록 B. 세부 결과
 
-본문 3장의 목표별 결과를 자세히 보인다. 목표 1의 LOCF·확률적 LOCF 비교는 test split, 나머지는 모두 validation split 결과이다.
+본문 3장의 목표별 결과를 자세히 보인다. 목표 1·2는 test split, 목표 3·4는 validation split 결과이다.
 
 ### B.1 목표 1: 연속 임상 변수의 생성 정확도
 
@@ -361,34 +361,34 @@ Counterfactual 시나리오는 실제 관측값이 없어 채점할 수 없다. 
 | LOCF | 0.692 | 0.662 | 0.654 | 0.672 (0.665, 0.679) | 0.596 (0.574, 0.618) |
 | 확률적 LOCF | 0.861 | 0.846 | 0.851 | 0.853 (0.845, 0.861) | 0.789 (0.760, 0.815) |
 
-NF와의 비교는 같은 조건 encoder·state model·treatment model에 연속 임상 변수 생성기만 FM과 NF로 달리 한 두 모델을, 전체 validation(extubation 302건, 유지 4,301건)에서 수행했다.
+NF와의 비교는 같은 조건 encoder·state model·treatment model에 연속 임상 변수 생성기만 FM과 NF로 달리 한 두 모델을, 같은 test split에서 수행했다.
 
 | 지표 | FM | NF |
 |---|---|---|
-| 연속 임상 변수 CRPS, NF 대비(0–1h / 6–12h / 12–24h / 전체) | 0.976 / 0.951 / 0.919 / 0.954 | 1 |
-| 12–24h bias: pH / PaCO₂ / lactate | 0.000 / −0.28 / −0.11 | −0.014 / −1.36 / +0.22 |
+| 연속 임상 변수 CRPS, NF 대비(0–1h / 6–12h / 12–24h / 전체) | 0.987 / 0.940 / 0.917 / 0.953 | 1 |
+| 12–24h bias: MAP / pH / lactate | −1.34 / +0.005 / −0.14 | −3.05 / −0.011 / +0.21 |
 
-FM은 모든 시간 구간에서 NF보다 정확했고, 예측 시점이 멀수록 격차가 컸다. 생성 분포의 중심도 FM이 실제에 더 가까웠다.
+FM은 0–1시간에서는 NF와 비슷했고(0.99배), 예측 시점이 멀수록 격차가 커졌다. 생성 분포의 중심도 FM이 실제에 더 가까웠다. Validation split에서도 결과는 같았다(전체 0.954배, 12–24시간 0.919배).
 
-#### B.1.1 변수별 비교: normalizing flow 대비 (validation split)
+#### B.1.1 변수별 비교: normalizing flow 대비 (test split)
 
 표의 값은 변수·시간 구간별 CRPS 비(FM/NF)이며, 1보다 작으면 FM이 낫다.
 
 | 변수 | 0–1h | 6–12h | 12–24h | 12–24h bias FM | 12–24h bias NF |
 |---|---|---|---|---|---|
-| HR | 1.00 | 0.98 | 0.94 | −1.61 | −1.69 |
-| MAP | 1.00 | 0.97 | 0.95 | −1.22 | −2.86 |
-| RR | 1.02 | 0.99 | 0.98 | −0.21 | −0.29 |
-| SpO₂ | 1.01 | 0.94 | 0.80 | +0.54 | +0.27 |
-| Temperature | 0.98 | 0.99 | 0.96 | +0.01 | −0.06 |
-| FiO₂ | 0.89 | 0.87 | 0.86 | −0.03 | −0.05 |
-| PaO₂ | 1.01 | 0.98 | 0.95 | −8.56 | −3.03 |
-| PaCO₂ | 0.99 | 1.00 | 0.96 | −0.28 | −1.36 |
-| pH | 1.01 | 0.92 | 0.85 | 0.000 | −0.014 |
-| Lactate | 0.81 | 0.82 | 0.87 | −0.11 | +0.22 |
-| GCS motor | 1.01 | 0.99 | 0.98 | +0.01 | +0.09 |
-| RASS | 1.01 | 0.98 | 0.96 | −0.14 | −0.01 |
-| 12변수 geometric mean | 0.976 | 0.951 | 0.919 | 전체 0.954 | |
+| HR | 1.00 | 0.98 | 0.93 | −1.65 | −1.81 |
+| MAP | 1.00 | 0.97 | 0.94 | −1.34 | −3.05 |
+| RR | 1.02 | 1.00 | 0.98 | −0.13 | −0.19 |
+| SpO₂ | 1.01 | 0.93 | 0.79 | +0.69 | +0.30 |
+| Temperature | 1.01 | 0.99 | 0.97 | −0.01 | −0.09 |
+| FiO₂ | 0.88 | 0.85 | 0.84 | −0.04 | −0.06 |
+| PaO₂ | 1.01 | 0.97 | 0.96 | −8.47 | −2.68 |
+| PaCO₂ | 1.03 | 1.01 | 0.99 | −1.03 | −1.92 |
+| pH | 1.03 | 0.93 | 0.86 | +0.005 | −0.011 |
+| Lactate | 0.86 | 0.75 | 0.84 | −0.14 | +0.21 |
+| GCS motor | 1.02 | 0.98 | 0.97 | +0.03 | +0.10 |
+| RASS | 0.99 | 0.97 | 0.96 | −0.16 | −0.03 |
+| 12변수 geometric mean | 0.987 | 0.940 | 0.917 | 전체 0.953 | |
 
 #### B.1.2 변수별 비교: 마지막 관측값 baseline 대비 (test split)
 
@@ -415,32 +415,32 @@ FiO₂는 의료진이 정하는 설정값이어서 마지막 값이 그대로 �
 
 ### B.2 목표 2: extubation 뒤 급변의 재현
 
-두 번째 가설은 대부분 성립했다. 아래 표는 B.1과 같은 두 모델을 같은 validation 사례에서 비교한 것이다.
+두 번째 가설은 성립했다. 아래 표는 B.1과 같은 두 모델을 test split(extubation 246건, 유지 4,283건)에서 비교한 것이다.
 
 | 지표 | FM | NF | 실제 |
 |---|---|---|---|
-| Extubation 급변 경로 비율 | 0.110 | 0.126 | 0.123 |
-| Extubation 급변 판별 AUROC / rank correlation | 0.743 / 0.459 | 0.768 / 0.506 | – |
-| 유지 급변 판별 AUROC | 0.785 | 0.769 | – |
-| Extubation respiratory failure(실제 ABG 시각에서 판정) | 0.120 | 0.125 | 0.108 |
-| Extubation tachypnea(RR > 35, 2시간 연속) | 0.042 | 0.067 | 0.041 |
-| Extubation SpO₂ 저산소(SpO₂ < 90, 2시간 연속) | 0.036 | 0.015 | 0.014 |
-| Extubation hypercapnic respiratory failure(pH < 7.35, PaCO₂ > 45 동시, 실제 ABG 시각에서 판정) | 0.032 | 0.030 | 0.042 |
+| Extubation 급변 경로 비율 | 0.109 | 0.122 | 0.114 |
+| Extubation 급변 판별 AUROC / rank correlation | 0.774 / 0.486 | 0.743 / 0.466 | – |
+| 유지 급변 판별 AUROC | 0.763 | 0.755 | – |
+| Extubation respiratory failure(실제 ABG 시각에서 판정) | 0.121 | 0.132 | 0.104 |
+| Extubation tachypnea(RR > 35, 2시간 연속) | 0.039 | 0.061 | 0.023 |
+| Extubation SpO₂ 저산소(SpO₂ < 90, 2시간 연속) | 0.033 | 0.018 | 0.021 |
+| Extubation hypercapnic respiratory failure(pH < 7.35, PaCO₂ > 45 동시, 실제 ABG 시각에서 판정) | 0.038 | 0.039 | 0.044 |
 
-급변 경로 비율은 두 모델 모두 실제와 비슷했지만, extubation 급변 환자를 가르는 능력은 NF가 조금 높았다(AUROC 0.03, rank correlation 0.05 차이). Extubation이 302건뿐이라 두 차이 모두 표준오차보다 작다. 유지 사례에서는 FM의 AUROC가 0.02 높았다. 두 모델 모두 판별력은 이력만으로 급변을 예측하는 상한(rank correlation 0.40–0.45) 근처에 머물렀다. Test split에서도 FM의 extubation 급변 경로 비율은 0.109(실제 0.114), AUROC는 0.774였다. Event에서는 FM이 respiratory failure와 tachypnea를 실제에 가깝게 생성했지만, SpO₂ 저산소는 실제의 2.7배로 과대였다. 생성한 SpO₂의 1시간 변화량이 실제보다 커서(SD 1.11배, B.2.1) 기준 근처의 경로가 기준을 넘나드는 일이 잦기 때문이다. 두 변수가 함께 기준을 넘는 hypercapnic respiratory failure는 두 모델 모두 실제보다 조금 낮았다. ABG 기준 respiratory failure를 1시간 grid에서 6시간마다 판정하면 FM의 예측 비율이 0.222로 실제의 2.1배가 되지만, 같은 표본을 실제 ABG 시각에서만 판정하면 0.120으로 줄어든다. 검사가 드물어 실제로는 포착되지 않는 구간까지 grid 위에서 촘촘히 판정하면 과대 예측처럼 보이는 셈이다.
+급변 경로 비율은 두 모델 모두 실제와 비슷했고, extubation 급변 환자를 가르는 능력은 FM이 조금 높았다(AUROC 0.03, rank correlation 0.02 차이). Validation split(extubation 302건)에서는 반대로 NF가 AUROC 0.03, rank correlation 0.05 높았다(FM 0.743·0.459, NF 0.768·0.506). Extubation이 250–300건뿐이라 두 split의 차이 모두 표준오차보다 작으므로, 두 모델의 판별력은 대등하다고 본다. 두 모델 모두 판별력은 이력만으로 급변을 예측하는 상한(rank correlation 0.40–0.45) 근처에 머물렀다. Event에서는 FM이 respiratory failure와 tachypnea를 NF보다 실제에 가깝게 생성했지만, SpO₂ 저산소는 실제의 1.6배로 과대였다. 생성한 SpO₂의 1시간 변화량이 실제보다 커서(SD 1.21배, B.2.1) 기준 근처의 경로가 기준을 넘나드는 일이 잦기 때문이다. 두 변수가 함께 기준을 넘는 hypercapnic respiratory failure는 두 모델 모두 실제보다 조금 낮았다. ABG 기준 respiratory failure를 1시간 grid에서 6시간마다 판정하면 FM의 예측 비율이 0.210으로 실제의 2.0배가 되지만, 같은 표본을 실제 ABG 시각에서만 판정하면 0.121로 줄어든다. 검사가 드물어 실제로는 포착되지 않는 구간까지 grid 위에서 촘촘히 판정하면 과대 예측처럼 보이는 셈이다.
 
-#### B.2.1 시간·변수 간 결합 구조 (Flow Matching, extubation, 실제 짝과 같은 사례·시각)
+#### B.2.1 시간·변수 간 결합 구조 (test split, extubation, 실제 짝과 같은 사례·시각)
 
-| 짝 | 상관: 실제 / FM | 1시간 변화량 SD 비(FM/실제) | 극단값 지속 비율: 실제 / FM |
+| 짝 | 상관: 실제 / FM / NF | 1시간 변화량 SD 비: FM / NF | 극단값 지속 비율: 실제 / FM |
 |---|---|---|---|
-| HR, 연속 두 시간 | 0.882 / 0.882 | 0.98 | 0.59 / 0.57 (HR > 120) |
-| MAP, 연속 두 시간 | 0.674 / 0.559 | 1.21 | 0.44 / 0.37 (MAP < 65) |
-| RR, 연속 두 시간 | 0.604 / 0.625 | 1.00 | 0.21 / 0.20 (RR > 35) |
-| SpO₂, 연속 두 시간 | 0.661 / 0.722 | 1.11 | 0.37 / 0.39 (SpO₂ < 90) |
-| Temperature, 연속 두 시간 | 0.913 / 0.889 | 0.85 | – |
-| pH–PaCO₂, 같은 시각 | −0.390 / −0.333 | – | 0.50 / 0.48 (두 기준 동시) |
+| HR, 연속 두 시간 | 0.860 / 0.878 / 0.783 | 0.94 / 1.23 | 0.57 / 0.55 (HR > 120) |
+| MAP, 연속 두 시간 | 0.704 / 0.588 / 0.626 | 1.22 / 1.20 | 0.52 / 0.41 (MAP < 65) |
+| RR, 연속 두 시간 | 0.575 / 0.619 / 0.554 | 1.00 / 1.24 | 0.23 / 0.21 (RR > 35) |
+| SpO₂, 연속 두 시간 | 0.562 / 0.736 / 0.821 | 1.21 / 1.69 | 0.38 / 0.43 (SpO₂ < 90) |
+| Temperature, 연속 두 시간 | 0.879 / 0.891 / 0.712 | 0.88 / 1.55 | – |
+| pH–PaCO₂, 같은 시각 | −0.560 / −0.474 / −0.268 | – | 0.55 / 0.64 (두 기준 동시) |
 
-같은 변수의 시간 상관과 같은 시각 pH–PaCO₂ 상관은 실제에 가까웠다. 급변 점수의 주성분인 몇 시간에 걸친 평균 변화가 실제처럼 표본 사이에서 퍼지려면 이 시간 상관이 필요하다. 1시간 변화량의 SD는 HR·RR에서 실제와 같았지만 MAP·SpO₂에서는 실제보다 21%·11% 컸고, MAP은 lag 상관도 낮았다(0.56, 실제 0.67). B.2의 SpO₂ 저산소 과대 생성은 이 1시간 변화량의 차이에서 온다.
+FM은 같은 변수의 시간 상관과 같은 시각 pH–PaCO₂ 상관을 NF보다 실제에 가깝게 재현했다. 급변 점수의 주성분인 몇 시간에 걸친 평균 변화가 실제처럼 표본 사이에서 퍼지려면 이 시간 상관이 필요하다. 1시간 변화량의 SD도 FM은 HR·RR·temperature에서 실제에 가까웠던 반면(0.88–1.00배), NF는 1.23–1.55배로 컸다. 다만 FM도 MAP·SpO₂에서는 실제보다 22%·21% 컸고, MAP은 lag 상관도 낮았다(0.59, 실제 0.70). B.2의 SpO₂ 저산소 과대 생성은 이 1시간 변화량의 차이에서 온다.
 
 ### B.3 목표 3: 희소한 extubation 결정의 conditioning
 
