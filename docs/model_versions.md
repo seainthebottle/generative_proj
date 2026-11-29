@@ -19,19 +19,20 @@
 | strategy_v10 | 11-26 21:33 | `00e5cc2` | v9 + FM 연속 생성기(질의 attention velocity) + CFG | 격자에서 측정 패턴으로 중심이 치우침(CRPS FM/NF 1.05) |
 | strategy_v11 | – | `b153a14` | NF classifier-free guidance(밀도 비 importance resampling) | outputs 없음 |
 | strategy_v12 | 11-28 18:51 | `58f3441` | v10 + query별 중심·잔차 mixing(`--fm-arch mix`) | 치우침 해소, CRPS FM/NF 0.966 |
-| strategy_v13 | 11-28 20:28 | `b750bd3` | v12 + 마지막 관측값 중심 base noise(`--fm-prior locf`) | 가까운 시점 개선, 시간 상관 부족(급변 경로 4.7%) |
-| strategy_v15 | 11-28 22:19 | `549b96c`(추정) | v13 + GP base noise 2모수(`--fm-noise gp`) | 급변 경로 비율 회복(12.6%), AUROC 0.72 |
-| strategy_v16 | 11-28 23:18 | `549b96c` | v13 + GP base noise nugget 3모수 | v15와 차이는 표본 안, lag1 상관 낮아짐 |
-| strategy_v17 | 11-29 00:04 | `168ee9a`(추정) | v15 + `--ext-weight` | 이른 epoch 선택으로 나빠짐. 버림 |
-| strategy_v18 | 11-29 01:17 | `c8ae535` | v15 + 변수 간 상관(LMC) GP noise | **현재 최종 FM**(보고서 기준). 경로가 거칠어 event 과대 |
-| strategy_v19 | 학습 중 | `02b9a67` | v18 + `--lr-cosine`(cosine 학습률, 흐름은 마지막 epoch) | 결과 대기 |
-| q_base_w15 | 미학습 | `d0ac990` | 결정 없는 p(Y\|H)(NF) + 발관 가중 15 | 사후 conditioning 재검증용 |
+| strategy_v13 | 11-28 20:28 | `e6b7955` | v12 + 마지막 관측값 중심 base noise(`--fm-prior locf`) | 가까운 시점 개선, 시간 상관 부족(급변 경로 4.7%) |
+| strategy_v15 | 11-28 22:19 | `12c5192`(추정) | v13 + GP base noise 2모수(`--fm-noise gp`) | 급변 경로 비율 회복(12.6%), AUROC 0.72 |
+| strategy_v16 | 11-28 23:18 | `12c5192` | v13 + GP base noise nugget 3모수 | v15와 차이는 표본 안, lag1 상관 낮아짐 |
+| strategy_v17 | 11-29 00:04 | `0ddab00`(추정) | v15 + `--ext-weight` | 이른 epoch 선택으로 나빠짐. 버림 |
+| strategy_v18 | 11-29 01:17 | `5d9a0aa` | v15 + 변수 간 상관(LMC) GP noise | 변수 간 상관 재현. 경로가 거칠어 event 과대 |
+| strategy_v19 | 11-29 10:52 | `0f81a4a` | v18 + `--lr-cosine`(cosine 학습률, 흐름은 마지막 epoch) | 흐름 개선(event 과대 해소), 상태 사슬 흔들림(재삽관 4.5%) |
+| strategy_v20 | 11-29 11:01 | `c11b7bf` | v18의 상태·처치 사슬 + v19의 흐름(`scripts/compose_checkpoint.py`, 학습 없음) | **최종 FM**(보고서 기준). CRPS NF 대비 0.95, 재삽관 9.1% |
+| q_base_w15 | 미학습 | `a0d9840` | 결정 없는 p(Y\|H)(NF) + 발관 가중 15 | 사후 conditioning 재검증용 |
 
-학습 시각은 `model.pt` 수정 시각이다. 커밋은 그 시점에 쓰인 코드로, 학습 직후 커밋된 경우(v3, v4)도 포함한다. 각 커밋에는 run 이름과 같은 git tag(`strategy_v2` … `strategy_v19`, `q_base_w15`)가 붙어 있고 원격에도 올렸다(2026-11-29). v12–v19 모델 코드 커밋의 메시지는 run 이름 접두어로 고쳤다(2026-11-29, 이력 재작성으로 해시가 바뀜). (추정)은 학습 시작 시각을 몰라 커밋을 시각으로 짐작한 것이다.
+학습 시각은 `model.pt` 수정 시각이다. 커밋은 그 시점에 쓰인 코드로, 학습 직후 커밋된 경우(v3, v4)도 포함한다. 각 커밋에는 run 이름과 같은 git tag(`strategy_v2` … `strategy_v19`, `q_base_w15`)가 붙어 있고 원격에도 올렸다(2026-11-29). v12–v19 모델 코드 커밋의 메시지는 run 이름 접두어로 고치고 `[공통]`은 지웠다(2026-11-29, 이력 재작성으로 해시가 바뀜). (추정)은 학습 시작 시각을 몰라 커밋을 시각으로 짐작한 것이다.
 
 ### 커밋·태그 규칙 (v8부터)
 
-- 커밋 메시지 맨 앞에 어느 버전의 코드인지 적는다: `[strategy_v8] …`. 다음 학습 run을 위한 변경이면 그 run 이름을, 평가·화면처럼 모델과 무관한 변경이면 `[공통]`을 쓴다.
+- 커밋 메시지 맨 앞에 어느 버전의 코드인지 적는다: `[strategy_v8] …`. 다음 학습 run을 위한 변경이면 그 run 이름을, 평가·화면·문서처럼 모델과 무관한 변경에는 접두어를 붙이지 않는다(2026-11-29부터, 이전의 `[공통]`도 이 브랜치에서 지움).
 - 기존 버전을 바탕으로 고친 모델도 새 번호를 붙이고, 기반 버전을 이 문서에 적는다(예: strategy_v8 = v6 기반).
 - run을 학습한 코드의 커밋에 run 이름으로 annotated tag를 붙인다: `git tag -a strategy_v8 <커밋> -m "strategy_v8 학습에 쓴 코드"`.
 - 이 문서의 표에 행을 추가한다.
