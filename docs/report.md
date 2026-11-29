@@ -17,7 +17,7 @@
 
 Intensive care unit(ICU)에서 invasive mechanical ventilation을 언제 끝낼지(extubation) 결정하는 것은 매우 까다로운 결정에 속한다. Extubation이 너무 이르면 재삽관 위험이 커지고, 너무 늦으면 호흡기계 합병증과 재원 기간이 늘어난다. 특히 extubation 뒤 소수의 환자에게서 짧은 시간에 활력 징후가 크게 나빠지는 급변이 일어나며, 의료진이 알고 싶은 것은 평균적인 경과보다 이런 급변의 가능성이다. 한 환자에게서는 두 선택 중 하나의 경과만 관찰되므로, 두 선택의 결과를 비교하려면 observational data로 counterfactual을 추정해야 한다. 그 고전적인 방법이 g-computation(Robins, 1986)이며, conditional generative model을 outcome model로 쓰면 경과 전체의 분포를 시나리오로 생성할 수 있다. 다만 ICU 자료는 변수마다 측정 시각과 빈도가 제각각이어서 일반적인 시계열 모델을 그대로 적용하기 어렵다.
 
-이 연구는 irregularly sampled time series를 위한 conditional normalizing flow(NF)인 ProFITi(Yalavarthi et al., 2025)의 조건 encoder를 바탕으로, 그 NF 생성기 대신 Flow Matching(FM; Lipman et al., 2023) 생성기를 새로 만들어 네 가지 목표를 검증했다. 첫째, 변수마다 측정 시각과 빈도가 다른 자료에서 향후 24시간의 연속 임상 변수를, 마지막 관측값을 이어 쓰는 LOCF·확률적 LOCF와 같은 encoder를 쓰는 NF보다 낮은 CRPS로 생성한다. 둘째, extubation 뒤 급변 경로를 실제 빈도로 생성하고 실제 급변 환자를 NF만큼 가려낸다. 셋째, decision point의 0.24%에 불과한 extubation 결정을 조건으로 거는 방법(direct conditioning, classifier guidance, state-constrained conditioning)을 비교해, extubation 뒤 respiratory support state를 관측 비율 baseline보다 정확하게 생성하는 방법을 찾는다. 넷째, g-computation으로 결정이나 treatment를 바꾼 counterfactual 경과를 얻는다.
+이 실험은 irregularly sampled time series를 위한 conditional normalizing flow(NF)인 ProFITi(Yalavarthi et al., 2025)의 조건 encoder를 바탕으로, 그 NF 생성기 대신 Flow Matching(FM; Lipman et al., 2023) 생성기를 새로 만들어 네 가지 목표를 검증했다. 첫째, 변수마다 측정 시각과 빈도가 다른 자료에서 향후 24시간의 연속 임상 변수를, 마지막 관측값을 이어 쓰는 LOCF·확률적 LOCF와 같은 encoder를 쓰는 NF보다 낮은 CRPS로 생성한다. 둘째, extubation 뒤 급변 경로를 실제 빈도로 생성하고 실제 급변 환자를 NF만큼 가려낸다. 셋째, decision point의 0.24%에 불과한 extubation 결정을 조건으로 거는 방법(direct conditioning, classifier guidance, state-constrained conditioning)을 비교해, extubation 뒤 respiratory support state를 관측 비율 baseline보다 정확하게 생성하는 방법을 찾는다. 넷째, g-computation으로 결정이나 treatment를 바꾼 counterfactual 경과를 얻는다.
 
 결론부터 말하면 **FM은 NF보다 정확하면서 extubation 뒤 급변을 실제 빈도로 재현했지만, g-computation을 통한 counterfactual 시나리오는 목표에 이르지 못했다.**
 
@@ -25,11 +25,15 @@ Intensive care unit(ICU)에서 invasive mechanical ventilation을 언제 끝낼�
 
 본 실험은 Medical Information Mart for Intensive Care IV(MIMIC-IV) v3.1의 invasive mechanical ventilation 환자 7,366명에서 추출한 decision point(extubation 여부를 판단하는 시점) 777,145건(이 중 extubation 1,846건)을 사용했다(부록 A.1). 모델은 결정 시점 $t_0$ 이전 48시간의 이력 $H$와 결정 $a$(0: 발관, 1: 유지)를 받아 이후 24시간의 경과 $Y$를 생성한다. $Y$는 시간별 respiratory support state $S$, 시간별 treatment $T$(sedative·vasopressor 투여 여부), 연속 임상 변수 12종 $Y_{\text{cont}}$로 이루어진다. 모델은 $p(Y \mid H, a) = p(S \mid H, a)\,p(T \mid S, H, a)\,p(Y_{\text{cont}} \mid S, T, H, a)$로 나누어, $S$와 $T$는 시간별 autoregressive categorical model로, $Y_{\text{cont}}$는 FM으로 생성한다. FM은 Gaussian noise를 데이터 쪽으로 옮기는 속도(velocity field)를 regression loss로 학습하고, 생성할 때 이 속도를 따라 noise를 적분한다. 실제 측정 시각을 '시각–변수' 쌍(query)으로 주면 '언제 무엇을 쟀는가'라는 미래 정보가 새어 들어가므로(예: FiO₂ 기록은 산소 치료 중임을 알려 준다), 생성과 평가는 모두 1시간 간격의 grid에서 수행했다.
 
-새로 만든 FM 생성기의 핵심은 이 자료에 맞춘 세 가지 설계이다(부록 A.4). 첫째, 분포의 중심은 query마다 자기 조건만 보는 네트워크가 정하고, query 사이의 상관은 평균이 0인 잔차에만 거는 유계 선형 mixing이 맡는다. 학습 자료에서는 자주 측정되는 환자가 중증이므로, query끼리 직접 참조하면 이 측정 패턴이 grid 생성에서 분포의 중심을 중증 쪽으로 옮기기 때문이다. 둘째, base noise의 중심을 각 변수의 마지막 관측값으로 둔다. 셋째, query끼리 상관이 있는 Gaussian process(GP) base noise를 쓴다. 변수마다 자기 시간 상관을 갖는 GP를 두고, 이를 같은 시각의 변수 간 상관(예: pH와 PaCO₂)으로 섞는다. Query마다 독립인 noise에서는 생성 경로가 시간마다 따로 흔들려 몇 시간에 걸쳐 일관되게 변하는 급변 경로가 드물어지고, 두 변수가 함께 기준을 넘어야 하는 event도 드물어진다. 이 공분산은 query의 시각과 변수로만 정해지므로 FM의 학습 조건을 지키고, query를 더해도 기존 query들의 결합 분포가 바뀌지 않아 학습(실제 측정 시각)과 생성(grid)에서 일관된다(부록 A.4).
+목표 1의 연속 임상 변수를 생성하기 위해 FM 생성기를 이 자료에 맞게 설계했다(부록 A.4). 첫째, 각 값의 평균 수준은 다른 query를 보지 않고 정하고, 다른 query는 값들이 함께 오르내리는 정도를 정할 때만 참고한다. 학습 자료에서는 상태가 나쁜 환자일수록 자주 검사하므로, 다른 query를 보고 평균 수준까지 정하게 하면 1시간마다 값을 생성하는 grid에서는 모든 환자를 자주 검사받는 중증 환자로 보고 값을 나쁜 쪽으로 치우치게 생성하기 때문이다. 둘째, FM이 생성을 시작하는 무작위 값(noise)을 각 변수의 마지막 관측값 주변에서 뽑는다. 출발점이 실제 값에 가까워 가까운 시점의 오차가 줄어든다. 정확도는 continuous ranked probability score(CRPS)로 재고, last observation carried forward(LOCF), 확률적 LOCF(마지막 값에 경과 시간별 잔차 분포를 더한 것), 같은 encoder 위의 NF와 비교했다.
 
-결정을 $a$로 정했다면 나타났을 경과를 $Y(a)$라 하자. g-computation은 실제로 내려진 결정의 경과가 곧 관찰된 경과이고(consistency), 어떤 이력에서든 두 결정이 모두 일어날 수 있으며(positivity), 결정과 경과에 함께 영향을 주는 요인이 모두 이력에 들어 있다는(conditional exchangeability) 가정에 기댄다. 이때 $p(Y(a) \mid H) = p(Y \mid H, a)$이므로, 같은 이력에 두 결정을 각각 넣어 생성한 경과가 곧 counterfactual 시나리오가 된다. 결정을 조건으로 거는 방법은 세 가지를 비교했다. Direct conditioning은 학습 단계부터 $a$를 입력에 넣는다. Classifier guidance와 state-constrained conditioning은 결정 없이 학습한 $p(Y \mid H)$에서 생성한 뒤, 각각 생성 경로로 결정을 맞히는 classifier의 확률로 표본을 다시 뽑거나 첫 시각의 state를 결정에 맞는 값으로 제한한다. 이 문제에서는 결정이 첫 시각의 state로 정해지므로 classifier guidance는 이론상 첫 시각 state가 결정과 맞지 않는 표본을 버리는 것과 같고, 가중치 $w > 1$인 classifier-free guidance는 결정의 효과를 과장한 분포여서 g-computation이 요구하는 분포가 아니다(부록 A.7).
+목표 2의 급변을 재현하기 위한 설계는 다음과 같다. 셋째, 이 출발 noise를 시각마다 따로 뽑지 않고, 가까운 시각끼리, 그리고 pH와 PaCO₂처럼 함께 움직이는 변수끼리 비슷하게 흔들리도록 상관을 주어 뽑는다(Gaussian process, GP). 시각마다 따로 뽑으면 생성 경로가 시간마다 제각각 흔들려, 몇 시간에 걸쳐 한 방향으로 나빠지는 급변 경로나 두 변수가 함께 기준을 넘는 event가 드물게 생성되기 때문이다. 이 상관은 query의 시각과 변수만으로 정해지므로, 실제 측정 시각으로 학습하고 grid로 생성해도 같은 규칙이 적용된다(부록 A.4). 급변은 HR·MAP·RR·SpO₂의 $t_0$ 전후 6시간 평균·변동 변화를 유지 사례 분포로 표준화한 점수로 정의하고, 유지 사례 95백분위를 넘는 경로의 비율(급변 경로 비율)과, 그 비율로 실제 급변 환자를 가르는 AUROC로 평가했다. Respiratory failure 같은 주요 event는 예측 발생 비율을 실제와 비교했다.
 
-연속 임상 변수는 continuous ranked probability score(CRPS)를 last observation carried forward(LOCF), 확률적 LOCF(마지막 값에 경과 시간별 잔차 분포를 더한 것), NF와 비교했다. State는 평균 state 비율 baseline 대비 Brier score 개선율(state skill, 0보다 크면 baseline보다 나음)로, 주요 event는 예측 발생 비율을 실제와 비교했다. 급변은 HR·MAP·RR·SpO₂의 $t_0$ 전후 6시간 평균·변동 변화를 유지 사례 분포로 표준화한 점수로 정의하고, 유지 사례 95백분위를 넘는 경로의 비율(급변 경로 비율)과, 그 비율로 실제 급변 환자를 가르는 AUROC로 평가했다. 모든 평가는 실제로 내려진 결정을 조건으로 사례당 표본 100개를 생성해 수행했고, 모델과 설정은 validation split에서, 최종 성능은 test split에서 쟀다(부록 A.8).
+목표 3의 결정별 시나리오는 결정 $a$를 조건으로 한 분포 $p(Y \mid H, a)$에서 생성해야 얻는다. 결정을 조건으로 거는 방법은 세 가지를 비교했다. Direct conditioning은 학습 단계부터 $a$를 입력에 넣는다. Classifier guidance와 state-constrained conditioning은 결정 없이 학습한 $p(Y \mid H)$에서 생성한 뒤, 각각 생성 경로로 결정을 맞히는 classifier의 확률로 표본을 다시 뽑거나 첫 시각의 state를 결정에 맞는 값으로 제한한다. 이 문제에서는 결정이 첫 시각의 state로 정해지므로 classifier guidance는 이론상 첫 시각 state가 결정과 맞지 않는 표본을 버리는 것과 같다. 같은 이유로, 결정 없이 학습할 때 드문 extubation 사례에 손실 가중을 주어도 결정별 경과는 바뀌지 않으므로 이 설정도 함께 비교했다. 가중치 $w > 1$인 classifier-free guidance는 결정의 효과를 과장한 분포여서 쓰지 않았다(부록 A.5). 생성한 state는 평균 state 비율 baseline 대비 Brier score 개선율(state skill, 0보다 크면 baseline보다 나음)로 평가했다.
+
+목표 4에서는 이렇게 생성한 시나리오를 counterfactual로 해석할 수 있는지를 따졌다. 결정을 $a$로 정했다면 나타났을 경과를 $Y(a)$라 하자. g-computation은 실제로 내려진 결정의 경과가 곧 관찰된 경과이고(consistency), 어떤 이력에서든 두 결정이 모두 일어날 수 있으며(positivity), 결정과 경과에 함께 영향을 주는 요인이 모두 이력에 들어 있다는(conditional exchangeability) 가정에 기댄다. 이때 $p(Y(a) \mid H) = p(Y \mid H, a)$이므로, 같은 이력에 두 결정을 각각 넣어 생성한 경과가 곧 counterfactual 시나리오가 된다(부록 A.6). 시간별 treatment는 같은 난수를 고정한 채 treatment만 바꿔 생성해 비교했다(부록 A.7).
+
+모든 평가는 실제로 내려진 결정을 조건으로 사례당 표본 100개를 생성해 수행했고, 모델과 설정은 validation split에서, 최종 성능은 test split에서 쟀다(부록 A.8).
 
 ## 3. 결과와 해석
 
@@ -39,14 +43,14 @@ Intensive care unit(ICU)에서 invasive mechanical ventilation을 언제 끝낼�
 |---|---|---|---|
 | 1. 연속 임상 변수의 생성 정확도 | 성립 | Test CRPS가 LOCF의 0.67배, 확률적 LOCF의 0.85배(예외는 FiO₂ 12–24시간, 1.02배로 차이 없음). NF의 0.95배(12–24시간 0.92배) | Query별 중심이 측정 패턴에 의한 치우침을 막아 분포의 중심이 실제에 가까움(12–24시간 PaCO₂ bias −0.28 mmHg, NF −1.36 mmHg) |
 | 2. Extubation 뒤 급변의 재현 | 대부분 성립 | 급변 경로 비율 11.0%(NF 12.6%, 실제 12.3%), 같은 시각 pH–PaCO₂ 상관 −0.33(실제 −0.39). 급변 판별 AUROC는 extubation 0.74(NF 0.77), 유지 0.79(NF 0.77) | 급변의 상당 부분은 이력으로 예측되지 않음. SpO₂ 경로가 거칠어 SpO₂ 저산소를 과대 생성 |
-| 3. 희소한 결정의 conditioning | Direct conditioning만 성립 | Extubation state skill(0–1h): direct conditioning 0.16, state-constrained −0.21, classifier guidance −0.24 | 결정 없이 학습한 모델은 extubation 경과도 유지 쪽으로 생성하고, 사후 conditioning은 첫 시각 state만 바로잡음 |
+| 3. 희소한 결정의 conditioning | 성립 | Extubation 직후 1시간 state skill(방법 비교용 짧은 학습): direct conditioning 0.16, extubation 가중 학습 뒤 state-constrained 0.07·classifier guidance 0.05 | 결정 없이 학습한 모델은 드문 extubation 경과를 덜 배움. 가중 학습으로 대부분 회복되나 direct conditioning이 가장 정확 |
 | 4. g-computation | 실패 | 유지 사례의 72%에서 이력으로 추정한 extubation 확률 < 0.05. Vasopressor 중단 시 12–24시간 MAP +1.5 mmHg, lactate −0.08 mmol/L | 비슷한 이력의 extubation 사례가 드묾(positivity 위반). Treatment를 임상 변수보다 먼저 생성해, "vasopressor 중단"이 "이미 안정된 환자"라는 단서로 작동 |
 
 목표 1에서 FM은 test split에서 LOCF보다 CRPS가 33%, 확률적 LOCF보다 15% 낮았다(95% CI 0.665–0.679, 0.845–0.861). 12개 변수 모두 LOCF보다 나았고, 확률적 LOCF보다는 FiO₂의 12–24시간(1.02배)을 뺀 모든 변수·시간 구간에서 나았다. 같은 encoder를 쓰는 NF와 비교하면 CRPS가 5% 낮았고, 예측 시점이 멀수록 격차가 커졌다(0–1시간 0.98배, 12–24시간 0.92배). 특히 SpO₂·lactate·pH·FiO₂의 12–24시간 CRPS가 NF의 0.80–0.87배였고, 생성 분포의 중심도 실제에 가까웠다(12–24시간 PaCO₂ bias −0.28 mmHg, NF −1.36 mmHg).
 
 목표 2에서 FM은 extubation 뒤 급변 경로를 실제와 비슷한 빈도로 생성했고(11.0%, 실제 12.3%), 1시간 lag 상관(HR 0.88, 실제 0.88)과 같은 시각 pH–PaCO₂ 상관(−0.33, 실제 −0.39)도 실제에 가까웠다. Respiratory failure(12.0%, 실제 10.8%)와 tachypnea(4.2%, 실제 4.1%)도 실제 빈도에 가깝게 생성했다. 급변 환자를 가르는 AUROC는 extubation에서 NF보다 0.03 낮았고(302건에서 표준오차보다 작은 차이) 유지 사례에서는 0.02 높았다. 두 모델 모두 이력만으로 급변의 크기를 예측하는 상한(rank correlation 0.40–0.45) 근처에 있어, 누가 급변할지는 이력만으로 부분적으로만 예측되었다. 다만 FM은 SpO₂ 경로가 실제보다 거칠어 SpO₂ 저산소를 실제의 2.7배로 생성했다. 결국 **FM은 NF보다 정확하면서 급변을 대등하게 재현했다.**
 
-목표 3에서는 extubation이 decision point의 0.24%에 불과하다는 점이 걸림돌이었다. 결정 없이 학습한 모델은 extubation 환자의 경과도 유지 쪽으로 생성했고, 생성 뒤에 결정을 거는 두 방법은 첫 시각의 state만 바로잡을 뿐이었다. Classifier guidance가 보인 개선도 대부분 첫 시각 state가 결정과 맞지 않는 표본을 버린 효과여서, 그 filtering만 정확히 수행한 state-constrained conditioning보다도 state skill이 낮았다. **Extubation 시나리오는 결정을 학습 단계부터 직접 조건으로 넣었을 때만 관측 비율 baseline을 넘었다.** 이렇게 학습한 최종 모델의 reintubation 비율은 9.1%로 실제(10.6%)에 가까웠다.
+목표 3에서는 extubation이 decision point의 0.24%에 불과하다는 점이 걸림돌이었다. 결정 없이 학습한 모델은 extubation 환자의 경과도 유지 쪽으로 생성했고, 생성 뒤에 결정을 거는 두 방법은 첫 시각의 state만 바로잡을 뿐 관측 비율 baseline에도 못 미쳤다(extubation 0–1시간 state skill −0.21, −0.24). Classifier guidance가 보인 개선도 대부분 첫 시각 state가 결정과 맞지 않는 표본을 버린 효과여서, 그 filtering만 정확히 수행한 state-constrained conditioning보다도 낮았다. 결정은 첫 시각 state로 정해지므로, 결정 없이 학습할 때 extubation 사례에 가중을 주어도 결정별 경과는 바뀌지 않는다. 이렇게 학습하자 두 방법 모두 baseline을 넘었고(0.07, 0.05), 12–24시간에서는 state-constrained conditioning이 direct conditioning과 같아졌다(0.072, 0.073). **사후 conditioning의 실패는 방법이 아니라 드문 extubation 경과를 덜 배운 탓이었고, 가장 정확한 방법은 direct conditioning이었다.** 최종 모델(direct conditioning)의 reintubation 비율은 9.1%로 실제(10.6%)에 가까웠다.
 
 목표 4는 결정과 treatment 양쪽에서 실패했다. 먼저 유지 사례 대부분은 extubation이 사실상 일어나지 않는 이력을 가지고 있어서, 이들에게 extubation을 대입한 시나리오는 자료에 근거가 없는 extrapolation이 되었다. 다음으로 treatment를 바꾸어 생성하자, sedative 중단은 RASS +0.24, HR +3.4처럼 임상적으로 그럴듯한 방향을 보였지만 vasopressor 중단에서는 MAP가 오히려 1.5 mmHg 오르고 lactate가 내려갔다. 모델이 treatment를 먼저 정한 뒤 같은 시각의 임상 변수를 생성하기 때문에, 예컨대 "vasopressor 중단"은 약을 끊는 행위가 아니라 "이미 안정된 환자"라는 증거로 작동한다. 결국 **treatment를 지정해 생성한 경과는 causal intervention이 아니라 관찰된 treatment에 대한 단순 conditioning이었다.**
 
@@ -203,91 +207,11 @@ $$
 
 이다. $MM^\top = R$이므로 같은 시각의 변수 간 상관은 정확히 $R$이고, $M$의 행 노름이 1이라 대각은 1이다. 양의 준정부호 행렬 $m_w m_w^\top$과 $K_w$의 Schur 곱을 더한 것이라 공분산으로 유효하며, 각 $\varepsilon_w$가 GP이므로 주변화 일관성도 그대로다. $M$이 단위 행렬에 가까우면 같은 변수 안의 상관은 대체로 자기 커널 $K_v$를 따르고, 변수 간 상관은 시간이 지나면 섞인 커널들을 따라 줄어든다. $R = I$이면 변수 간 상관이 없는 위의 GP와 같다.
 
-### A.5 한 시점의 결정에 대한 g-computation
-
-#### A.5.1 질문과 표기
-
-VentFlow가 답하려는 질문은 두 가지다. 첫째, 같은 이력을 가진 환자에게 지금 extubation을 할 때와 invasive ventilation을 유지할 때 이후 24시간의 경과는 어떻게 다른가? 둘째, 이후 24시간 동안 sedative나 vasopressor를 다르게 투여하면 경과는 어떻게 달라지는가? 첫째 질문은 한 시점에 한 번 내리는 결정에 관한 것이고, 둘째 질문은 시간마다 반복되는 treatment에 관한 것이다. 이 장은 첫째 질문을, A.6은 둘째 질문을 다룬다.
-
-두 질문에 답하는 방식은 같다. VentFlow는 환자의 이력을 그대로 두고 결정이나 treatment만 바꾼 뒤, 모델이 생성한 경과를 비교한다. Wang et al. (2026)도 clinical world model을 이용한 counterfactual simulation을 이렇게 정의한다.
-
-결정 직전 48시간의 이력을 $H$, 실제로 내려진 결정을 $A \in \{0, 1\}$($0$은 extubation, $1$은 유지), 이후 24시간의 경과를 $Y$라 하자. 그리고 결정을 $A = a$로 정했다면 관찰되었을 경과를 $Y(a)$라 하자. 환자마다 $Y(0)$과 $Y(1)$이 모두 정의되지만, 실제로 관찰되는 경과는 내려진 결정의 경과 하나뿐이다. 이 연구는 내려지지 않은 결정의 경과를 counterfactual이라 부른다.
-
-여기서 $A = 1$은 결정 시점에 invasive ventilation을 유지한다는 뜻일 뿐, 이후 24시간 내내 유지한다는 뜻은 아니다. 24시간 동안 계속 유지하도록 정하는 것은 별개의 intervention이다.
-
-#### A.5.2 식별 가정
-
-우리가 알고 싶은 것은 $Y(a)$의 분포다. 그러나 이 분포는 실제로 $A = a$였던 환자들의 경과 분포 $p(y \mid h, a)$와 일반적으로 같지 않다. 의료진은 환자의 상태를 보고 결정을 내리므로, extubation을 받은 환자는 애초에 유지된 환자보다 상태가 좋았을 가능성이 크기 때문이다. 관찰 자료만으로 $Y(a)$의 분포를 구하려면 다음 세 가정이 필요하다.
-
-1. **Consistency.** 어떤 환자에게 실제로 $A = a$였다면 $Y(a) = Y$이다.
-2. **Positivity.** $P\{H = h\} \neq 0$인 모든 $h$와 모든 $a$에 대해 $P\{A = a \mid H = h\} > 0$이다.
-3. **Conditional exchangeability(strong ignorability).** 모든 $a$에 대해 $Y(a) \perp A \mid H = h$이다.
-
-Consistency는 실제로 내려진 결정의 경과가 곧 관찰된 경과라는 뜻이다. 이 가정은 당연해 보이지만, 비교하는 intervention이 명확히 정의되어 있을 때만 성립한다. 같은 "extubation"이라도 임상적으로 중요한 시행 방식이 여럿이라면, 연구자는 그중 어느 것을 비교하는지 밝혀야 한다.
-
-Positivity는 어떤 이력을 가진 환자에게든 두 결정이 모두 실제로 내려질 수 있어야 한다는 뜻이다. 특정 이력에서 extubation이 한 번도 일어나지 않는다면, 모델은 그 이력에서 extubation 뒤의 경과를 자료로부터 배울 수 없다.
-
-Conditional exchangeability는 결정과 경과에 함께 영향을 주는 요인이 모두 $H$에 들어 있다는 뜻, 즉 unmeasured confounder가 없다는 뜻이다. 이 가정이 성립하면, 같은 이력을 가진 환자들 사이에서 결정은 경과와 무관하게 내려진 것으로 볼 수 있다. 다만 이 가정은 자료만으로 검증되지 않는다.
-
-#### A.5.3 g-formula
-
-세 가정이 성립하면 $Y(a)$의 분포는 관찰 자료의 조건부 분포와 같아진다. 경과에 관한 임의의 사건 $B$에 대해 다음이 성립한다.
-
-$$
-P\{Y(a)\in B\mid H=h\}
-= P\{Y(a)\in B\mid H=h,A=a\}
-= P\{Y\in B\mid H=h,A=a\}.
-$$
-
-첫째 등호는 conditional exchangeability에서 나온다. 이 가정에 따르면, 이력이 같을 때 실제로 $A = a$였던 환자들의 $Y(a)$ 분포는 전체 환자의 $Y(a)$ 분포와 같다. 둘째 등호는 consistency에서 나온다. 실제로 $A = a$였던 환자에게는 $Y(a)$가 관찰된 $Y$와 같다. Positivity는 마지막 조건부 분포가 자료에서 정의되도록 보장한다. 이 관계가 g-formula다(Robins, 1986). 따라서 conditional generative model이 $p(Y \mid H, a)$를 학습하면, 학습된 분포가 곧 $p(Y(a) \mid H)$의 추정이 된다.
-
-#### A.5.4 VentFlow에서의 계산
-
-이 연구는 비교할 사건 $B$로 두 결정 모두에서 정의되는 사건을 고른다. 예를 들어 "24시간 시점에 생존해 있고 invasive ventilation을 받지 않는다"는 사건은 어느 결정 뒤에도 판정할 수 있다.
-
-환자 집단 전체의 사건 확률을 비교할 때, VentFlow는 같은 이력 $h_1, \ldots, h_n$에 두 결정을 각각 대입하고 결정마다 $\frac{1}{n}\sum_i \widehat P\{Y\in B\mid H=h_i,A=a\}$를 계산한다. 두 시나리오가 같은 이력 분포를 공유하므로, 두 값의 차이는 이력의 차이가 아니라 결정의 차이에서 나온다. 이 방법을 standardization이라 한다.
-
-VentFlow는 각 $(h_i, a)$마다 24시간 경과를 여러 번 생성한다. 생성된 표본 중 $B$를 만족한 표본의 비율이 사건 확률의 추정치가 되고, 같은 표본들은 연속 임상 변수의 분포도 요약해 준다.
-
-한 가지 주의할 점이 있다. 위의 가정은 $Y(0)$과 $Y(1)$ 각각의 분포를 식별해 줄 뿐, 한 환자 안에서 두 경과가 어떻게 짝지어지는지는 알려 주지 않는다. VentFlow는 두 시나리오에 같은 난수를 써서 모델 안에서 짝을 지을 수 있지만, 그 짝이 실제 환자 개인의 효과를 뜻하지는 않는다.
-
-### A.6 시간별 treatment에 대한 g-computation
-
-#### A.6.1 표기와 생성 순서
-
-시간 $h$에 treatment를 정하기 직전까지 알려진 임상 변수와 respiratory support state를 묶어 상태 $L_h$라 하고, 그 직후 정해지는 treatment를 $T_h$라 하자. 이 장에서 '상태'는 이 $L_h$를 가리킨다. 이 부록은 이력을 $\bar L_h = (L_1, \ldots, L_h)$, $\bar T_h = (T_1, \ldots, T_h)$로 적는다.
-
-시간별 treatment에서는 상태와 treatment가 서로 영향을 주고받는다. 예를 들어 앞선 vasopressor 투여는 현재 MAP를 바꾸고, 현재 MAP는 다음 투여 여부와 이후 경과에 모두 영향을 준다. 따라서 treatment를 바꾼 시나리오를 만들려면 모델은 상태와 treatment를 시간마다 번갈아 생성해야 한다. 모델은 초기 이력 $H$와 결정 $A = a$에서 출발한다. 매 시간 $h$마다 모델은 먼저 지금까지 생성한 상태와 treatment를 바탕으로 $L_h$를 생성한다. 다음으로 모델은 의료진이 실제로 treatment를 고른 분포 대신, 비교하려는 규칙 $g_h(H, a, \bar L_h, \bar T_{h-1})$에 따라 $T_h$를 정한다. 마지막으로 모델은 $L_h$와 $T_h$를 이력에 더하고 다음 시간으로 넘어간다.
-
-#### A.6.2 식별 가정
-
-Treatment 경로 $\bar t = (t_1, \ldots, t_K)$를 지정했을 때의 경과를 $Y(a, \bar t)$라 하자. 여기서 $t_h$는 시각이 아니라 시간 $h$의 treatment 값이다. A.5.2의 식별 가정을 매 treatment 시점으로 넓힌 형태는 다음과 같다(Wu et al., 2024).
-
-1. **Consistency.** 실제로 $A = a$이고 $\bar T = \bar t$였다면 $Y(a, \bar t) = Y$이다.
-2. **Positivity.** $P\{H=h, A=a, \bar L_h = \bar l_h, \bar T_{h-1} = \bar t_{h-1}\} \neq 0$이면, 모든 $t_h$에 대해 $P\{T_h = t_h \mid H=h, A=a, \bar L_h = \bar l_h, \bar T_{h-1} = \bar t_{h-1}\} > 0$이다.
-3. **Sequential exchangeability.** 모든 $h$에 대해 $Y(a, \bar t) \perp T_h \mid H, A = a, \bar L_h, \bar T_{h-1} = \bar t_{h-1}$이다.
-
-Positivity는 비교하려는 규칙이 만들어 내는 이력에서, 그 규칙이 지정한 treatment가 실제로도 관찰될 수 있어야 한다는 뜻이다. Sequential exchangeability는 매 시점 treatment 직전의 이력이 그 treatment와 이후 경과의 공통 원인을 모두 담고 있어야 한다는 뜻이다.
-
-#### A.6.3 g-formula
-
-세 가정이 성립하면, treatment 경로 $\bar t$를 지정했을 때의 상태 $\bar L$의 분포는 시간마다의 상태 분포를 차례로 곱한 것과 같다. 마지막 투여의 효과까지 보려면 모델은 마지막 투여 뒤의 상태 $L_{K+1}$까지 생성해야 한다.
-
-$$
-p\big(\bar l_{K+1}(a,\bar t)\mid H\big)
-=\prod_{h=1}^{K+1}
-p(l_h\mid H,A=a,\bar L_{h-1}=\bar l_{h-1},\bar T_{h-1}=\bar t_{h-1}).
-$$
-
-각 인자는 그 시점까지의 상태와 treatment만으로 다음 상태를 생성하는 모델이다. 그러므로 A.6.1의 생성 순서는 단지 구현상의 선택이 아니라, 이 가정들을 모델에 적용하기 위한 조건이다(Keil et al., 2014).
-
-각 시점 propensity $p(t_h \mid \cdot)$의 역수로 관찰 자료를 가중하는 방식(IPTW)도 같은 분포를 나타낸다. Wu et al. (2024, Lemma 1)은 이 가중치로 conditional generative model을 학습한다. 반면 VentFlow는 가중치를 쓰지 않고 위의 곱 형태, 즉 g-computation을 따른다.
-
-### A.7 결정을 conditioning하는 네 가지 방법
+### A.5 결정을 conditioning하는 네 가지 방법
 
 결정 $a$에 맞는 시나리오를 생성하려면 모델이 $p(Y \mid H, a)$에서 표본을 뽑아야 한다. 이 연구는 이를 위한 방법 네 가지를 비교했다.
 
-**Direct conditioning.** Direct conditioning은 학습 단계부터 결정 $a$를 모델의 입력에 넣어 $p(Y \mid H, a)$를 직접 학습한다. A.5.2의 식별 가정이 성립하면 이 분포가 곧 $p(Y(a) \mid H)$이다.
+**Direct conditioning.** Direct conditioning은 학습 단계부터 결정 $a$를 모델의 입력에 넣어 $p(Y \mid H, a)$를 직접 학습한다. g-computation의 식별 가정(A.6.2)이 성립하면 이 분포가 곧 counterfactual 경과의 분포 $p(Y(a) \mid H)$이다.
 
 **Classifier guidance.** Classifier guidance는 결정 없이 학습한 모델 $p(Y \mid H)$에서 표본을 뽑은 뒤, 별도로 학습한 classifier $p_\phi(a \mid H, Y)$의 확률을 가중치로 importance resampling을 한다. 이 방법은 다음 관계에 따라 $p(Y \mid H, a)$를 근사한다.
 
@@ -305,6 +229,8 @@ $$
 
 즉 state-constrained conditioning은 autoregressive state model의 첫 시각 분포를 $\mathcal{S}_a$ 안으로 잘라 내고 다시 정규화해, 버리는 표본 없이 정확한 conditional 표본을 얻는다.
 
+**결정별 가중 학습.** 결정이 첫 시각 state로 정해지므로, 결정 없이 학습할 때 결정 $a$의 사례에 손실 가중 $w_a$를 주면 모델이 배우는 분포는 $p_w(Y \mid H) \propto w_{a(Y)}\,p(Y \mid H)$이고, $p_w(Y \mid H, a) = p(Y \mid H, a)$이다. 가중은 $P\{A = a \mid H\}$만 바꾼다. 따라서 state-constrained conditioning은 가중 학습한 모델에서도 그대로 정확하고, classifier guidance는 실제 분포에서 학습한 classifier의 extubation odds에 가중비 $w_0 / w_1$을 곱해 보정하면 된다. 드문 extubation 사례에 가중을 주면 모델이 그 경과를 배우는 데 더 많은 학습 신호를 쓰게 된다.
+
 이 관계는 classifier guidance의 성격도 드러낸다. 경과 $Y$가 주어지면 첫 시각 state가 정해지므로 결정 $a$도 이미 확정된다. 따라서 이론적으로 올바른 classifier는 indicator function $\mathbf{1}[S_1 \in \mathcal{S}_a]$ 그 자체다. 결국 classifier guidance는 state-constrained conditioning과 같은 분포를 겨냥하며, 별도로 학습한 classifier는 근사 오차만 더할 뿐이다.
 
 **Classifier-free guidance(CFG; Ho & Salimans, 2022).** CFG는 학습할 때 확률 0.1로 조건 $c$(결정 $a$와, 생성된 state·treatment 경로)를 가려, 조건이 있는 모델과 없는 모델을 하나의 신경망으로 함께 학습한다. 생성할 때 CFG는 A.4의 FM이 학습하는 velocity field에서 조건부 velocity $v_c$와 조건 없는 velocity $v_\varnothing$를 $v_\varnothing + w\,(v_c - v_\varnothing)$으로 섞어 적분한다. 이 결합은 대략 다음 분포에서 표본을 뽑는 것에 해당한다.
@@ -314,6 +240,86 @@ p(Y \mid H, c)^w\, p(Y \mid H)^{1-w} = p(Y \mid H, c)\left[\frac{p(c \mid H, Y)}
 $$
 
 $w = 1$인 CFG는 direct conditioning과 같다. 그러나 $w > 1$이면 CFG의 표본 분포는 조건의 영향을 인위적으로 키운 분포가 되므로, g-computation이 요구하는 $p(Y(a) \mid H)$가 아니다. 이 분포는 폭도 좁아져 calibration을 해친다. 참고로 Wu et al. (2024)은 같은 결합을 $(w+1)\,\epsilon_\theta(\cdot, a) - w\,\epsilon_\theta(\cdot)$로 적으므로, 그 표기의 $w+1$이 이 부록의 $w$에 해당한다.
+
+### A.6 한 시점의 결정에 대한 g-computation
+
+#### A.6.1 질문과 표기
+
+VentFlow가 답하려는 질문은 두 가지다. 첫째, 같은 이력을 가진 환자에게 지금 extubation을 할 때와 invasive ventilation을 유지할 때 이후 24시간의 경과는 어떻게 다른가? 둘째, 이후 24시간 동안 sedative나 vasopressor를 다르게 투여하면 경과는 어떻게 달라지는가? 첫째 질문은 한 시점에 한 번 내리는 결정에 관한 것이고, 둘째 질문은 시간마다 반복되는 treatment에 관한 것이다. 이 절(A.6)은 첫째 질문을, A.7은 둘째 질문을 다룬다.
+
+두 질문에 답하는 방식은 같다. VentFlow는 환자의 이력을 그대로 두고 결정이나 treatment만 바꾼 뒤, 모델이 생성한 경과를 비교한다. Wang et al. (2026)도 clinical world model을 이용한 counterfactual simulation을 이렇게 정의한다.
+
+결정 직전 48시간의 이력을 $H$, 실제로 내려진 결정을 $A \in \{0, 1\}$($0$은 extubation, $1$은 유지), 이후 24시간의 경과를 $Y$라 하자. 그리고 결정을 $A = a$로 정했다면 관찰되었을 경과를 $Y(a)$라 하자. 환자마다 $Y(0)$과 $Y(1)$이 모두 정의되지만, 실제로 관찰되는 경과는 내려진 결정의 경과 하나뿐이다. 이 연구는 내려지지 않은 결정의 경과를 counterfactual이라 부른다.
+
+여기서 $A = 1$은 결정 시점에 invasive ventilation을 유지한다는 뜻일 뿐, 이후 24시간 내내 유지한다는 뜻은 아니다. 24시간 동안 계속 유지하도록 정하는 것은 별개의 intervention이다.
+
+#### A.6.2 식별 가정
+
+우리가 알고 싶은 것은 $Y(a)$의 분포다. 그러나 이 분포는 실제로 $A = a$였던 환자들의 경과 분포 $p(y \mid h, a)$와 일반적으로 같지 않다. 의료진은 환자의 상태를 보고 결정을 내리므로, extubation을 받은 환자는 애초에 유지된 환자보다 상태가 좋았을 가능성이 크기 때문이다. 관찰 자료만으로 $Y(a)$의 분포를 구하려면 다음 세 가정이 필요하다.
+
+1. **Consistency.** 어떤 환자에게 실제로 $A = a$였다면 $Y(a) = Y$이다.
+2. **Positivity.** $P\{H = h\} \neq 0$인 모든 $h$와 모든 $a$에 대해 $P\{A = a \mid H = h\} > 0$이다.
+3. **Conditional exchangeability(strong ignorability).** 모든 $a$에 대해 $Y(a) \perp A \mid H = h$이다.
+
+Consistency는 실제로 내려진 결정의 경과가 곧 관찰된 경과라는 뜻이다. 이 가정은 당연해 보이지만, 비교하는 intervention이 명확히 정의되어 있을 때만 성립한다. 같은 "extubation"이라도 임상적으로 중요한 시행 방식이 여럿이라면, 연구자는 그중 어느 것을 비교하는지 밝혀야 한다.
+
+Positivity는 어떤 이력을 가진 환자에게든 두 결정이 모두 실제로 내려질 수 있어야 한다는 뜻이다. 특정 이력에서 extubation이 한 번도 일어나지 않는다면, 모델은 그 이력에서 extubation 뒤의 경과를 자료로부터 배울 수 없다.
+
+Conditional exchangeability는 결정과 경과에 함께 영향을 주는 요인이 모두 $H$에 들어 있다는 뜻, 즉 unmeasured confounder가 없다는 뜻이다. 이 가정이 성립하면, 같은 이력을 가진 환자들 사이에서 결정은 경과와 무관하게 내려진 것으로 볼 수 있다. 다만 이 가정은 자료만으로 검증되지 않는다.
+
+#### A.6.3 g-formula
+
+세 가정이 성립하면 $Y(a)$의 분포는 관찰 자료의 조건부 분포와 같아진다. 경과에 관한 임의의 사건 $B$에 대해 다음이 성립한다.
+
+$$
+P\{Y(a)\in B\mid H=h\}
+= P\{Y(a)\in B\mid H=h,A=a\}
+= P\{Y\in B\mid H=h,A=a\}.
+$$
+
+첫째 등호는 conditional exchangeability에서 나온다. 이 가정에 따르면, 이력이 같을 때 실제로 $A = a$였던 환자들의 $Y(a)$ 분포는 전체 환자의 $Y(a)$ 분포와 같다. 둘째 등호는 consistency에서 나온다. 실제로 $A = a$였던 환자에게는 $Y(a)$가 관찰된 $Y$와 같다. Positivity는 마지막 조건부 분포가 자료에서 정의되도록 보장한다. 이 관계가 g-formula다(Robins, 1986). 따라서 conditional generative model이 $p(Y \mid H, a)$를 학습하면, 학습된 분포가 곧 $p(Y(a) \mid H)$의 추정이 된다.
+
+#### A.6.4 VentFlow에서의 계산
+
+이 연구는 비교할 사건 $B$로 두 결정 모두에서 정의되는 사건을 고른다. 예를 들어 "24시간 시점에 생존해 있고 invasive ventilation을 받지 않는다"는 사건은 어느 결정 뒤에도 판정할 수 있다.
+
+환자 집단 전체의 사건 확률을 비교할 때, VentFlow는 같은 이력 $h_1, \ldots, h_n$에 두 결정을 각각 대입하고 결정마다 $\frac{1}{n}\sum_i \widehat P\{Y\in B\mid H=h_i,A=a\}$를 계산한다. 두 시나리오가 같은 이력 분포를 공유하므로, 두 값의 차이는 이력의 차이가 아니라 결정의 차이에서 나온다. 이 방법을 standardization이라 한다.
+
+VentFlow는 각 $(h_i, a)$마다 24시간 경과를 여러 번 생성한다. 생성된 표본 중 $B$를 만족한 표본의 비율이 사건 확률의 추정치가 되고, 같은 표본들은 연속 임상 변수의 분포도 요약해 준다.
+
+한 가지 주의할 점이 있다. 위의 가정은 $Y(0)$과 $Y(1)$ 각각의 분포를 식별해 줄 뿐, 한 환자 안에서 두 경과가 어떻게 짝지어지는지는 알려 주지 않는다. VentFlow는 두 시나리오에 같은 난수를 써서 모델 안에서 짝을 지을 수 있지만, 그 짝이 실제 환자 개인의 효과를 뜻하지는 않는다.
+
+### A.7 시간별 treatment에 대한 g-computation
+
+#### A.7.1 표기와 생성 순서
+
+시간 $h$에 treatment를 정하기 직전까지 알려진 임상 변수와 respiratory support state를 묶어 상태 $L_h$라 하고, 그 직후 정해지는 treatment를 $T_h$라 하자. 이 장에서 '상태'는 이 $L_h$를 가리킨다. 이 부록은 이력을 $\bar L_h = (L_1, \ldots, L_h)$, $\bar T_h = (T_1, \ldots, T_h)$로 적는다.
+
+시간별 treatment에서는 상태와 treatment가 서로 영향을 주고받는다. 예를 들어 앞선 vasopressor 투여는 현재 MAP를 바꾸고, 현재 MAP는 다음 투여 여부와 이후 경과에 모두 영향을 준다. 따라서 treatment를 바꾼 시나리오를 만들려면 모델은 상태와 treatment를 시간마다 번갈아 생성해야 한다. 모델은 초기 이력 $H$와 결정 $A = a$에서 출발한다. 매 시간 $h$마다 모델은 먼저 지금까지 생성한 상태와 treatment를 바탕으로 $L_h$를 생성한다. 다음으로 모델은 의료진이 실제로 treatment를 고른 분포 대신, 비교하려는 규칙 $g_h(H, a, \bar L_h, \bar T_{h-1})$에 따라 $T_h$를 정한다. 마지막으로 모델은 $L_h$와 $T_h$를 이력에 더하고 다음 시간으로 넘어간다.
+
+#### A.7.2 식별 가정
+
+Treatment 경로 $\bar t = (t_1, \ldots, t_K)$를 지정했을 때의 경과를 $Y(a, \bar t)$라 하자. 여기서 $t_h$는 시각이 아니라 시간 $h$의 treatment 값이다. A.6.2의 식별 가정을 매 treatment 시점으로 넓힌 형태는 다음과 같다(Wu et al., 2024).
+
+1. **Consistency.** 실제로 $A = a$이고 $\bar T = \bar t$였다면 $Y(a, \bar t) = Y$이다.
+2. **Positivity.** $P\{H=h, A=a, \bar L_h = \bar l_h, \bar T_{h-1} = \bar t_{h-1}\} \neq 0$이면, 모든 $t_h$에 대해 $P\{T_h = t_h \mid H=h, A=a, \bar L_h = \bar l_h, \bar T_{h-1} = \bar t_{h-1}\} > 0$이다.
+3. **Sequential exchangeability.** 모든 $h$에 대해 $Y(a, \bar t) \perp T_h \mid H, A = a, \bar L_h, \bar T_{h-1} = \bar t_{h-1}$이다.
+
+Positivity는 비교하려는 규칙이 만들어 내는 이력에서, 그 규칙이 지정한 treatment가 실제로도 관찰될 수 있어야 한다는 뜻이다. Sequential exchangeability는 매 시점 treatment 직전의 이력이 그 treatment와 이후 경과의 공통 원인을 모두 담고 있어야 한다는 뜻이다.
+
+#### A.7.3 g-formula
+
+세 가정이 성립하면, treatment 경로 $\bar t$를 지정했을 때의 상태 $\bar L$의 분포는 시간마다의 상태 분포를 차례로 곱한 것과 같다. 마지막 투여의 효과까지 보려면 모델은 마지막 투여 뒤의 상태 $L_{K+1}$까지 생성해야 한다.
+
+$$
+p\big(\bar l_{K+1}(a,\bar t)\mid H\big)
+=\prod_{h=1}^{K+1}
+p(l_h\mid H,A=a,\bar L_{h-1}=\bar l_{h-1},\bar T_{h-1}=\bar t_{h-1}).
+$$
+
+각 인자는 그 시점까지의 상태와 treatment만으로 다음 상태를 생성하는 모델이다. 그러므로 A.7.1의 생성 순서는 단지 구현상의 선택이 아니라, 이 가정들을 모델에 적용하기 위한 조건이다(Keil et al., 2014).
+
+각 시점 propensity $p(t_h \mid \cdot)$의 역수로 관찰 자료를 가중하는 방식(IPTW)도 같은 분포를 나타낸다. Wu et al. (2024, Lemma 1)은 이 가중치로 conditional generative model을 학습한다. 반면 VentFlow는 가중치를 쓰지 않고 위의 곱 형태, 즉 g-computation을 따른다.
 
 ### A.8 평가 지표와 절차
 
@@ -425,15 +431,19 @@ FiO₂는 의료진이 정하는 설정값이어서 마지막 값이 그대로 �
 
 ### B.3 목표 3: 희소한 extubation 결정의 conditioning
 
-세 번째 가설은 direct conditioning에서만 성립했다. 아래 표는 결정을 조건으로 거는 세 방법을 짧은 학습(12 epoch) 설정에서 비교한 결과이다. 지표는 state model에서 나온다.
+세 번째 가설은 성립했고, 가장 정확한 방법은 direct conditioning이었다. 아래 표는 결정을 조건으로 거는 세 방법을 짧은 학습(12 epoch) 설정에서 비교한 결과이다. 사후 conditioning의 두 방법은 결정 없이 학습한 모델에 가중을 주지 않은 경우와, extubation 사례에 손실 가중 15를 준 경우(학습 사례 중 extubation 비중 약 6% → 약 50%)를 함께 보였다. 지표는 state model에서 나온다.
 
-| Conditioning 방법 | Extubation state skill (0–1h / 0–6h / 12–24h) | 유지 state skill (12–24h) | Extubation 사례의 표본 rejection 비율 / effective sample size(ESS) |
-|---|---|---|---|
-| Direct conditioning | 0.155 / 0.095 / 0.073 | 0.174 | – |
-| State-constrained conditioning | −0.208 / −0.040 / −0.012 | 0.173 | 0% / 100% |
-| Classifier guidance | −0.242 / −0.130 / −0.075 | 0.167 | 68% / 25% |
+| Conditioning 방법 | Extubation state skill (0–1h / 0–6h / 12–24h) | 유지 state skill (12–24h) | Extubation 사례의 표본 rejection 비율 / effective sample size(ESS) | Extubation reintubation 비율(실제 0.106) |
+|---|---|---|---|---|
+| Direct conditioning | 0.155 / 0.095 / 0.073 | 0.174 | – | 0.103 |
+| State-constrained conditioning | −0.208 / −0.040 / −0.012 | 0.173 | 0% / 100% | 0.064 |
+| Classifier guidance | −0.242 / −0.130 / −0.075 | 0.167 | 68% / 25% | 0.064 |
+| State-constrained conditioning, extubation 가중 학습 | 0.072 / 0.071 / 0.072 | 0.157 | 0% / 100% | 0.085 |
+| Classifier guidance, extubation 가중 학습 | 0.045 / 0.045 / 0.043 | 0.144 | 31% / 66% | 0.081 |
 
-유지 시나리오는 세 방법 모두 관측 비율 baseline보다 나았지만, extubation 시나리오에서는 결과가 크게 갈렸다. 전체 decision point 중 extubation이 0.24%에 불과해, 결정 없이 학습한 $p(Y \mid H)$는 extubation 환자의 경과조차 유지 쪽으로 예측하는 경향이 강했다. 그 위에 post-hoc conditioning을 얹어도, 설령 exact Bayesian conditioning(state-constrained)을 쓰더라도 첫 시각 state만 extubation에 맞춰 줄 뿐 이후 경과까지 바로잡지는 못했다. Classifier guidance는 결정 없이 학습한 모델의 생성보다는 나아졌지만(state를 categorical model 대신 flow로 생성하는 별도 기반 모델에서 extubation 첫 1시간 state CRPS 1.031 → 0.708, direct conditioning 0.111), 그 개선의 대부분은 첫 state가 결정과 모순되는 표본을 걸러내는 filter 효과에서 왔다. 실제로 filtering만 정확히 수행한 state-constrained conditioning이 classifier guidance보다 state skill이 높았고, 연속 임상 변수의 CRPS는 classifier guidance가 결정 없이 학습한 모델의 생성보다도 나빴다. 이는 classifier guidance가 첫 state filter에 classifier의 오차만 더한다는 부록 A.7의 이론적 예측과 일치한다.
+유지 시나리오는 세 방법 모두 관측 비율 baseline보다 나았지만, extubation 시나리오에서는 결과가 크게 갈렸다. 전체 decision point 중 extubation이 0.24%에 불과해, 결정 없이 학습한 $p(Y \mid H)$는 extubation 환자의 경과조차 유지 쪽으로 예측하는 경향이 강했다. 그 위에 post-hoc conditioning을 얹어도, 설령 exact Bayesian conditioning(state-constrained)을 쓰더라도 첫 시각 state만 extubation에 맞춰 줄 뿐 이후 경과까지 바로잡지는 못했다. Classifier guidance는 결정 없이 학습한 모델의 생성보다는 나아졌지만(state를 categorical model 대신 flow로 생성하는 별도 기반 모델에서 extubation 첫 1시간 state CRPS 1.031 → 0.708, direct conditioning 0.111), 그 개선의 대부분은 첫 state가 결정과 모순되는 표본을 걸러내는 filter 효과에서 왔다. 실제로 filtering만 정확히 수행한 state-constrained conditioning이 classifier guidance보다 state skill이 높았고, 연속 임상 변수의 CRPS는 classifier guidance가 결정 없이 학습한 모델의 생성보다도 나빴다. 이는 classifier guidance가 첫 state filter에 classifier의 오차만 더한다는 부록 A.5의 이론적 예측과 일치한다.
+
+결정 없이 학습할 때 extubation 사례에 가중을 주자 두 사후 방법 모두 관측 비율 baseline을 넘었다. State-constrained conditioning의 12–24시간 state skill은 direct conditioning과 같아졌고(0.072, 0.073), reintubation 비율도 실제에 가까워졌다(0.085). Classifier guidance도 버리는 표본이 68%에서 31%로 줄고 ESS가 25%에서 66%로 늘었지만, 여전히 state-constrained conditioning보다 낮아 classifier의 오차가 남았다. 가중의 대가로 유지 사례의 state skill은 0.17에서 0.14–0.16으로 조금 낮아졌다. 사후 conditioning이 실패한 원인은 방법 자체가 아니라 결정 없이 학습한 모델이 드문 extubation 경과를 덜 배운 데 있었다. 다만 가중 학습에서도 0–1시간 state skill은 direct conditioning의 절반 수준에 머물러, 결정을 처음부터 입력으로 넣는 방법이 가장 정확했다.
 
 최종 모델(direct conditioning)의 extubation 시나리오는 다음과 같았다.
 
@@ -446,6 +456,7 @@ FiO₂는 의료진이 정하는 설정값이어서 마지막 값이 그대로 �
 #### B.3.1 결정 conditioning 진단
 
 - Classifier guidance: extubation proposal 표본 rejection 68%, ESS 25%, ESS가 10% 미만인 사례 28%.
+- Classifier guidance, extubation 가중 학습: rejection 31%, ESS 66%, ESS가 10% 미만인 사례 6%.
 
 ### B.4 목표 4: g-computation
 
@@ -479,17 +490,17 @@ FiO₂는 의료진이 정하는 설정값이어서 마지막 값이 그대로 �
 
 #### B.4.2 이론에 비춘 해석
 
-**Extubation 결정.** 부록 B.4에서 보고한 대로, 유지 사례의 72%는 추정 extubation propensity $\hat P\{A = 0 \mid H\}$가 0.05 미만이었다. 이런 이력에서는 extubation 사례가 드물어, 모델이 extubation 뒤의 경과를 자료에서 배우기보다 extrapolation에 의존하게 된다(A.5.2의 positivity). 다만 0.05는 진단을 위한 기준일 뿐이며, 추정치가 이보다 작다는 사실만으로 실제 확률이 0이라는 근거가 되지는 않는다.
+**Extubation 결정.** 부록 B.4에서 보고한 대로, 유지 사례의 72%는 추정 extubation propensity $\hat P\{A = 0 \mid H\}$가 0.05 미만이었다. 이런 이력에서는 extubation 사례가 드물어, 모델이 extubation 뒤의 경과를 자료에서 배우기보다 extrapolation에 의존하게 된다(A.6.2의 positivity). 다만 0.05는 진단을 위한 기준일 뿐이며, 추정치가 이보다 작다는 사실만으로 실제 확률이 0이라는 근거가 되지는 않는다.
 
 Conditional exchangeability도 의심스럽다. Spontaneous breathing trial(SBT) 결과나 의료진의 임상 판단은 extubation 결정과 이후 경과에 모두 영향을 주지만, 기록된 이력 $H$에 충분히 담기지 않는다. 부록 B.4의 rank correlation 0.40–0.45(과거 이력으로 예측한 향후 24시간 임상 변수 변화의 크기와 실제 변화 크기 사이의 값)는 이력만으로 임상 변수 변화를 예측하기가 얼마나 어려운지를 보여 주는 지표다. 이 값만으로는 unmeasured confounding의 크기를 알 수 없다.
 
 **시간별 treatment.** VentFlow의 구현은 24시간 respiratory support state 경로 $S$를 먼저 생성하고, 그 경로에 따라 treatment $T$를 생성한 뒤, $(S, T)$를 조건으로 연속 임상 변수 $Y_{\mathrm{cont}}$를 생성한다. 이 구조에서 특정 $T$를 지정하는 일은, 이미 정해진 $S$ 경로 아래에서 임상 변수 생성기의 입력만 바꾼다.
 
-Vasopressor를 예로 들면 이 구조의 문제가 드러난다. 실제 기록에서 의료진은 혈압이 안정된 뒤에 vasopressor를 끊는 경우가 많다. 그러면 모델은 "vasopressor 중단"과 "안정된 생리값" 사이의 관찰상 연관성을 배운다. 부록 B.4.1의 "중단 − 유지" 비교는 이렇게 입력을 바꾼 데 대한 모델의 반응이며, 약을 끊었을 때의 효과가 아니다. 시간별 intervention을 평가하려면 모델이 A.6.1의 순서를 따라야 한다. 즉 treatment 직전의 생리 상태가 그 시점의 treatment 결정에 반영되고, 지정한 treatment가 이후의 생리 상태와 respiratory support state에 영향을 주어야 한다.
+Vasopressor를 예로 들면 이 구조의 문제가 드러난다. 실제 기록에서 의료진은 혈압이 안정된 뒤에 vasopressor를 끊는 경우가 많다. 그러면 모델은 "vasopressor 중단"과 "안정된 생리값" 사이의 관찰상 연관성을 배운다. 부록 B.4.1의 "중단 − 유지" 비교는 이렇게 입력을 바꾼 데 대한 모델의 반응이며, 약을 끊었을 때의 효과가 아니다. 시간별 intervention을 평가하려면 모델이 A.7.1의 순서를 따라야 한다. 즉 treatment 직전의 생리 상태가 그 시점의 treatment 결정에 반영되고, 지정한 treatment가 이후의 생리 상태와 respiratory support state에 영향을 주어야 한다.
 
 Treatment를 지정할 때 주의할 점이 하나 더 있다. 실제 기록에서 늘 함께 나타나는 treatment 구성요소 중 하나만 바꾼 입력은 자료에 한 번도 없었던 조합이다. 이런 입력은 positivity를 위반하며, 모델은 이런 입력에 의미 있게 반응하지 못할 수 있다(Wang et al., 2026).
 
-**평가 범위.** 실제로 관찰된 결정을 넣어 계산한 CRPS나 Brier score는 그 결정 아래에서의 예측 성능을 평가한다. 반대 결정 아래의 경과는 같은 환자에게서 관찰할 수 없으므로, 두 시나리오의 비교는 모델이 생성한 표본끼리의 비교일 뿐이다. 관찰된 미래는 counterfactual의 정답 역할을 하지 못한다(Wang et al., 2026). 두 시나리오의 차이를 인과 효과로 해석할 근거는 A.5–A.6의 식별 가정과, 두 결정이 모두 관찰되는 이력의 범위(overlap)에서만 나온다.
+**평가 범위.** 실제로 관찰된 결정을 넣어 계산한 CRPS나 Brier score는 그 결정 아래에서의 예측 성능을 평가한다. 반대 결정 아래의 경과는 같은 환자에게서 관찰할 수 없으므로, 두 시나리오의 비교는 모델이 생성한 표본끼리의 비교일 뿐이다. 관찰된 미래는 counterfactual의 정답 역할을 하지 못한다(Wang et al., 2026). 두 시나리오의 차이를 인과 효과로 해석할 근거는 A.6–A.7의 식별 가정과, 두 결정이 모두 관찰되는 이력의 범위(overlap)에서만 나온다.
 
 ### B.5 한계
 
@@ -506,7 +517,7 @@ Validation split의 extubation 사례가 302건으로 적고, 각 실험 비교�
 - Keil, A. P., Edwards, J. K., Richardson, D. B., Naimi, A. I., & Cole, S. R. (2014). The parametric g-formula for time-to-event data: intuition and a worked example. *Epidemiology*, 25(6), 889–897. https://pmc.ncbi.nlm.nih.gov/articles/PMC4310506/
 - Wu, S., Zhou, W., Chen, M., & Zhu, S. (2024). Counterfactual Generative Models for Time-Varying Treatments. arXiv:2305.15742.
 - Wang, F., Yang, Y., Balzarotti, C., & Kamaleswaran, R. (2026). Intervention Granularity Matters: Coherent Treatment Bundles in Counterfactual Simulation with Clinical World Models. arXiv:2609.21906.
-- Villani, C. (2009). *Optimal Transport*. Springer. (Knothe–Rosenblatt rearrangement; 부록 A.7에서 인용)
+- Villani, C. (2009). *Optimal Transport*. Springer. (Knothe–Rosenblatt rearrangement; 부록 A.5에서 인용)
 - Ho, J., & Salimans, T. (2022). Classifier-Free Diffusion Guidance. arXiv:2207.12598 (NeurIPS 2021 Workshop on Deep Generative Models and Downstream Applications).
 - Lipman, Y., Chen, R. T. Q., Ben-Hamu, H., Nickel, M., & Le, M. (2023). Flow Matching for Generative Modeling. *ICLR 2023*. arXiv:2210.02747.
 - Johnson, A. et al. MIMIC-IV (v3.1). PhysioNet.
