@@ -297,7 +297,7 @@ def _flow_log_density(self, y, h, fmask) -> torch.Tensor:
 
 ## C.6 Generative order: state → treatment → 연속 임상 변수
 
-【주 6】 보고서 3장과 부록 B.3에서 treatment 지정 생성이 실패한 원인이 이 순서에 있다. 모델은 24시간 respiratory support state 경로를 먼저 뽑고, 그 경로를 조건으로 treatment 경로를 뽑은 뒤, 마지막으로 같은 시각의 treatment를 조건으로 연속 임상 변수를 생성한다. 그래서 treatment를 지정해도 state 경로는 바뀌지 않고, 연속 임상 변수는 그 treatment를 받은 환자 집단으로 conditioning될 뿐이다(intervention이 아니다).
+【주 6】 보고서 3장과 부록 B.4에서 treatment 지정 생성이 실패한 원인이 이 순서에 있다. 모델은 24시간 respiratory support state 경로를 먼저 뽑고, 그 경로를 조건으로 treatment 경로를 뽑은 뒤, 마지막으로 같은 시각의 treatment를 조건으로 연속 임상 변수를 생성한다. 그래서 treatment를 지정해도 state 경로는 바뀌지 않고, 연속 임상 변수는 그 treatment를 받은 환자 집단으로 conditioning될 뿐이다(intervention이 아니다).
 
 파일: `ventflow/models/profiti.py`
 
@@ -561,7 +561,7 @@ def sample(self, examples: list[CaseExample], strategies, seed: int) -> tuple[li
 
 ## C.12 Grid 생성과 실제 ABG 시각 판정
 
-【주 12】 보고서 부록 A.2와 B.4. 실제 측정 시각 대신 1시간 grid × 모든 변수를 query로 생성해, 측정 패턴을 통한 미래 정보 누출을 막는다. 또한 같은 생성 표본으로 ABG 기준 event를 그 사례에서 실제로 ABG를 잰 시각에서만 다시 판정해, 관측과 판정 기회(측정 여부와 횟수)를 맞춘 결과를 따로 낸다.
+【주 12】 보고서 부록 A.2와 B.2. 실제 측정 시각 대신 1시간 grid × 모든 변수를 query로 생성해, 측정 패턴을 통한 미래 정보 누출을 막는다. 또한 같은 생성 표본으로 ABG 기준 event를 그 사례에서 실제로 ABG를 잰 시각에서만 다시 판정해, 관측과 판정 기회(측정 여부와 횟수)를 맞춘 결과를 따로 낸다.
 
 파일: `ventflow/evaluate.py`
 
@@ -620,7 +620,7 @@ def score_grid_case(ex, grid, samples: np.ndarray, fs, abg_every: float | None =
 
 ## C.13 Treatment를 지정한 생성(시나리오)
 
-【주 13】 보고서 부록 B.3과 B.3.1. 같은 seed로 treatment만 바꿔 생성해 시나리오끼리 state 경로와 base noise를 공유하게 하고(common random numbers), 사례별로 treatment 중단 시나리오와 유지 시나리오의 생성값 평균 차이('중단 − 유지')와 95% CI를 낸다.
+【주 13】 보고서 부록 B.4와 B.4.1. 같은 seed로 treatment만 바꿔 생성해 시나리오끼리 state 경로와 base noise를 공유하게 하고(common random numbers), 사례별로 treatment 중단 시나리오와 유지 시나리오의 생성값 평균 차이('중단 − 유지')와 95% CI를 낸다.
 
 파일: `ventflow/review/scenarios.py`
 
@@ -754,7 +754,7 @@ class MixVelocityField(nn.Module):
 
 ## C.15 GP base noise와 모수 추정
 
-【주 15】 보고서 부록 A.4·B.1.2와 보충 자료 5.3. 변수마다 시간 커널 K_w = ρ_w + (1 − ρ_w)·exp(−|Δt|/ℓ_w)의 독립 GP를 같은 시각 변수 간 상관 행렬 R의 대칭 제곱근 M = R^½로 섞은 공분산 Σ_w M[v_k, w]·M[v_j, w]·K_w(Δt)(linear model of coregionalization)의 Cholesky 인수로 독립 noise를 변환한다. 공분산은 query의 시각·변수로만 정해져 학습(cfm_loss)과 생성(integrate 앞)에서 같은 함수를 쓴다. ρ_v·ℓ_v는 학습 전에 직전 모델의 평균 head 잔차에서 같은 변수 짝의 상관을 시간 차이별로 모아 맞춘다(아래 fit_curve).
+【주 15】 보고서 부록 A.4·B.2.1과 보충 자료 5.3. 변수마다 시간 커널 K_w = ρ_w + (1 − ρ_w)·exp(−|Δt|/ℓ_w)의 독립 GP를 같은 시각 변수 간 상관 행렬 R의 대칭 제곱근 M = R^½로 섞은 공분산 Σ_w M[v_k, w]·M[v_j, w]·K_w(Δt)(linear model of coregionalization)의 Cholesky 인수로 독립 noise를 변환한다. 공분산은 query의 시각·변수로만 정해져 학습(cfm_loss)과 생성(integrate 앞)에서 같은 함수를 쓴다. ρ_v·ℓ_v는 학습 전에 직전 모델의 평균 head 잔차에서 같은 변수 짝의 상관을 시간 차이별로 모아 맞춘다(아래 fit_curve).
 
 파일: `ventflow/models/fm.py`
 

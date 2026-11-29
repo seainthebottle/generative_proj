@@ -8,7 +8,7 @@
 | 2–3장 g-computation | 2장 셋째 단락 |
 | 4장 결정을 conditioning하는 방법 | 2장 셋째 단락 |
 | 5장 Flow Matching | 2장 둘째 단락, 부록 A.4 |
-| 6장 결과의 해석 | 3장, 부록 B.3 |
+| 6장 결과의 해석 | 3장, 부록 B.4 |
 
 이 자료는 counterfactual에 관한 표기와 가정을 Wu et al. (2024)에서, ProFITi의 표기와 식 번호를 Yalavarthi et al. (2025)에서 가져온다. 다만 ProFITi가 $f$를 flow의 변환을 가리키는 데 쓰므로, 이 자료는 확률밀도를 모두 $p$로 적는다.
 
@@ -236,7 +236,7 @@ $$
 
 ## 6. VentFlow 결과의 해석
 
-**Extubation 결정.** 보고서 부록 B.3에서 보고한 대로, 유지 사례의 72%는 추정 extubation propensity $\hat P\{A = 0 \mid H\}$가 0.05 미만이었다. 이런 이력에서는 extubation 사례가 드물어, 모델이 extubation 뒤의 경과를 자료에서 배우기보다 extrapolation에 의존하게 된다(2.2절의 positivity). 다만 0.05는 진단을 위한 기준일 뿐이며, 추정치가 이보다 작다는 사실만으로 실제 확률이 0이라는 근거가 되지는 않는다.
+**Extubation 결정.** 보고서 부록 B.4에서 보고한 대로, 유지 사례의 72%는 추정 extubation propensity $\hat P\{A = 0 \mid H\}$가 0.05 미만이었다. 이런 이력에서는 extubation 사례가 드물어, 모델이 extubation 뒤의 경과를 자료에서 배우기보다 extrapolation에 의존하게 된다(2.2절의 positivity). 다만 0.05는 진단을 위한 기준일 뿐이며, 추정치가 이보다 작다는 사실만으로 실제 확률이 0이라는 근거가 되지는 않는다.
 
 Conditional exchangeability도 의심스럽다. Spontaneous breathing trial(SBT) 결과나 의료진의 임상 판단은 extubation 결정과 이후 경과에 모두 영향을 주지만, 기록된 이력 $H$에 충분히 담기지 않는다. 보고서 부록 B.3의 rank correlation 0.40–0.45(과거 이력으로 예측한 향후 24시간 임상 변수 변화의 크기와 실제 변화 크기 사이의 값)는 이력만으로 임상 변수 변화를 예측하기가 얼마나 어려운지를 보여 주는 지표다. 이 값만으로는 unmeasured confounding의 크기를 알 수 없다.
 
