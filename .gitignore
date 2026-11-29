@@ -16,3 +16,7 @@ venv/
 .DS_Store
 .vscode/
 .idea/
+
+# Office 임시 파일(열어 둔 문서의 잠금 파일, 저장 중 임시 파일)
+~$*
+~WRL*.tmp
