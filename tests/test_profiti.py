@@ -4,7 +4,7 @@ import torch
 
 from ventflow.config import select_device, seed_everything
 from ventflow.models import ProFITi, collate_examples
-from ventflow.models.profiti import Shiesh
+from ventflow.models.nf import Shiesh
 from ventflow.models.training import TrainConfig, evaluate_nll, fit, load_checkpoint, save_checkpoint
 
 from .synthetic import make_examples, small_config
@@ -43,7 +43,7 @@ def test_shiesh_inverse_and_large_values():
 @pytest.mark.parametrize("Q", [16, 256, 1024])
 def test_sita_inverse_bounded_for_long_query_sets(Q):
     """행 대각 우세라 역변환 증폭이 Q와 무관하게 1/(d_min(1−ρ))로 묶인다. 점수가 포화돼도 마찬가지."""
-    from ventflow.models.profiti import SITA
+    from ventflow.models.nf import SITA
 
     torch.manual_seed(0)
     sita = SITA(8, 4, rho=0.9).double()

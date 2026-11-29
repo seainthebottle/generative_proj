@@ -1,4 +1,4 @@
-"""ProFITi 학습(project_plan.md 5.2의 1단계).
+"""예측 모델 학습(project_plan.md 5.2의 1단계). 연속 생성기는 --generator nf(ProFITi) | fm.
 
     python -m ventflow.train --run profiti_base                 # p(Y | H)
     python -m ventflow.train --run profiti_strategy --strategy  # 전략 조건 기준선 p(Y | H, a) (5.5)
@@ -30,7 +30,7 @@ from ventflow.features.dataset import (
     prior_imv_episodes,
     sample_cases,
 )
-from ventflow.models import ProFITi, ProFITiConfig
+from ventflow.models import ProFITiConfig, build_model
 from ventflow.models.training import TrainConfig, fit, save_checkpoint, write_report
 
 NS = "datetime64[ns]"
@@ -113,7 +113,7 @@ def load_inputs(m1: Path, m2: Path, limit_patients: int | None, seed: int):
 
 
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(description="ProFITi 학습")
+    ap = argparse.ArgumentParser(description="예측 모델 학습(NF·FM)")
     ap.add_argument("--run", default="profiti_base")
     ap.add_argument("--device", default="auto", choices=["auto", "cuda", "mps", "cpu"])
     ap.add_argument("--strategy", action="store_true", help="전략 조건 기준선 p(Y|H,a)")
@@ -298,7 +298,7 @@ def main(argv=None) -> int:
         cfg_model.abrupt_film = args.abrupt and not args.no_abrupt_film
         cfg_model.abrupt_pre_dim = 5 * len(fs.abrupt_pre["vars"]) if fs.abrupt_pre else 0
         cfg_model.treat_chain = args.treat_chain
-    model = ProFITi(cfg_model)
+    model = build_model(cfg_model)
     cfg = TrainConfig(
         epochs=args.epochs, batch_size=args.batch_size, lr=args.lr, patience=args.patience,
         max_queries=args.max_queries, max_history=args.max_history, seed=args.seed, ext_weight=args.ext_weight,

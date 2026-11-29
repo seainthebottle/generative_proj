@@ -1,6 +1,6 @@
 """두 run의 체크포인트에서 성분을 골라 하나의 모델로 합친다(다시 학습하지 않음).
 
-상태·처치 사슬(ProFITi.component_of == "path")은 --path-from run에서, 연속 변수 생성기와 나머지
+상태·처치 사슬(ForecastModel.component_of == "path")은 --path-from run에서, 연속 변수 생성기와 나머지
 ("flow")는 --flow-from run에서 가져온다. 두 성분은 매개변수를 공유하지 않고 학습 손실이 두 성분의 합이므로
 서로의 기울기에 영향을 주지 않는다(models/training.py의 fit이 성분별 epoch 선택에 쓰는 성질). 그래서 같은
 구조 설정·특성 공간으로 학습한 두 run의 성분을 합친 모델은 각 성분을 따로 학습한 것과 같다.
@@ -20,7 +20,7 @@ import torch
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT))
 
-from ventflow.models import ProFITi  # noqa: E402
+from ventflow.models import ForecastModel, build_model  # noqa: E402
 from ventflow.models.encoder import ProFITiConfig  # noqa: E402
 
 
@@ -28,7 +28,7 @@ def compose(path_payload: dict, flow_payload: dict) -> dict:
     """path_payload의 사슬 성분과 flow_payload의 흐름 성분을 합친 체크포인트 payload."""
     for p in (path_payload, flow_payload):
         if p.get("architecture") != "profiti":
-            raise ValueError(f"ProFITi 체크포인트가 아닙니다: {p.get('architecture')}")
+            raise ValueError(f"예측 모델(architecture = profiti) 체크포인트가 아닙니다: {p.get('architecture')}")
     if path_payload["config"] != flow_payload["config"]:
         diff = sorted(k for k in set(path_payload["config"]) | set(flow_payload["config"])
                       if path_payload["config"].get(k) != flow_payload["config"].get(k))
@@ -37,13 +37,13 @@ def compose(path_payload: dict, flow_payload: dict) -> dict:
     fs_b = json.dumps(flow_payload["extra"].get("feature_space"), sort_keys=True, default=float)
     if fs_a != fs_b:
         raise ValueError("특성 공간(feature_space)이 다릅니다.")
-    model = ProFITi(ProFITiConfig.from_dict(flow_payload["config"]))
+    model = build_model(ProFITiConfig.from_dict(flow_payload["config"]))
     if not model.separate_components:
         raise ValueError("상태 사슬과 흐름이 매개변수를 공유하는 모델은 합칠 수 없습니다(separate_components = False).")
     a, b = path_payload["state_dict"], flow_payload["state_dict"]
     if set(a) != set(b):
         raise ValueError("두 체크포인트의 매개변수 이름이 다릅니다.")
-    state = {k: (a[k] if ProFITi.component_of(k) == "path" else b[k]).clone() for k in b}
+    state = {k: (a[k] if ForecastModel.component_of(k) == "path" else b[k]).clone() for k in b}
     model.load_state_dict(state)  # 모양 점검
     return {"architecture": "profiti", "config": flow_payload["config"], "state_dict": state,
             "extra": dict(flow_payload["extra"])}

@@ -362,7 +362,9 @@ def test_fm_gp_trains_samples_and_residuals():
     b = collate_examples(_examples(4, seed=3))
     s = m.sample(b, 5, generator=torch.Generator().manual_seed(0))
     assert torch.isfinite(s[:, (b.query_var < 2) & b.query_mask]).all()
-    r = m.fm_residuals(b)
+    from ventflow.fit_fm_noise import batch_residuals
+
+    r = batch_residuals(m, b)
     cont = r["var"] < 2  # 연속 변수(흐름 질의)
     ok = torch.isfinite(r["e"])
     assert ok.any() and not (ok & ~cont).any()  # 흐름 질의 밖(상태·padding)은 NaN
@@ -414,3 +416,30 @@ def test_gp_cross_config_validation_and_use():
     with pytest.raises(ValueError):
         ProFITi(_cfg(**base, fm_noise_cross=tuple(bad.flatten().tolist())))
     assert ProFITi(_cfg(**base)).flow.mix is None  # 기본: 변수 간 상관 없음
+
+
+def test_generator_registry_and_build_model():
+    """cfg.generator로 연속 생성기를 고르고, 골격(ForecastModel)은 같다. 예전 이름 ProFITi는 별칭."""
+    from ventflow.models import ContinuousGenerator, ForecastModel, build_generator, build_model
+    from ventflow.models.fm import FMGenerator
+    from ventflow.models.nf import ProFITiFlow
+
+    nf, fm = build_model(_state_cfg()), build_model(_cfg())
+    assert ProFITi is ForecastModel and type(nf) is type(fm) is ForecastModel
+    assert isinstance(nf.flow, ProFITiFlow) and isinstance(fm.flow, FMGenerator)
+    assert isinstance(nf.flow, ContinuousGenerator) and isinstance(fm.flow, ContinuousGenerator)
+    assert not nf.is_fm and fm.is_fm
+    with pytest.raises(ValueError):
+        build_generator(_state_cfg(generator="bogus"))
+
+
+def test_fm_legacy_checkpoint_keys_load():
+    """field가 flow 자체였던 예전 FM 체크포인트(flow.*)를 flow.field.*로 바꿔 읽는다."""
+    m = ProFITi(_cfg(fm_arch="mix"))
+    sd = m.state_dict()
+    old = {(k.replace("flow.field.", "flow.", 1) if k.startswith("flow.field.") else k): v.clone() + 1.0
+           for k, v in sd.items()}
+    m2 = ProFITi(_cfg(fm_arch="mix"))
+    m2.load_state_dict(old)
+    for k, v in m2.state_dict().items():
+        assert torch.equal(v, sd[k] + 1.0), k

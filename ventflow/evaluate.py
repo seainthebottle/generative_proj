@@ -419,7 +419,7 @@ def summarize_hourly_states(items: list[dict], min_cell: int = 10) -> pd.DataFra
 
 
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(description="ProFITi 채점")
+    ap = argparse.ArgumentParser(description="예측 모델 채점(NF·FM)")
     ap.add_argument("--run", default="profiti_base")
     ap.add_argument("--classifier", default=None, help="전략 분류기 실행 이름. 주면 기반 모델 + guidance로 채점")
     ap.add_argument("--cfg-w", type=float, default=1.0,

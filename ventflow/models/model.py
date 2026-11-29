@@ -1,0 +1,367 @@
+"""예측 모델의 공통 골격: ForecastModel과 build_model.
+
+ForecastModel = 이력 인코더(encoder.py) + (상태·처치 사슬, states.py) + 연속 생성기(generator.py의 ContinuousGenerator).
+연속 생성기는 cfg.generator로 고른다: "nf"는 ProFITi 정규화 흐름(nf.py), "fm"은 조건부 Flow Matching(fm.py).
+인코더·사슬·classifier-free guidance·생성 순서는 생성기와 무관하게 이 파일 하나에 있으므로, NF와 FM의 비교는
+연속 생성기만 다른 비교다.
+
+discrete_states(models/states.py): support_state·death 질의를 연속 생성기에서 빼고 시간별 6상태 사슬로 낸다.
+    log p(Y | H, a) = log p(S | H, a) + log p(Y_연속 | S, H, a)
+연속 생성기의 조건 h에는 경로가 들어간다(학습은 관측 경로, 생성은 사슬에서 뽑은 경로). 생성할 때 support_state·death
+질의 자리에는 뽑은 경로의 ⌈t⌉시 값(정규화 단위)을 넣으므로, 출력 형식은 연속 생성기만 쓰는 모델과 같다.
+
+체크포인트 호환: 연속 생성기의 속성 이름은 생성기와 무관하게 flow라 매개변수 키가 flow.*이고, 예전 이름 ProFITi
+(이 클래스의 별칭)와 체크포인트 표기 "architecture": "profiti"를 그대로 쓴다.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import replace
+
+import torch
+from torch import nn
+
+from .batch import ForecastBatch
+from .encoder import ConditionEncoder, ProFITiConfig
+from .generator import ContinuousGenerator, build_generator
+from .states import (DEAD, N_HOURS, N_TX, TX_UNKNOWN, PathConditioner, StateDecoder, StatePathModel, TreatDecoder,
+                     carry_alive, hour_index)
+
+_LOG_2PI = math.log(2 * math.pi)
+
+# ============================================================================================================
+# 전체 모델: 이력 인코더 + (상태·treatment 사슬) + 연속 생성기(NF 또는 FM)
+# ============================================================================================================
+
+class ForecastModel(nn.Module):
+    """p(Y | H) (n_strategies = 0) 또는 전략 조건 기준선 p(Y | H, a) (n_strategies = 2).
+
+    generator를 주지 않으면 cfg.generator에 맞는 연속 생성기를 만든다(build_generator).
+    """
+
+    def __init__(self, cfg: ProFITiConfig, generator: ContinuousGenerator | None = None):
+        super().__init__()
+        self.cfg = cfg
+        self.encoder = ConditionEncoder(cfg)
+        # 연속 생성기(generator.py의 인터페이스 loss·decode·guidance_log_ratio만 부른다). 생성기 전용 설정
+        # (NF의 n_flow_blocks·sita_*, FM의 fm_*)의 검증과 상태는 생성기 안에 있다.
+        # 속성 이름은 생성기와 무관하게 flow로 두어 성분(흐름) 구분·체크포인트 키 규칙을 같게 한다
+        self.flow = generator if generator is not None else build_generator(cfg)
+        if getattr(cfg, "cfg_drop", 0.0) > 0:
+            if cfg.n_strategies == 0:
+                raise ValueError("cfg_drop(classifier-free guidance)은 전략 조건 모델에서만 쓴다.")
+            if not (cfg.discrete_states and cfg.state_encoder):
+                raise ValueError("cfg_drop에는 전용 상태 인코더(discrete_states, state_encoder)가 필요하다.")
+        # classifier-free guidance 세기(생성 때). FM은 속도 결합, NF는 밀도 비를 내고 재표집은
+        # guidance/sampler.py의 CFGSampler가 한다
+        self.cfg_w = 1.0
+        self.last_log_ratio: torch.Tensor | None = None  # NF: 마지막 생성의 log p(Y_연속|H,c) − log p(Y_연속|H,∅) [n, B]
+        if cfg.discrete_states:
+            if cfg.ss_var < 0 or cfg.death_var < 0:
+                raise ValueError("discrete_states에는 ss_var·death_var(출력 변수 번호)가 필요합니다.")
+            if cfg.path_arch not in ("ctx", "decoder"):
+                raise ValueError(f"path_arch: {cfg.path_arch}")
+            self.states = StateDecoder(cfg) if cfg.path_arch == "decoder" else StatePathModel(cfg)
+            self.path_cond = PathConditioner(cfg)
+            self.state_encoder = ConditionEncoder(cfg) if cfg.state_encoder else None
+            if cfg.abrupt_cond and cfg.path_arch != "decoder":
+                raise ValueError("abrupt_cond에는 path_arch='decoder'가 필요합니다.")
+            if getattr(cfg, "abrupt_film", False) and not cfg.abrupt_cond:
+                raise ValueError("abrupt_film에는 abrupt_cond가 필요합니다.")
+            if getattr(cfg, "treat_chain", False):
+                if cfg.path_arch != "decoder":
+                    raise ValueError("treat_chain에는 path_arch='decoder'가 필요합니다.")
+                self.treats = TreatDecoder(cfg)
+                self.treat_cond = nn.Embedding(N_TX + 1, cfg.d_model)  # 질의 시각의 처치 → 흐름 조건(흐름 성분)
+                nn.init.zeros_(self.treat_cond.weight)
+            else:
+                self.treats = self.treat_cond = None
+        else:
+            self.states = self.path_cond = self.state_encoder = None
+            self.treats = self.treat_cond = None
+            if getattr(cfg, "treat_chain", False):
+                raise ValueError("treat_chain에는 discrete_states가 필요합니다.")
+            if cfg.abrupt_cond:
+                raise ValueError("abrupt_cond에는 discrete_states가 필요합니다.")
+        # 생성에서 급변 점수를 어디서 가져오는가: "predict"(예측 분포에서 뽑음, 기본) | "actual"(batch.abrupt, 점검용)
+        self.abrupt_mode = "predict"
+        self.last_abrupt: torch.Tensor | None = None  # 마지막 생성에 쓴 급변 점수 [n, B]
+        self.last_treat: torch.Tensor | None = None  # 마지막 생성의 처치 경로 [n, B, 24](처치 사슬 모델)
+        self.last_path: torch.Tensor | None = None  # 마지막 생성의 상태 경로 [n, B, 24]
+        self.fixed_treat: torch.Tensor | None = None  # [B, 24] 주면 처치를 지정해 생성(−1 자유)
+
+    # ----- 성분(상태 사슬 / 흐름) -----
+    @property
+    def separate_components(self) -> bool:
+        """사슬과 흐름이 매개변수를 공유하지 않는가(전용 인코더). 그러면 성분별로 epoch를 고를 수 있다."""
+        return bool(self.cfg.discrete_states and self.cfg.state_encoder)
+
+    @staticmethod
+    def component_of(param_name: str) -> str:
+        return "path" if param_name.startswith(("states.", "state_encoder.", "treats.")) else "flow"
+
+    def _with_treat(self, h: torch.Tensor, time: torch.Tensor, tpath: torch.Tensor) -> torch.Tensor:
+        """흐름 조건 h에 질의 시각(⌈t⌉시)의 처치 임베딩을 더한다. tpath [N, 24](−1 모름)."""
+        t = torch.where(tpath < 0, torch.full_like(tpath, TX_UNKNOWN), tpath)
+        return h + self.treat_cond(t.gather(1, hour_index(time)))
+
+    def _state_memory(self, batch: ForecastBatch | None, c: dict):
+        if self.state_encoder is None:
+            return c["memory"], c["memory_valid"]
+        return self.state_encoder.encode_history(batch)
+
+    def _path_log_prob(self, mem, valid, path, s=None):
+        if isinstance(self.states, StateDecoder):
+            return self.states.log_prob(mem, valid, path, s)
+        return self.states.log_prob(self.states.context(mem, valid), path)
+
+    # ----- 질의 정렬 -----
+    def _sort_order(self, batch: ForecastBatch) -> torch.Tensor:
+        """(시각, 변수 ID) 순, padding은 뒤로. 같은 키는 입력 순서를 유지한다."""
+        # MPS는 float64를 지원하지 않으므로 합친 키 대신 안정 정렬을 두 번 한다(변수 → 시각).
+        by_var = torch.argsort(batch.query_var, dim=-1, stable=True)
+        time = torch.where(batch.query_mask, batch.query_time, torch.full_like(batch.query_time, float("inf")))
+        by_time = torch.argsort(torch.gather(time, 1, by_var), dim=-1, stable=True)
+        return torch.gather(by_var, 1, by_time)
+
+    def condition(self, batch: ForecastBatch) -> dict[str, torch.Tensor]:
+        """정렬된 질의와 조건 h. 2단계 guidance에서 flow를 직접 다룰 때도 쓴다."""
+        perm = self._sort_order(batch)
+        time = torch.gather(batch.query_time, 1, perm)
+        var = torch.gather(batch.query_var, 1, perm)
+        mask = torch.gather(batch.query_mask, 1, perm)
+        memory, memory_valid = self.encoder.encode_history(batch)
+        h = self.encoder.condition_queries(memory, memory_valid, time, var, mask)
+        return {"perm": perm, "time": time, "var": var, "mask": mask, "h": h,
+                "memory": memory, "memory_valid": memory_valid}
+
+    def _state_query(self, var: torch.Tensor) -> torch.Tensor:
+        return (var == self.cfg.ss_var) | (var == self.cfg.death_var)
+
+    def flow_mask(self, var: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        """Flow가 맡는 질의. 이산 상태 사슬이 있으면 support_state·death는 뺀다."""
+        return mask & ~self._state_query(var) if self.cfg.discrete_states else mask
+
+    # ----- 밀도 -----
+    def log_prob_parts(self, batch: ForecastBatch) -> dict[str, torch.Tensor]:
+        """사례별 로그우도 성분: flow(연속 질의, 이산 사슬이 없으면 전부)와 path(상태 사슬), 각 개수.
+        FM이면 flow 자리는 CFM 손실의 −½배다(models/fm.py). 학습 중 cfg_drop이면 흐름 쪽 조건(전략·상태 경로·
+        처치 경로)을 그 확률로 뺀다(NF·FM 공통). 상태·처치 사슬은 전용 인코더로 늘 전략을 본다."""
+        fb, drop = batch, None
+        if self.training and getattr(self.cfg, "cfg_drop", 0.0) > 0:
+            # 무조건 쪽은 전략 정보를 모두 뺀다: 전략 임베딩 + 흐름에 들어가는 상태·처치 경로(사슬 학습은 그대로)
+            drop = torch.rand(batch.batch_size, device=batch.strategy.device) < self.cfg.cfg_drop
+            fb = replace(batch, strategy=torch.where(drop, torch.full_like(batch.strategy, -1), batch.strategy))
+        unk = lambda x: x if drop is None else torch.where(drop.unsqueeze(-1), torch.full_like(x, -1), x)  # noqa: E731
+        c = self.condition(fb)
+        y = torch.gather(batch.query_value, 1, c["perm"])
+        fmask = self.flow_mask(c["var"], c["mask"])
+        h = c["h"]
+        out = {}
+        if self.cfg.discrete_states:
+            path = batch.state_path
+            if path.shape != (batch.batch_size, N_HOURS):
+                raise ValueError("이산 상태 사슬 모델에는 batch.state_path [B, 24]가 필요합니다.")
+            mem, valid = self._state_memory(batch, c)
+            s = None
+            if self.cfg.abrupt_cond:
+                s = batch.abrupt
+                if s.shape != (batch.batch_size,):
+                    raise ValueError("급변 조건 모델에는 batch.abrupt [B]가 필요합니다.")
+                mu, sd = self.states.abrupt_dist(mem, batch.abrupt_pre)
+                known = torch.isfinite(s)
+                ll = -0.5 * ((torch.nan_to_num(s) - mu) / sd) ** 2 - torch.log(sd) - 0.5 * _LOG_2PI
+                out["abrupt"], out["abrupt_n"] = torch.where(known, ll, torch.zeros_like(ll)), known.long()
+            out["path"], out["path_n"] = self._path_log_prob(mem, valid, path, s)
+            if self.treats is not None:
+                tp = batch.treat_path
+                if tp.shape != (batch.batch_size, N_HOURS):
+                    raise ValueError("처치 사슬 모델에는 batch.treat_path [B, 24]가 필요합니다.")
+                out["treat"], out["treat_n"] = self.treats.log_prob(mem, valid, tp, batch.treat0, path)
+                h = self._with_treat(h, c["time"], unk(tp))
+            h = self.path_cond(h, c["time"], unk(path), s)
+        gen = None if self.training else torch.Generator().manual_seed(0)  # FM 검증 손실은 같은 τ·z로(NF는 안 씀)
+        out["flow"] = self.flow.loss(y, h, fmask, time=c["time"], var=c["var"], anchor=batch.anchor, generator=gen)
+        out["flow_n"] = fmask.sum(-1)
+        return out
+
+    @property
+    def is_fm(self) -> bool:
+        return getattr(self.cfg, "generator", "nf") == "fm"
+
+    def flow_inputs(self, batch: ForecastBatch) -> dict[str, torch.Tensor]:
+        """연속 생성기의 입력(정렬 순서): y, h, fmask, time, var [B, Q(, d)]. h는 log_prob_parts와 같은 조건
+        (관측된 상태·처치 경로, cfg_drop 없음)이다. 생성기별 진단(예: FM 잔차, fit_fm_noise.py)에 쓴다."""
+        c = self.condition(batch)
+        h = c["h"]
+        if self.cfg.discrete_states:
+            s = batch.abrupt if self.cfg.abrupt_cond else None
+            if self.treats is not None:
+                h = self._with_treat(h, c["time"], batch.treat_path)
+            h = self.path_cond(h, c["time"], batch.state_path, s)
+        return {"y": torch.gather(batch.query_value, 1, c["perm"]), "h": h,
+                "fmask": self.flow_mask(c["var"], c["mask"]), "time": c["time"], "var": c["var"]}
+
+    def log_prob(self, batch: ForecastBatch, abrupt_weight: float = 1.0) -> tuple[torch.Tensor, torch.Tensor]:
+        """사례별 log p(Y | H) [B]와 로그우도에 들어간 항 수 [B](흐름 질의 + 상태 사슬 시각 + 급변 점수).
+
+        abrupt_weight: 학습 목적에서 급변 점수 항의 가중(항 수도 같은 배수로 센다). 1이면 로그우도 그대로.
+        급변 점수는 사례당 1항이라 사슬 24항·연속 질의 100여 항 사이에서 거의 학습되지 않는다(strategy_v8)."""
+        p = self.log_prob_parts(batch)
+        logp, n = p["flow"], p["flow_n"].to(p["flow"].dtype)
+        for k, wk in (("path", 1.0), ("treat", 1.0), ("abrupt", abrupt_weight)):
+            if k in p:
+                logp, n = logp + wk * p[k], n + wk * p[f"{k}_n"].to(logp.dtype)
+        return logp, n
+
+    def nll(self, batch: ForecastBatch) -> torch.Tensor:
+        """실제 질의 하나당 평균 음의 로그우도."""
+        logp, n = self.log_prob(batch)
+        return -logp.sum() / n.sum().clamp(min=1)
+
+    # ----- 생성 -----
+    @torch.no_grad()
+    def sample(
+        self,
+        batch: ForecastBatch,
+        n_samples: int,
+        generator: torch.Generator | None = None,
+        first_allowed: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """[n_samples, B, Q] 정규화 값. 입력 질의 순서를 따르며 padding 질의는 NaN.
+
+        잡음은 CPU에서 만들어 장치로 옮기므로, 같은 seed면 장치가 달라도 같은 잡음을 쓴다.
+        first_allowed [B, 6] bool: 상태 사슬의 첫 시각 상태를 제한한다(상태 제약 조건화, guidance/sampler.py).
+        """
+        if first_allowed is not None and not self.cfg.discrete_states:
+            raise ValueError("첫 상태 제약에는 이산 상태 사슬(discrete_states)이 필요합니다.")
+        c = self.condition(batch)
+        B, Q, d = c["h"].shape
+        h = c["h"].unsqueeze(0).expand(n_samples, B, Q, d).reshape(n_samples * B, Q, d)
+        mask = c["mask"].unsqueeze(0).expand(n_samples, B, Q).reshape(n_samples * B, Q)
+        z = torch.randn(n_samples * B, Q, generator=generator).to(h.device, h.dtype)
+        h_null = None
+        self.last_log_ratio = None
+        if self.cfg_w != 1.0 and self.encoder.strategy_null is not None:
+            c0 = self.condition(replace(batch, strategy=torch.full_like(batch.strategy, -1)))
+            h_null = c0["h"].unsqueeze(0).expand(n_samples, B, Q, d).reshape(n_samples * B, Q, d)
+        if self.cfg.discrete_states:
+            y_sorted = self._sample_with_states(batch, c, z, h, mask, n_samples, generator,
+                                                first_allowed, h_null).reshape(n_samples, B, Q)
+        else:
+            y_sorted = self.flow.decode(z, h, mask, time=self._expand(c["time"], n_samples),
+                                        var=self._expand(c["var"], n_samples),
+                                        anchor=self._expand(batch.anchor, n_samples), h_null=h_null,
+                                        w=self.cfg_w).reshape(n_samples, B, Q)
+
+        perm = c["perm"].unsqueeze(0).expand(n_samples, B, Q)
+        y = torch.empty_like(y_sorted).scatter_(-1, perm, y_sorted)
+        valid = batch.query_mask.unsqueeze(0).expand(n_samples, B, Q)
+        return torch.where(valid, y, torch.full_like(y, float("nan")))
+
+    def _expand(self, x: torch.Tensor, n: int) -> torch.Tensor:
+        return x.unsqueeze(0).expand(n, *x.shape).reshape(n * x.shape[0], *x.shape[1:])
+
+    @torch.no_grad()
+    def predict_abrupt(self, batch: ForecastBatch) -> tuple[torch.Tensor, torch.Tensor]:
+        """급변 점수 예측 분포 p(s | H, a)의 평균 [B]과 표준편차 [B](진단용)."""
+        if not self.cfg.abrupt_cond:
+            raise ValueError("급변 조건 모델(--abrupt)이 아닙니다.")
+        c = self.condition(batch) if self.state_encoder is None else None
+        mem, _ = self._state_memory(batch, c)
+        return self.states.abrupt_dist(mem, batch.abrupt_pre)
+
+    @torch.no_grad()
+    def draw_abrupt(self, batch: ForecastBatch, n_samples: int, generator: torch.Generator | None = None,
+                    cond: dict | None = None) -> torch.Tensor:
+        """생성에 쓸 급변 점수 [n_samples·B](표본 우선 순서). 예측 분포 N(μ, σ²)에서 뽑고 [−3, 3]으로 자른다.
+
+        abrupt_mode = "actual"이면 batch.abrupt를 쓴다(모르는 사례는 예측 분포에서). 실제 점수를 주면 생성이
+        그만큼 급격해지는지 보는 점검용이다(실제 미래 정보를 쓰므로 예측 성능 평가에는 쓰지 않는다).
+        """
+        c = cond if cond is not None else self.condition(batch)
+        mem, _ = self._state_memory(batch, c)
+        mu, sd = self.states.abrupt_dist(mem, batch.abrupt_pre)
+        eps = torch.randn(n_samples, mem.shape[0], generator=generator).to(mem.device, mem.dtype)
+        s = (mu.unsqueeze(0) + sd.unsqueeze(0) * eps).clamp(-3.0, 3.0)  # [n, B]
+        if self.abrupt_mode == "actual":
+            a = batch.abrupt.to(s.dtype).unsqueeze(0).expand_as(s)
+            s = torch.where(torch.isfinite(a), a, s)
+        self.last_abrupt = s.detach()
+        return s.reshape(-1)
+
+    def sample_paths(self, batch: ForecastBatch, n_samples: int, generator: torch.Generator | None = None,
+                     cond: dict | None = None, s: torch.Tensor | None = None,
+                     first_allowed: torch.Tensor | None = None) -> torch.Tensor:
+        """상태 경로만 [n_samples·B, 24](표본 우선 순서). 0..4 support_state, 5 사망. s: 급변 점수 [n·B]."""
+        c = cond if cond is not None else self.condition(batch)
+        mem, valid = self._state_memory(batch, c)
+        B = mem.shape[0]
+        u = torch.rand(n_samples * B, N_HOURS, generator=generator).to(mem.device, mem.dtype)
+        if isinstance(self.states, StateDecoder):
+            sb = None if s is None else s.reshape(n_samples, B).transpose(0, 1)  # [B, n]
+            p = self.states.sample(mem, valid, u.reshape(n_samples, B, N_HOURS).transpose(0, 1), sb,
+                                   first_allowed)  # [B, n, 24]
+            return p.transpose(0, 1).reshape(n_samples * B, N_HOURS)
+        if first_allowed is not None:
+            raise ValueError("첫 상태 제약(first_allowed)에는 path_arch='decoder' 상태 사슬이 필요합니다.")
+        return self.states.sample(self._expand(self.states.context(mem, valid), n_samples), u)
+
+    @torch.no_grad()
+    def sample_treats(self, batch: ForecastBatch, path: torch.Tensor, n_samples: int,
+                      generator: torch.Generator | None = None, cond: dict | None = None) -> torch.Tensor:
+        """상태 경로 path [n·B, 24](표본 우선)를 조건으로 처치 경로 [n·B, 24]를 뽑는다(사망 뒤 −1)."""
+        c = cond if cond is not None else self.condition(batch)
+        mem, valid = self._state_memory(batch, c)
+        B = mem.shape[0]
+        u = torch.rand(n_samples * B, N_HOURS, generator=generator).to(mem.device, mem.dtype)
+        sp = path.reshape(n_samples, B, N_HOURS).transpose(0, 1)
+        t = self.treats.sample(mem, valid, u.reshape(n_samples, B, N_HOURS).transpose(0, 1), batch.treat0, sp,
+                               self.fixed_treat)
+        return t.transpose(0, 1).reshape(n_samples * B, N_HOURS)
+
+    @torch.no_grad()
+    def first_state_probs(self, batch: ForecastBatch) -> torch.Tensor:
+        """첫 시각(+1h) 상태 분포 [B, 6](0..4 support_state, 5 사망). decoder 상태 사슬 전용."""
+        if not isinstance(self.states, StateDecoder):
+            raise ValueError("path_arch='decoder' 상태 사슬이 필요합니다.")
+        c = self.condition(batch) if self.state_encoder is None else None
+        mem, valid = self._state_memory(batch, c)
+        return self.states.first_probs(mem, valid)
+
+    def _sample_with_states(self, batch, c, z, h, mask, n, generator, first_allowed=None, h_null=None) -> torch.Tensor:
+        """경로를 뽑고, 그 경로를 조건으로 연속 질의를 흐름에서 뽑은 뒤 상태 질의 자리를 채운다. [n·B, Q]"""
+        s = self.draw_abrupt(batch, n, generator, cond=c) if self.cfg.abrupt_cond else None
+        path = self.sample_paths(batch, n, generator, cond=c, s=s, first_allowed=first_allowed)
+        time, var = self._expand(c["time"], n), self._expand(c["var"], n)
+        fmask = self.flow_mask(var, mask)
+        B = batch.batch_size
+        self.last_path = path.reshape(n, B, N_HOURS)
+        if self.treats is not None:
+            tpath = self.sample_treats(batch, path, n, generator, cond=c)
+            self.last_treat = tpath.reshape(n, B, N_HOURS)
+            h = self._with_treat(h, time, tpath)
+            if h_null is not None:
+                h_null = self._with_treat(h_null, time, torch.full_like(tpath, -1))
+        if h_null is not None:  # 무조건 쪽: 전략·상태·처치 경로 모두 모름(학습의 cfg_drop과 같게)
+            h_null = self.path_cond(h_null, time, torch.full_like(path, -1), s)
+        hc = self.path_cond(h, time, path, s)
+        y = self.flow.decode(z, hc, fmask, time=time, var=var, anchor=self._expand(batch.anchor, n),
+                             h_null=h_null, w=self.cfg_w)
+        if h_null is not None:  # NF만 밀도 비를 낸다(FM은 decode의 속도 결합으로 이미 guidance했다)
+            r = self.flow.guidance_log_ratio(y, hc, h_null, fmask)
+            self.last_log_ratio = None if r is None else r.reshape(n, B)
+        idx = hour_index(time)
+        dead = (path.gather(1, idx) == DEAD).to(y.dtype)
+        ss = carry_alive(path).gather(1, idx).to(y.dtype)
+        y = torch.where(var == self.cfg.ss_var, (ss - self.cfg.ss_center) / self.cfg.ss_scale, y)
+        return torch.where(var == self.cfg.death_var, dead, y)
+
+
+def build_model(cfg: ProFITiConfig) -> ForecastModel:
+    """cfg(cfg.generator 포함)에 맞는 완성 모델: 공통 골격 + 등록된 연속 생성기."""
+    return ForecastModel(cfg, build_generator(cfg))
+
+
+ProFITi = ForecastModel  # 예전 이름(기존 코드·문서 호환)
