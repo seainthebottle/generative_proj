@@ -28,6 +28,8 @@ class TauEncoding(nn.Module):
         return self.proj(torch.cat([torch.sin(ang), torch.cos(ang)], dim=-1))
 
 
+# [변경 이유] 처음(v10)에는 이 구조를 썼으나 쓰지 않게 되었다. 질의끼리 attention하면 "자주 측정된 환자 = 중증"이라는
+#   측정 패턴까지 배워서, 매시간 격자로 생성할 때 값이 중증 쪽으로 쏠렸기 때문이다. 예전 체크포인트를 읽으려고 남겨 둔다.
 class VelocityField(nn.Module):
     """u^θ_τ(X_τ | h)(식 4.86): 질의 집합 [N, Q] → 속도 [N, Q](attn 구조)."""
 
@@ -50,6 +52,8 @@ class VelocityField(nn.Module):
         return torch.where(mask, u, torch.zeros_like(u))
 
 
+# [변경 이유] attn 구조의 쏠림을 막으려고 v12에서 바꿨다. 값의 중심은 다른 질의를 보지 않는 g가 정하게 하고, 측정 패턴은
+#   평균이 0인 잔차에 곱해지는 α에만 들어가게 해서, 측정 패턴이 상관에는 쓰이되 중심을 옮기지는 못하게 했다.
 class MixVelocityField(nn.Module):
     """u^θ_τ(X_τ | h)_k = g(X_τ,k, τ, h_k) + c(h_k, τ) · Σ_{j≠k} α_kj(h, τ) · (X_τ,j - τ·m(h_j)).
 
@@ -116,7 +120,9 @@ class MixVelocityField(nn.Module):
 
 GP_JITTER = 1e-3  # Σ = (1 - δ)·K + δ·I: 같은 시각 중복 질의에서도 Cholesky가 되게 한다(대각은 1 그대로)
 
-
+# 교재처럼 질의마다 독립인 잡음 N(0, I)를 쓰면 "1시간 전 값과 지금 값이 비슷하다" 같은 시간 상관을 속도장이 처음부터 만들어야 하는데, mix 구조로는 모자라 생성 경로가 실제보다 들쭉날쭉했다(v13).
+# 그래서 v15에서 잡음 자체에 같은 변수의 시간 상관을 넣었다(N(0, Σ)).
+# Nugget η도 시험했으나(v16) 생성 경로의 상관이 오히려 약해져 최종에서는 쓰지 않는다.
 def gp_covariance(time: torch.Tensor, var: torch.Tensor, mask: torch.Tensor, rho: torch.Tensor,
                   ell: torch.Tensor, nugget: torch.Tensor | None = None, jitter: float = GP_JITTER,
                   mix: torch.Tensor | None = None) -> torch.Tensor:
@@ -143,6 +149,7 @@ def gp_covariance(time: torch.Tensor, var: torch.Tensor, mask: torch.Tensor, rho
         rv, lv = rho[v][:, :, None], ell[v][:, :, None]
         k = kernel(rv, lv, None if nugget is None else nugget[v][:, :, None])
     else:
+        # [변경 이유] 다른 변수끼리의 상관(예: pH와 PaCO₂)도 잡음에 넣는 분기(v18). 아래 coregionalization_mix 참고.
         pair = both
         k = torch.zeros_like(dt)
         for w in range(mix.shape[1]):  # Σ_w m_w m_wᵀ ∘ K_w
@@ -155,6 +162,9 @@ def gp_covariance(time: torch.Tensor, var: torch.Tensor, mask: torch.Tensor, rho
     return torch.where(pair, (1 - jitter) * k, torch.zeros_like(k)) + jitter * eye * pair + eye * ~pair
 
 
+# 같은 변수의 시간 상관만 넣었더니(v15) 함께 움직여야 할 변수들이 따로 놀았다(예: pH가 내려갈 때 PaCO₂가 오르지 않음). 
+# 그래서 변수 간 상관을 더했다. 두 상관을 단순히 가중합하면 서로를 덮어 버려서, 변수마다 자기 시간 상관을 가진 잡음을 만든 뒤 R^(1/2)로 섞는 방식(LMC)을 택했다. 
+# 이렇게 하면 두 상관이 각각 유지된다.
 def coregionalization_mix(R: torch.Tensor) -> torch.Tensor:
     """변수 간 상관 행렬 R(대각 1, 대칭 양의 준정부호) → 대칭 제곱근 M = R^(1/2). M Mᵀ = R이라 M의 행 norm은 1이다."""
     lam, U = torch.linalg.eigh(R.double())
@@ -293,6 +303,7 @@ class FMGenerator(ContinuousGenerator):
         if self.prior not in ("none", "locf"):
             raise ValueError(f"fm_prior: {self.prior}")
         self.noise_kind = getattr(cfg, "fm_noise", "iid")
+        # noise_kind가 독립 동일 정귭
         if self.noise_kind not in ("iid", "gp"):
             raise ValueError(f"fm_noise: {self.noise_kind}")
         if self.noise_kind == "gp":
@@ -330,9 +341,11 @@ class FMGenerator(ContinuousGenerator):
         for k in [k for k in state_dict if k.startswith(prefix) and not k.startswith(prefix + "field.")]:
             state_dict[prefix + "field." + k[len(prefix):]] = state_dict.pop(k)
 
+    # 잡음이 0에서 출발하면 실제 값까지 옮겨야 할 거리가 멀어, 바로 다음 시각(0-1h) 예측이 특히 약했다.
+    # 그래서 v13에서 출발점을 마지막 관측값으로 옮겼다. 모델은 절대값 대신 "마지막 값에서 얼마나 변하는가"만 배우면 된다.
     def prior_mean(self, anchor: torch.Tensor | None, var: torch.Tensor) -> torch.Tensor | None:
         """사전 중심 μ [N, Q](fm_prior = "locf"): 질의 변수의 마지막 정규화 관측값, 관측이 없으면 0. "none"이면 None.
-        X_1 - μ 공간에서 배우는 것은 원천을 X_0 ~ N(μ, Σ)로 옮기는 것과 같다(모듈 설명). μ는 이력에서만 정해지므로
+        X_1 - μ 공간에서 배우는 것은 원천을 X_0 ~ N(μ, Σ)로 옮기는 것과 같다(위 변경 이유). μ는 이력에서만 정해지므로
         classifier-free guidance의 무조건 쪽(∅)에도 같은 μ를 쓴다."""
         if self.prior == "none":
             return None
