@@ -4,7 +4,7 @@
 
 ## C.1 Element-wise conditional affine 변환(EL)
 
-【주 1】 ProFITi 논문 식 14. Query마다 조건 embedding h로부터 scale과 shift를 만들어 값 y를 변환한다. Log scale을 tanh로 ±3 안에 묶어 inverse가 수치적으로 안정되게 했다.
+【주 1】 보고서 부록 A.3.3의 EL. Query마다 조건 embedding h로부터 scale과 shift를 만들어 값 y를 변환한다. Log scale을 tanh로 ±3 안에 묶어 inverse가 수치적으로 안정되게 했다.
 
 파일: `ventflow/models/profiti.py`
 
@@ -12,9 +12,9 @@
 class ConditionalAffine(nn.Module):
     """Conditional affine(elementwise linear transformation): z_k = y_k · exp(s(h_k)) + t(h_k).
 
-    SITA와 Shiesh는 분포의 중심을 옮기지 못하므로, 이 층이 질의별 조건 h_k에 따라 scale과 shift를 준다.
-    - Log-scale s는 max_log_scale · tanh(· / max_log_scale)로 [−max_log_scale, max_log_scale]에 묶어 scale이
-      항상 양수이고 유계가 되게 한다. 그래서 역변환이 항상 존재한다.
+    [상목] 이 층의 존재 의의:
+      SITA와 Shiesh는 분포의 중심을 옮기지 못하므로, 이 층이 질의별 조건 h_k에 따라 scale과 shift를 준다.
+    - Log-scale s는 max_log_scale · tanh(· / max_log_scale)로 [−max_log_scale, max_log_scale]에 묶어 scale이 항상 양수이고 유계가 되게 한다. 그래서 역변환이 항상 존재한다.
     - 원소별 변환이라 Jacobian이 대각이고, log|det| = Σ_k s_k이다.
     - 마지막 층의 가중치를 0으로 초기화해 학습 시작 때는 항등 변환(s = 0, t = 0)이다.
     - Padding 질의는 s = t = 0이라 항등이다.
@@ -49,7 +49,7 @@ class ConditionalAffine(nn.Module):
 
 ## C.2 SITA와 row diagonal dominance
 
-【주 2】 ProFITi 논문 식 8–10. Lower-triangular 행렬이므로 determinant는 대각 원소의 곱이고, inverse는 전진 대입으로 구한다. 이 연구는 각 행의 off-diagonal 절댓값 합을 대각 원소의 ρ = 0.9배 미만으로 묶어(row diagonal dominance), 학습 때보다 긴 grid query 목록을 생성할 때도 inverse가 발산하지 않게 했다(보고서 부록 A.3 표).
+【주 2】 보고서 부록 A.3.3의 SITA. Lower-triangular 행렬이므로 determinant는 대각 원소의 곱이고, inverse는 전진 대입으로 구한다. 이 연구는 각 행의 off-diagonal 절댓값 합을 대각 원소의 ρ = 0.9배 미만으로 묶어(row diagonal dominance), 학습 때보다 긴 grid query 목록을 생성할 때도 inverse가 발산하지 않게 했다(보고서 부록 A.3 표).
 
 파일: `ventflow/models/profiti.py`
 
@@ -57,10 +57,11 @@ class ConditionalAffine(nn.Module):
 class SITA(nn.Module):
     """SITA(sorted invertible triangular attention): 질의 사이의 상관관계를 표현하는 선형 flow 층.
     질의 Q개의 값 y ∈ R^Q를 하삼각 행렬 A로 z = A y로 바꾼다. 
-    각 z_i는 자기 값 y_i와 앞선 질의 값 y_j(j < i)의 가중합이므로, 이 층이 질의 사이의 상관관계를 담당한다.
-    (Shiesh·affine은 원소별 함수라 변수간의 상관관계를 만들지 못한다)
+    [상목] 이 층의 존재의의:
+      각 z_i는 자기 값 y_i와 앞선 질의 값 y_j(j < i)의 가중합이므로, 이 층이 질의 사이의 상관관계를 담당한다.
+      (Shiesh·affine은 원소별 함수라 변수간의 상관관계를 만들지 못한다)
 
-    설계와 그 이유:
+    [상목 정리] 설계와 그 이유:
     - A는 조건 h로만 만들고 y는 보지 않는다. 그래야 변환이 y에 대해 선형이라 역변환이 A의 역행렬 하나로 정해진다.
     - A는 하삼각이고 대각 A_ii = softplus(·) + eps > 0이다. 그래서 다음의 좋은 성질이 있다.
         · Diagonal이 모두 양수여서 det A가 0이 되지 않아 가역이다. log|det A| = Σ_i log A_ii로 O(Q)에 계산된다(forward가 돌려주는 logdet).
@@ -129,13 +130,13 @@ class SITA(nn.Module):
 
 ## C.3 Shiesh activation
 
-【주 3】 ProFITi 논문 식 12–13. ODE ∂v/∂τ = tanh(b·v)의 해로 만든, invertible하고 실수 전체를 덮는 activation이다. Inverse와 log 미분이 닫힌 형태여서 exact log-likelihood 계산에 그대로 들어간다.
+【주 3】 보고서 부록 A.3.3의 Shiesh. ODE ∂v/∂τ = tanh(b·v)의 해로 만든, invertible하고 실수 전체를 덮는 activation이다. Inverse와 log 미분이 닫힌 형태여서 exact log-likelihood 계산에 그대로 들어간다.
 
 파일: `ventflow/models/profiti.py`
 
 ```python
 def _shiesh_core(x: torch.Tensor, c: float) -> torch.Tensor:
-    """Normalizing Flow를 사용하는 ProFiTi의 특성상 activation function은 다음 조건을 만족해야 한다.
+    """[상목] Normalizing Flow를 사용하는 ProFiTi의 특성상 activation function은 다음 조건을 만족해야 한다.
       - diffeomorphism (역함수를 사용하므로)
       - f'(x) <> 0 (그래야 log|det ∂z/∂y|가 정의됨)
       - 정의역과 치역이 모두 실수 전체 범위
@@ -166,7 +167,11 @@ def _shiesh_log_derivative(x: torch.Tensor, c: float) -> torch.Tensor:
 
 ```python
 class Shiesh(nn.Module):
-    """Shiesh 함수를 이용한 forward와 inverse를 구현한 클래스"""
+    """
+    Shiesh 함수를 이용한 forward와 inverse를 구현한 클래스
+    [상목] 이 층의 존재의의:
+      다른 두 층은 선형변환으로 비선형 표현력이 부족하다. Shiesh는 원소별 비선형 변환으로 분포를 휘게 한다.
+    """
     def __init__(self, b: float = 1.0):
         super().__init__()
         self.b = b
@@ -175,9 +180,9 @@ class Shiesh(nn.Module):
         """ data  --> latent (학습)"""
         b = self.b
         v = _shiesh_core(b * u, b) / b
-        # logdet은 NF에서 change of variables 공식으로 log|det ∂z/∂y|에 들어간다. Shiesh는 원소별로 계산하므로 logdet = Σ log g'(u_k; b)이다.
+        # [저자] logdet은 NF에서 change of variables 공식으로 log|det ∂z/∂y|에 들어간다. Shiesh는 원소별로 계산하므로 logdet = Σ log g'(u_k; b)이다.
         logdet = _masked(_shiesh_log_derivative(b * u, b), mask).sum(-1)
-        return torch.where(mask, v, u), logdet
+        return torch.where(mask, v, u), logdet # [상목] log determinant도 리턴한다.
 
     def inverse(self, v, h, mask):
         """ latent --> data (생성)"""
@@ -188,23 +193,22 @@ class Shiesh(nn.Module):
 
 ## C.4 Conditional triangular flow(profiti-block을 쌓은 f⁻¹)
 
-【주 4】 ProFITi 논문 식 15. EL → SITA → Shiesh block을 쌓고 끝에 EL을 하나 더 둔다. forward는 데이터 y를 base noise z로 보내며 z와 log-determinant를 돌려주고, inverse는 z에서 y를 만드는 생성 방향이다.
+【주 4】 보고서 부록 A.3.3의 profiti-block. EL → SITA → Shiesh block을 쌓고 끝에 EL을 하나 더 둔다. forward는 데이터 y를 base noise z로 보내며 z와 log-determinant를 돌려주고, inverse는 z에서 y를 만드는 생성 방향이다.
 
 파일: `ventflow/models/profiti.py`
 
 ```python
 class ConditionalTriangularFlow(nn.Module):
-    """profiti-block = [1] ConditionalAffine → [2] SITA → [3] Shiesh를 n_flow_blocks개 쌓고, 마지막에
-    ConditionalAffine을 하나 더 둔 conditional triangular flow.
-    forward는 각 층의 log|det|를 더해 change-of-variables 공식(논문 식 3)에 쓸 전체 log|det ∂z/∂y|를 만든다.
-    inverse는 층을 거꾸로 따라가며 각 층의 inverse를 적용한다.
+    """[상목] profiti-block은 [1] ConditionalAffine → [2] SITA → [3] Shiesh를 n_flow_blocks개 쌓고, 마지막에 ConditionalAffine을 하나 더 둔 conditional triangular flow이다.
+    - forward는 각 층의 log|det|를 더해 change-of-variables 공식(논문 식 3)에 쓸 전체 log|det ∂z/∂y|를 만든다.
+    - inverse는 층을 거꾸로 따라가며 각 층의 inverse를 적용한다.
     논문 식 15의 블록은 Shiesh(EL(SITA(y)))로 SITA가 먼저지만, 이 구현은 affine을 SITA 앞에 둔다. 블록을 쌓으면
     affine → SITA → Shiesh → affine → … 로 세 층이 번갈아 놓이는 점은 같다."""
     def __init__(self, cfg: ProFITiConfig):
         super().__init__()
         layers: list[nn.Module] = []
         for _ in range(cfg.n_flow_blocks):
-            # 3개 층을 하나의 블록으로 쌓는다. affine → SITA → Shiesh 순서로 쌓는다.
+            # [저자] 3개 층을 하나의 블록으로 쌓는다. affine → SITA → Shiesh 순서로 쌓는다.
             # 논문 식 15의 블록은 Shiesh(EL(SITA(y)))로 SITA가 먼저지만, 이 구현은 affine을 SITA 앞에 둔다. 블록을 쌓으면
             # affine → SITA → Shiesh → affine → … 로 세 층이 번갈아 놓이는 점은 같다.
             layers += [
@@ -216,7 +220,7 @@ class ConditionalTriangularFlow(nn.Module):
         self.layers = nn.ModuleList(layers)
 
     def forward(self, y, h, mask):
-        """데이터 → 잠재. (z, log|det ∂z/∂y|)를 돌려준다."""
+        """[상목] 데이터 → 잠재 (z, log|det ∂z/∂y|)를 돌려준다."""
         logdet = torch.zeros(y.shape[0], device=y.device, dtype=y.dtype)
         y = _masked(y, mask)
         for layer in self.layers:
@@ -225,7 +229,7 @@ class ConditionalTriangularFlow(nn.Module):
         return y, logdet
 
     def inverse(self, z, h, mask):
-        """잠재 → 데이터."""
+        """[상목] 잠재 → 데이터"""
         z = _masked(z, mask)
         for layer in reversed(self.layers):
             z = layer.inverse(z, h, mask)
@@ -234,7 +238,7 @@ class ConditionalTriangularFlow(nn.Module):
 
 ## C.5 Log-likelihood의 분해와 NF의 exact density
 
-【주 5】 보고서 2장과 부록 A.2의 분해 log p(Y|H,a) = log p(S|H,a) + log p(T|S,H,a) + log p(Y_cont|S,T,H,a)를 구현한다. 세 성분(state 경로, treatment 경로, 연속 임상 변수)의 log-likelihood를 따로 계산하므로 epoch도 성분별로 고른다. 연속 임상 변수 생성기가 FM이면 그 성분의 log-likelihood 자리에 CFM loss의 −½배를 넣는다. _flow_log_density는 ProFITi 논문 식 3의 change-of-variables 공식이다.
+【주 5】 보고서 2장과 부록 A.2의 분해 log p(Y|H,a) = log p(S|H,a) + log p(T|S,H,a) + log p(Y_cont|S,T,H,a)를 구현한다. 세 성분(state 경로, treatment 경로, 연속 임상 변수)의 log-likelihood를 따로 계산하므로 epoch도 성분별로 고른다. 연속 임상 변수 생성기가 FM이면 그 성분의 log-likelihood 자리에 CFM loss의 −½배를 넣는다. _flow_log_density는 보고서 부록 A.3.2 식 3의 change-of-variables 공식이다.
 
 파일: `ventflow/models/profiti.py`
 
@@ -800,7 +804,7 @@ def gp_covariance(time: torch.Tensor, var: torch.Tensor, mask: torch.Tensor, rho
 
 ```python
 def coregionalization_mix(R: torch.Tensor) -> torch.Tensor:
-    """변수 간 상관 행렬 R(대각 1, 대칭 양의 준정부호) → 대칭 제곱근 M = R^½. M Mᵀ = R이라 M의 행 노름은 1이다."""
+    """변수 간 상관 행렬 R(대각 1, 대칭 양의 준정부호) → 대칭 제곱근 M = R^½. M Mᵀ = R이라 M의 행 norm은 1이다."""
     lam, U = torch.linalg.eigh(R.double())
     return (U @ torch.diag(lam.clamp_min(0).sqrt()) @ U.T).to(R.dtype)
 ```
