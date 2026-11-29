@@ -125,6 +125,22 @@ def test_guidance_shifts_samples_and_reports_diagnostics():
         assert d0[b]["discard_frac"] == 1 and d0[b]["failed"] and np.isnan(out0[b]).all()
 
 
+def test_base_ext_weight_shifts_classifier_odds():
+    # 발관을 w배 가중해 학습한 기반이면 분류기의 발관 odds를 w배 해야 한다(logit은 유지의 log odds)
+    ex = [ensure_queries(e, _sampler(_fs()).pairs)[0] for e in make_examples(2, seed=5)]
+    s1 = _sampler(_fs(ss_center=4.0, ss_scale=1e-3), n_proposals=50, n_out=20, chunk=50)
+    _, d1 = s1.sample(ex, [1, 1], seed=0)
+    s10 = _sampler(_fs(ss_center=4.0, ss_scale=1e-3), n_proposals=50, n_out=20, chunk=50)
+    s10.logit_shift = -float(np.log(10.0))
+    _, d10 = s10.sample(ex, [1, 1], seed=0)
+    for a, b in zip(d1, d10):
+        assert b["p_extubation_given_H"] > a["p_extubation_given_H"]
+    s = GuidedSampler(s1.base, s1.clf, s1.fs, GVARS, torch.device("cpu"), base_ext_weight=10.0)
+    assert s.logit_shift == pytest.approx(-np.log(10.0))
+    with pytest.raises(ValueError):
+        GuidedSampler(s1.base, s1.clf, s1.fs, GVARS, torch.device("cpu"), base_ext_weight=0.0)
+
+
 def test_guidance_rejects_strategy_conditioned_base():
     seed_everything(0)
     base = ProFITi(small_config(n_strategies=2))

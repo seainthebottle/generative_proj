@@ -470,7 +470,8 @@ def main(argv=None) -> int:
         model, extra = load_checkpoint(PROJECT_ROOT / "outputs" / payload["base_run"] / "model.pt", device)
         fs = FeatureSpace.from_dict(extra["feature_space"])
         gcfg = GuidanceConfig(n_proposals=args.proposals, n_out=args.samples, w=args.w, max_history=args.max_history)
-        sampler = GuidedSampler(model, clf, fs, payload["variables"], device, gcfg)
+        sampler = GuidedSampler(model, clf, fs, payload["variables"], device, gcfg,
+                                base_ext_weight=float(extra.get("ext_weight", 1.0)))
         print(f"guidance: 기반 {payload['base_run']}, 분류기 {args.classifier}, M={args.proposals}, w={args.w}")
     else:
         run = PROJECT_ROOT / "outputs" / args.run

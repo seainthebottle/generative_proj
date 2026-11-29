@@ -131,7 +131,9 @@ def main(argv=None) -> int:
     ap.add_argument("--limit-patients", type=int, default=None)
     ap.add_argument("--seed", type=int, default=7)
     ap.add_argument("--ext-weight", type=float, default=1.0,
-                    help="발관 사례 손실 가중치(전략 조건 모델 전용). p(Y|H)에 쓰면 관찰 분포가 바뀌어 guidance 전제가 깨진다")
+                    help="발관 사례 손실 가중치. 결정은 첫 시각 상태로 정해지므로 가중은 p(a|H)만 바꾸고 결정별 경과 "
+                         "p(Y|H,a)는 그대로 둔다. p(Y|H)에 쓰면 상태 제약 조건화는 그대로, 분류기 guidance는 기반의 "
+                         "ext_weight로 분류기 odds를 보정한다(guidance/sampler.py)")
     ap.add_argument("--discrete-states", action="store_true",
                     help="support_state·death를 흐름 대신 시간별 6상태 범주 사슬로 낸다(models/states.py)")
     ap.add_argument("--query-self-attn", action="store_true",
@@ -186,8 +188,6 @@ def main(argv=None) -> int:
         args.treat_inputs = True
         if not args.discrete_states:
             ap.error("--treat-chain에는 --discrete-states가 필요하다.")
-    if args.ext_weight != 1.0 and not args.strategy:
-        ap.error("--ext-weight는 --strategy(전략 조건 모델)에서만 쓴다. p(Y|H)는 관찰 분포를 그대로 학습해야 한다(5.2).")
     if args.ext_weight <= 0:
         ap.error("--ext-weight는 0보다 커야 한다.")
     if (args.abrupt_vars or args.abrupt_weight != 1.0 or args.abrupt_pre) and not args.abrupt:
@@ -330,6 +330,7 @@ def main(argv=None) -> int:
                       "cross": bool(cfg_model.fm_noise_cross)}
                      if args.fm_noise == "gp" else None),
         "cfg_drop": args.cfg_drop,
+        "ext_weight": args.ext_weight,
         "cases": {sp: int((cases.split == sp).sum()) for sp in ("train", "val", "test")},
         "val_sample": {"cases": len(val_examples), "extubation": int((cases.action.to_numpy()[val_pos] == 0).sum())},
         "train_epoch_ratio": ratios,
