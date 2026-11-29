@@ -99,7 +99,7 @@ def test_fm_mix_trains_and_samples():
     train = _shift(_examples(128, seed=1, with_state_queries=False))
     val = _shift(_examples(32, seed=2, with_state_queries=False))
     m = ProFITi(_cfg(fm_arch="mix", query_self_attn=False))
-    assert isinstance(m.flow, MixVelocityField)
+    assert isinstance(m.flow.field, MixVelocityField)
     hist = fit(m, train, val, TrainConfig(epochs=2, batch_size=32, lr=3e-3, patience=10, max_queries=32),
                select_device("cpu"), log=lambda s: None)
     assert np.isfinite(hist["best_val_nll_flow"])
@@ -128,13 +128,13 @@ def test_fm_prior_locf_mean_and_decode():
     exs[0] = replace(exs[0], anchor=np.concatenate([exs[0].anchor[:, :2], np.zeros_like(exs[0].anchor[:, 2:])], -1))
     b = collate_examples(exs)
     c = m.condition(b)
-    mu = m._fm_prior_mean(b.anchor, c["var"])
+    mu = m.flow.prior_mean(b.anchor, c["var"])
     want = b.anchor[torch.arange(3)[:, None], c["var"], 0] * b.anchor[torch.arange(3)[:, None], c["var"], 2]
     assert torch.allclose(mu, want) and (mu[0] == 0).all()  # 사례 0은 관측 없음
     fmask = m.flow_mask(c["var"], c["mask"])
     z = torch.randn(mu.shape)
     with torch.no_grad():
-        y = m._decode(z, c["h"], fmask, None, mu)
+        y = m.flow.decode(z, c["h"], fmask, time=c["time"], var=c["var"], anchor=b.anchor)
     assert torch.allclose(y[fmask], (z + mu)[fmask], atol=1e-6)
 
 
@@ -143,7 +143,7 @@ def test_fm_prior_validation():
         ProFITi(_state_cfg(fm_prior="locf"))  # NF에는 쓰지 않는다
     with pytest.raises(ValueError):
         ProFITi(_cfg(fm_prior="bogus"))
-    assert ProFITi(_cfg())._fm_prior_mean(torch.zeros(1, 4, 3), torch.zeros(1, 2, dtype=torch.long)) is None
+    assert ProFITi(_cfg()).flow.prior_mean(torch.zeros(1, 4, 3), torch.zeros(1, 2, dtype=torch.long)) is None
 
 
 def test_config_validation_and_legacy_default():
@@ -252,7 +252,7 @@ def test_legacy_local_mix_keys_are_ignored():
     """지운 local mixing의 설정 키(strategy_v12–v15 체크포인트, 값은 기본값 "all")가 있어도 읽힌다."""
     d = _cfg(fm_arch="mix").to_dict()
     d.update(fm_mix_norm="all", fm_mix_window=3.0, fm_mix_cross=1.0)
-    assert isinstance(ProFITi(ProFITiConfig.from_dict(d)).flow, MixVelocityField)
+    assert isinstance(ProFITi(ProFITiConfig.from_dict(d)).flow.field, MixVelocityField)
 
 
 # ----- 상관 base noise(fm_noise = "gp") -----
@@ -324,7 +324,7 @@ def test_gp_noise_validation():
         n = _cfg().n_out_vars
         ProFITi(_cfg(fm_arch="mix", fm_noise="gp", fm_noise_rho=(0.1,) * n, fm_noise_ell=(1.0,) * n,
                      fm_noise_nugget=(1.0,) * n))  # η < 1
-    assert ProFITi(_gp_cfg()).fm_nug.abs().sum() == 0  # nugget이 비어 있으면 η = 0
+    assert ProFITi(_gp_cfg()).flow.nugget.abs().sum() == 0  # nugget이 비어 있으면 η = 0
     with pytest.raises(ValueError):
         ProFITi(_state_cfg(fm_noise="gp"))  # NF에는 쓰지 않는다
     d = _cfg().to_dict()
@@ -343,11 +343,11 @@ def test_gp_noise_used_in_decode():
     mask = torch.ones(N, Q, dtype=torch.bool)
     z = torch.randn(N, Q)
     with torch.no_grad():
-        y = m._decode(z, torch.zeros(N, Q, m.cfg.d_model), mask, None, None, time, var)
+        y = m.flow.decode(z, torch.zeros(N, Q, m.cfg.d_model), mask, time=time, var=var)
     c = torch.corrcoef(y.T)
     assert abs(c[0, 1] - (0.5 + 0.5 * math.exp(-1 / 3))) < 0.05 and abs(c[0, 2]) < 0.05
     with pytest.raises(ValueError):
-        m._decode(z, torch.zeros(N, Q, m.cfg.d_model), mask)  # gp에는 time·var가 필요하다
+        m.flow.decode(z, torch.zeros(N, Q, m.cfg.d_model), mask)  # gp에는 time·var가 필요하다
 
 
 def test_fm_gp_trains_samples_and_residuals():
@@ -406,11 +406,11 @@ def test_gp_cross_config_validation_and_use():
     time = torch.tensor([[1.0, 1.0]]).expand(N, 2)
     var = torch.tensor([[0, 1]]).expand(N, 2)
     with torch.no_grad():
-        y = m._decode(torch.randn(N, 2), torch.zeros(N, 2, m.cfg.d_model), torch.ones(N, 2, dtype=torch.bool),
-                      None, None, time, var)
+        y = m.flow.decode(torch.randn(N, 2), torch.zeros(N, 2, m.cfg.d_model), torch.ones(N, 2, dtype=torch.bool),
+                          time=time, var=var)
     assert abs(torch.corrcoef(y.T)[0, 1] - (-0.5)) < 0.05  # 속도 0이면 생성값 = noise: 같은 시각 상관 = R
     bad = R.clone()
     bad[0, 1] = bad[1, 0] = 1.5
     with pytest.raises(ValueError):
         ProFITi(_cfg(**base, fm_noise_cross=tuple(bad.flatten().tolist())))
-    assert ProFITi(_cfg(**base)).fm_mix is None  # 기본: 변수 간 상관 없음
+    assert ProFITi(_cfg(**base)).flow.mix is None  # 기본: 변수 간 상관 없음

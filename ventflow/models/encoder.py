@@ -78,7 +78,7 @@ class ProFITiConfig:
     # velocity 네트워크 구조(models/fm.py). "attn": 질의 self-attention(측정 패턴을 볼 수 있음) |
     # "mix": pointwise 중심 + 잔차 선형 mixing(측정 패턴이 중심을 옮기지 못하게). 키가 없는 예전 체크포인트는 "attn".
     fm_arch: str = "attn"
-    # FM base noise의 중심(models/profiti.py _fm_prior_mean). "none": N(0, I) | "locf": 질의 변수의 마지막 관측값
+    # FM base noise의 중심(models/fm.py FMGenerator.prior_mean). "none": N(0, I) | "locf": 질의 변수의 마지막 관측값
     # (anchor, 관측이 없으면 0)을 중심으로 한 N(μ, I). FM은 y − μ를 학습하고 생성 뒤 μ를 더한다. 키가 없으면 "none".
     fm_prior: str = "none"
     # FM base noise의 공분산(models/fm.py). "iid": 단위 행렬 | "gp": 같은 변수의 서로 다른 질의끼리
