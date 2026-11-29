@@ -521,7 +521,7 @@ Validation split의 extubation 사례가 302건으로 적고, 각 실험 비교�
 
 ## 부록 C. 핵심 코드 (각주 포함)
 
-전체 코드는 https://github.com/seainthebottle/generative_proj (branch fm-mix-velocity)에 있다. 이 부록은 그중 핵심 코드를 별도 문서(appendix_code.md)로 첨부한다. 핵심 소스를 그대로 옮기고 묶음마다 본문과 연결되는 각주를 달았다. 수록 항목은 C.1 element-wise conditional affine, C.2 SITA와 row diagonal dominance, C.3 Shiesh, C.4 conditional triangular flow, C.5 log-likelihood의 분해와 flow density(식 3), C.6 generative order(state → treatment → 임상 변수, 부록 B.4), C.7 첫 state 제약, C.8 treatment 지정, C.9 conditional Flow Matching과 classifier-free guidance, C.10 classifier guidance, C.11 state-constrained conditioning, C.12 grid 생성과 실제 ABG 시각 판정, C.13 treatment를 지정한 생성, C.14 FM의 query별 중심과 잔차 mixing, C.15 GP base noise(변수 간 상관 포함), C.16 GP base noise 모수의 맞춤이다.
+전체 코드는 https://github.com/seainthebottle/generative_proj 에 있다. 이 부록은 그중 핵심 코드를 별도 문서(appendix_code.md)로 첨부한다. 핵심 소스를 그대로 옮기고 묶음마다 본문과 연결되는 각주를 달았다. 수록 항목은 C.1 element-wise conditional affine, C.2 SITA와 row diagonal dominance, C.3 Shiesh, C.4 conditional triangular flow, C.5 log-likelihood의 분해와 flow density(식 3), C.6 generative order(state → treatment → 임상 변수, 부록 B.4), C.7 첫 state 제약, C.8 treatment 지정, C.9 conditional Flow Matching과 classifier-free guidance, C.10 classifier guidance, C.11 state-constrained conditioning, C.12 grid 생성과 실제 ABG 시각 판정, C.13 treatment를 지정한 생성, C.14 FM의 query별 중심과 잔차 mixing, C.15 GP base noise(변수 간 상관 포함), C.16 GP base noise 모수의 맞춤이다.
 
 ## 부록 D. 참고문헌
 
