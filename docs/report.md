@@ -11,7 +11,7 @@
   validation(extubation 302건, 유지 4,301건, 사례당 표본 100개), 목표 1의 LOCF 비교는 test split 결과(2026-11-29).
 -->
 
-# VentFlow: 불규칙·희소한 ICU 자료에서 Flow Matching으로 extubation 후 경과와 급변을 생성하기 — g-computation 적용과 한계
+# VentFlow: 불규칙·희소한 ICU 자료에서 Flow Matching으로 중환자 인공호흡기 발관 후 예측 경과 생성
 
 ## 1. 서론
 
@@ -42,21 +42,23 @@ Intensive care unit(ICU)에서 invasive mechanical ventilation을 언제 끝낼�
 | 목표 | 판정 | 핵심 수치 | 해석 |
 |---|---|---|---|
 | 1. 연속 임상 변수의 생성 정확도 | 성립 | Test CRPS가 LOCF의 0.67배, 확률적 LOCF의 0.85배(예외는 FiO₂ 12–24시간, 1.02배로 차이 없음). NF의 0.95배(12–24시간 0.92배) | Query별 중심이 측정 패턴에 의한 치우침을 막아 분포의 중심이 실제에 가까움(12–24시간 PaCO₂ bias −0.28 mmHg, NF −1.36 mmHg) |
-| 2. Extubation 뒤 급변의 재현 | 대부분 성립 | 급변 경로 비율 11.0%(NF 12.6%, 실제 12.3%), 같은 시각 pH–PaCO₂ 상관 −0.33(실제 −0.39). 급변 판별 AUROC는 extubation 0.74(NF 0.77), 유지 0.79(NF 0.77) | 급변의 상당 부분은 이력으로 예측되지 않음. SpO₂ 경로가 거칠어 SpO₂ 저산소를 과대 생성 |
+| 2. Extubation 뒤 급변의 재현 | 대부분 성립 | 급변 경로 비율 11.0%(NF 12.6%, 실제 12.3%), 같은 시각 pH–PaCO₂ 상관 −0.33(실제 −0.39). 급변 판별 AUROC는 extubation 0.74(NF 0.77), 유지 0.79(NF 0.77) | 급변의 상당 부분은 이력으로 예측되지 않음. 생성한 SpO₂의 1시간 변화량이 실제보다 커서(SD 1.11배) SpO₂ 저산소를 과대 생성 |
 | 3. 희소한 결정의 conditioning | 성립 | Extubation 직후 1시간 state skill(방법 비교용 짧은 학습): direct conditioning 0.16, extubation 가중 학습 뒤 state-constrained 0.07·classifier guidance 0.05 | 결정 없이 학습한 모델은 드문 extubation 경과를 덜 배움. 가중 학습으로 대부분 회복되나 direct conditioning이 가장 정확 |
 | 4. g-computation | 실패 | 유지 사례의 72%에서 이력으로 추정한 extubation 확률 < 0.05. Vasopressor 중단 시 12–24시간 MAP +1.5 mmHg, lactate −0.08 mmol/L | 비슷한 이력의 extubation 사례가 드묾(positivity 위반). Treatment를 임상 변수보다 먼저 생성해, "vasopressor 중단"이 "이미 안정된 환자"라는 단서로 작동 |
 
 목표 1에서 FM은 test split에서 LOCF보다 CRPS가 33%, 확률적 LOCF보다 15% 낮았다(95% CI 0.665–0.679, 0.845–0.861). 12개 변수 모두 LOCF보다 나았고, 확률적 LOCF보다는 FiO₂의 12–24시간(1.02배)을 뺀 모든 변수·시간 구간에서 나았다. 같은 encoder를 쓰는 NF와 비교하면 CRPS가 5% 낮았고, 예측 시점이 멀수록 격차가 커졌다(0–1시간 0.98배, 12–24시간 0.92배). 특히 SpO₂·lactate·pH·FiO₂의 12–24시간 CRPS가 NF의 0.80–0.87배였고, 생성 분포의 중심도 실제에 가까웠다(12–24시간 PaCO₂ bias −0.28 mmHg, NF −1.36 mmHg).
 
-목표 2에서 FM은 extubation 뒤 급변 경로를 실제와 비슷한 빈도로 생성했고(11.0%, 실제 12.3%), 1시간 lag 상관(HR 0.88, 실제 0.88)과 같은 시각 pH–PaCO₂ 상관(−0.33, 실제 −0.39)도 실제에 가까웠다. Respiratory failure(12.0%, 실제 10.8%)와 tachypnea(4.2%, 실제 4.1%)도 실제 빈도에 가깝게 생성했다. 급변 환자를 가르는 AUROC는 extubation에서 NF보다 0.03 낮았고(302건에서 표준오차보다 작은 차이) 유지 사례에서는 0.02 높았다. 두 모델 모두 이력만으로 급변의 크기를 예측하는 상한(rank correlation 0.40–0.45) 근처에 있어, 누가 급변할지는 이력만으로 부분적으로만 예측되었다. 다만 FM은 SpO₂ 경로가 실제보다 거칠어 SpO₂ 저산소를 실제의 2.7배로 생성했다. 결국 **FM은 NF보다 정확하면서 급변을 대등하게 재현했다.**
+목표 2에서 FM은 extubation 뒤 급변 경로를 실제와 비슷한 빈도로 생성했고(11.0%, 실제 12.3%), 1시간 lag 상관(HR 0.88, 실제 0.88)과 같은 시각 pH–PaCO₂ 상관(−0.33, 실제 −0.39)도 실제에 가까웠다. Respiratory failure(12.0%, 실제 10.8%)와 tachypnea(4.2%, 실제 4.1%)도 실제 빈도에 가깝게 생성했다. 급변 환자를 가르는 AUROC는 extubation에서 NF보다 0.03 낮았고(302건에서 표준오차보다 작은 차이) 유지 사례에서는 0.02 높았다. 두 모델 모두 이력만으로 급변의 크기를 예측하는 상한(rank correlation 0.40–0.45) 근처에 있어, 누가 급변할지는 이력만으로 부분적으로만 예측되었다. 다만 FM이 생성한 SpO₂는 1시간 변화량의 SD가 실제의 1.11배로 커서, SpO₂ 저산소를 실제의 2.7배로 생성했다. 결국 **FM은 NF보다 정확하면서 급변을 대등하게 재현했다.**
 
-목표 3에서는 extubation이 decision point의 0.24%에 불과하다는 점이 걸림돌이었다. 결정 없이 학습한 모델은 extubation 환자의 경과도 유지 쪽으로 생성했고, 생성 뒤에 결정을 거는 두 방법은 첫 시각의 state만 바로잡을 뿐 관측 비율 baseline에도 못 미쳤다(extubation 0–1시간 state skill −0.21, −0.24). Classifier guidance가 보인 개선도 대부분 첫 시각 state가 결정과 맞지 않는 표본을 버린 효과여서, 그 filtering만 정확히 수행한 state-constrained conditioning보다도 낮았다. 결정은 첫 시각 state로 정해지므로, 결정 없이 학습할 때 extubation 사례에 가중을 주어도 결정별 경과는 바뀌지 않는다. 이렇게 학습하자 두 방법 모두 baseline을 넘었고(0.07, 0.05), 12–24시간에서는 state-constrained conditioning이 direct conditioning과 같아졌다(0.072, 0.073). **사후 conditioning의 실패는 방법이 아니라 드문 extubation 경과를 덜 배운 탓이었고, 가장 정확한 방법은 direct conditioning이었다.** 최종 모델(direct conditioning)의 reintubation 비율은 9.1%로 실제(10.6%)에 가까웠다.
+목표 3에서는 extubation이 decision point의 0.24%에 불과하다는 점이 걸림돌이었다. 결정 없이 학습한 모델은 extubation 환자의 경과도 유지 쪽으로 생성했고, 생성 뒤에 결정을 거는 두 방법은 첫 시각의 state만 바로잡을 뿐 관측 비율 baseline에도 못 미쳤다(extubation 0–1시간 state skill −0.21, −0.24). Classifier guidance가 보인 개선도 대부분 첫 시각 state가 결정과 맞지 않는 표본을 버린 효과여서, 그 filtering만 정확히 수행한 state-constrained conditioning보다도 낮았다. 결정은 첫 시각 state로 정해지므로, 발관 여부 결정 없이 학습할 때 extubation 사례에 가중을 주어도 결정별 경과는 바뀌지 않는다. 이렇게 학습하자 두 방법 모두 baseline을 넘었고(0.07, 0.05), 12–24시간에서는 state-constrained conditioning이 direct conditioning과 같아졌다(0.072, 0.073). **사후 conditioning의 실패는 방법이 아니라 드문 extubation 경과를 덜 배운 탓이었고, 가장 정확한 방법은 direct conditioning이었다.** 최종 모델(direct conditioning)의 reintubation 비율은 9.1%로 실제(10.6%)에 가까웠다.
 
 목표 4는 결정과 treatment 양쪽에서 실패했다. 먼저 유지 사례 대부분은 extubation이 사실상 일어나지 않는 이력을 가지고 있어서, 이들에게 extubation을 대입한 시나리오는 자료에 근거가 없는 extrapolation이 되었다. 다음으로 treatment를 바꾸어 생성하자, sedative 중단은 RASS +0.24, HR +3.4처럼 임상적으로 그럴듯한 방향을 보였지만 vasopressor 중단에서는 MAP가 오히려 1.5 mmHg 오르고 lactate가 내려갔다. 모델이 treatment를 먼저 정한 뒤 같은 시각의 임상 변수를 생성하기 때문에, 예컨대 "vasopressor 중단"은 약을 끊는 행위가 아니라 "이미 안정된 환자"라는 증거로 작동한다. 결국 **treatment를 지정해 생성한 경과는 causal intervention이 아니라 관찰된 treatment에 대한 단순 conditioning이었다.**
 
 ## 4. 결론과 한계
 
-최종 모델은 ProFITi의 조건 encoder 위에, 이 연구에서 새로 만든 FM 생성기(query별 중심, 잔차 mixing, 변수 간 상관을 담은 GP base noise)를 두고, direct conditioning과 시간별 state·treatment model을 결합한 구성이다. 이 연구에는 한계도 있다. Extubation 사례가 적고(validation 302건), 모든 비교를 학습 seed 하나로만 수행했으며, LOCF와 NF 외의 생성 모델과는 비교하지 않았다(부록 B.5). FM의 생성 경로는 MAP·SpO₂에서 실제보다 거칠어(1시간 변화량 SD가 실제의 1.21배·1.11배) SpO₂ 저산소를 과대 생성했다. 또한 treatment의 intervention 효과를 추정하려면 상태와 treatment를 시각마다 번갈아 생성하는 sequential 구조가 필요하다.
+이 실험은 ProFITi의 조건 encoder 위에 새로 만든 FM 생성기를 두고, 시간별 state·treatment model과 direct conditioning을 결합해 extubation 뒤 24시간 경과를 생성했다. FM은 불규칙·희소한 자료에서 연속 임상 변수를 LOCF·확률적 LOCF와 NF보다 정확하게 생성했고(test CRPS 0.67배·0.85배, NF 대비 0.95배), extubation 뒤 급변 경로를 실제와 비슷한 빈도로 생성하며 급변 환자를 NF와 대등하게 가려냈다. 드문 결정은 학습 단계부터 조건으로 넣는 direct conditioning이 가장 정확했고, 생성 뒤에 결정을 거는 방법은 드문 extubation 사례에 가중을 주어 학습해야 baseline을 넘었다. 그러나 생성한 시나리오를 counterfactual로 해석할 근거는 얻지 못했다. 유지 사례 대부분은 비슷한 이력의 extubation 사례가 없었고, treatment를 지정한 생성은 관찰된 연관성을 재현할 뿐이었다. 따라서 이 모델은 실제로 내려진 결정 아래의 경과와 급변 가능성을 예측하는 데에는 쓸 수 있지만, 두 결정의 효과를 비교하는 도구로 쓰기는 아직 이르다.
+
+이 실험에는 한계도 있다. Extubation 사례가 적고(validation 302건), 모든 비교를 학습 seed 하나로만 수행했으며, LOCF와 NF 외의 생성 모델과는 비교하지 않았다(부록 B.5). FM이 생성한 MAP·SpO₂는 1시간 변화량의 SD가 실제의 1.21배·1.11배로 커서 SpO₂ 저산소를 과대 생성했다. 또한 treatment의 intervention 효과를 추정하려면 상태와 treatment를 시각마다 번갈아 생성하는 sequential 구조가 필요하다.
 
 ---
 
@@ -122,7 +124,7 @@ Triangular 행렬의 determinant는 대각 원소의 곱이므로 $O(K)$에, inv
 
 부록 A.3의 ProFITi 수정 중 하나는 이 행렬에 $\sum_{j<k} |A^{\text{tri}}_{kj}| < 0.9\,A^{\text{tri}}_{kk}$라는 row diagonal dominance 제약을 더한 것이다. 이 제약이 없을 때, 학습 때보다 긴 query 목록(1시간 grid의 $K = 336$)으로 생성하면 inverse가 수치적으로 발산했다.
 
-**Shiesh(식 12).** Shiesh는 분포를 비선형으로 휘게 하는 activation이다. Normalizing flow에 쓰는 activation은 invertible하고, 실수 전체를 덮으며, gradient가 0이 되는 곳이 없어야 한다. Shiesh는 이 조건을 모두 만족하며, inverse와 미분도 닫힌 형태로 주어진다. 이 연구는 논문 실험과 같이 $b = 1$로 고정했다.
+**Shiesh(식 12).** Shiesh는 분포를 비선형으로 휘게 하는 activation이다. Normalizing flow에 쓰는 activation은 invertible하고, 실수 전체를 덮으며, gradient가 0이 되는 곳이 없어야 한다. Shiesh는 이 조건을 모두 만족하며, inverse와 미분도 닫힌 형태로 주어진다. 이 실험은 논문 실험과 같이 $b = 1$로 고정했다.
 
 $$
 \text{Shiesh}(u; b) := \frac{1}{b}\sinh^{-1}\big(e^{b}\sinh(b\,u)\big)
@@ -187,7 +189,7 @@ Base noise를 $z \sim \mathcal{N}(\mu(x), \Sigma)$로 두고 $\mu$를 각 query 
 
 #### A.4.3 Gaussian process base noise
 
-CFM의 학습 목적은 base 분포 $p_Z$가 표준 Gaussian이 아니어도 성립한다. 필요한 조건은 학습과 생성에서 같은 $p_Z$를 쓰고, $z$가 조건 $x$가 주어졌을 때 $y$와 독립이라는 것뿐이다. 그러면 $v_\theta$가 CFM loss를 최소화할 때 $z \sim p_Z(\cdot \mid x)$에서 출발한 흐름의 끝은 $p(y \mid x)$를 따른다. 이 연구는 같은 변수 $v$의 query끼리 공분산이
+CFM의 학습 목적은 base 분포 $p_Z$가 표준 Gaussian이 아니어도 성립한다. 필요한 조건은 학습과 생성에서 같은 $p_Z$를 쓰고, $z$가 조건 $x$가 주어졌을 때 $y$와 독립이라는 것뿐이다. 그러면 $v_\theta$가 CFM loss를 최소화할 때 $z \sim p_Z(\cdot \mid x)$에서 출발한 흐름의 끝은 $p(y \mid x)$를 따른다. 이 실험은 같은 변수 $v$의 query끼리 공분산이
 
 $$
 \mathrm{Cov}(z_k, z_j) = \rho_v + (1 - \rho_v)\exp\!\big(-\lvert t_k - t_j\rvert/\ell_v\big)
@@ -209,7 +211,7 @@ $$
 
 ### A.5 결정을 conditioning하는 네 가지 방법
 
-결정 $a$에 맞는 시나리오를 생성하려면 모델이 $p(Y \mid H, a)$에서 표본을 뽑아야 한다. 이 연구는 이를 위한 방법 네 가지를 비교했다.
+결정 $a$에 맞는 시나리오를 생성하려면 모델이 $p(Y \mid H, a)$에서 표본을 뽑아야 한다. 이 실험은 이를 위한 방법 네 가지를 비교했다.
 
 **Direct conditioning.** Direct conditioning은 학습 단계부터 결정 $a$를 모델의 입력에 넣어 $p(Y \mid H, a)$를 직접 학습한다. g-computation의 식별 가정(A.6.2)이 성립하면 이 분포가 곧 counterfactual 경과의 분포 $p(Y(a) \mid H)$이다.
 
@@ -249,7 +251,7 @@ VentFlow가 답하려는 질문은 두 가지다. 첫째, 같은 이력을 가�
 
 두 질문에 답하는 방식은 같다. VentFlow는 환자의 이력을 그대로 두고 결정이나 treatment만 바꾼 뒤, 모델이 생성한 경과를 비교한다. Wang et al. (2026)도 clinical world model을 이용한 counterfactual simulation을 이렇게 정의한다.
 
-결정 직전 48시간의 이력을 $H$, 실제로 내려진 결정을 $A \in \{0, 1\}$($0$은 extubation, $1$은 유지), 이후 24시간의 경과를 $Y$라 하자. 그리고 결정을 $A = a$로 정했다면 관찰되었을 경과를 $Y(a)$라 하자. 환자마다 $Y(0)$과 $Y(1)$이 모두 정의되지만, 실제로 관찰되는 경과는 내려진 결정의 경과 하나뿐이다. 이 연구는 내려지지 않은 결정의 경과를 counterfactual이라 부른다.
+결정 직전 48시간의 이력을 $H$, 실제로 내려진 결정을 $A \in \{0, 1\}$($0$은 extubation, $1$은 유지), 이후 24시간의 경과를 $Y$라 하자. 그리고 결정을 $A = a$로 정했다면 관찰되었을 경과를 $Y(a)$라 하자. 환자마다 $Y(0)$과 $Y(1)$이 모두 정의되지만, 실제로 관찰되는 경과는 내려진 결정의 경과 하나뿐이다. 이 실험은 내려지지 않은 결정의 경과를 counterfactual이라 부른다.
 
 여기서 $A = 1$은 결정 시점에 invasive ventilation을 유지한다는 뜻일 뿐, 이후 24시간 내내 유지한다는 뜻은 아니다. 24시간 동안 계속 유지하도록 정하는 것은 별개의 intervention이다.
 
@@ -261,7 +263,7 @@ VentFlow가 답하려는 질문은 두 가지다. 첫째, 같은 이력을 가�
 2. **Positivity.** $P\{H = h\} \neq 0$인 모든 $h$와 모든 $a$에 대해 $P\{A = a \mid H = h\} > 0$이다.
 3. **Conditional exchangeability(strong ignorability).** 모든 $a$에 대해 $Y(a) \perp A \mid H = h$이다.
 
-Consistency는 실제로 내려진 결정의 경과가 곧 관찰된 경과라는 뜻이다. 이 가정은 당연해 보이지만, 비교하는 intervention이 명확히 정의되어 있을 때만 성립한다. 같은 "extubation"이라도 임상적으로 중요한 시행 방식이 여럿이라면, 연구자는 그중 어느 것을 비교하는지 밝혀야 한다.
+Consistency는 실제로 내려진 결정의 경과가 곧 관찰된 경과라는 뜻이다. 이 가정은 당연해 보이지만, 비교하는 intervention이 명확히 정의되어 있을 때만 성립한다. 같은 "extubation"이라도 임상적으로 중요한 시행 방식이 여럿이라면, 분석자는 그중 어느 것을 비교하는지 밝혀야 한다.
 
 Positivity는 어떤 이력을 가진 환자에게든 두 결정이 모두 실제로 내려질 수 있어야 한다는 뜻이다. 특정 이력에서 extubation이 한 번도 일어나지 않는다면, 모델은 그 이력에서 extubation 뒤의 경과를 자료로부터 배울 수 없다.
 
@@ -281,7 +283,7 @@ $$
 
 #### A.6.4 VentFlow에서의 계산
 
-이 연구는 비교할 사건 $B$로 두 결정 모두에서 정의되는 사건을 고른다. 예를 들어 "24시간 시점에 생존해 있고 invasive ventilation을 받지 않는다"는 사건은 어느 결정 뒤에도 판정할 수 있다.
+이 실험은 비교할 사건 $B$로 두 결정 모두에서 정의되는 사건을 고른다. 예를 들어 "24시간 시점에 생존해 있고 invasive ventilation을 받지 않는다"는 사건은 어느 결정 뒤에도 판정할 수 있다.
 
 환자 집단 전체의 사건 확률을 비교할 때, VentFlow는 같은 이력 $h_1, \ldots, h_n$에 두 결정을 각각 대입하고 결정마다 $\frac{1}{n}\sum_i \widehat P\{Y\in B\mid H=h_i,A=a\}$를 계산한다. 두 시나리오가 같은 이력 분포를 공유하므로, 두 값의 차이는 이력의 차이가 아니라 결정의 차이에서 나온다. 이 방법을 standardization이라 한다.
 
@@ -414,7 +416,7 @@ FiO₂는 의료진이 정하는 설정값이어서 마지막 값이 그대로 �
 | Extubation SpO₂ 저산소(SpO₂ < 90, 2시간 연속) | 0.036 | 0.015 | 0.014 |
 | Extubation hypercapnic respiratory failure(pH < 7.35, PaCO₂ > 45 동시, 실제 ABG 시각에서 판정) | 0.032 | 0.030 | 0.042 |
 
-급변 경로 비율은 두 모델 모두 실제와 비슷했지만, extubation 급변 환자를 가르는 능력은 NF가 조금 높았다(AUROC 0.03, rank correlation 0.05 차이). Extubation이 302건뿐이라 두 차이 모두 표준오차보다 작다. 유지 사례에서는 FM의 AUROC가 0.02 높았다. 두 모델 모두 판별력은 이력만으로 급변을 예측하는 상한(rank correlation 0.40–0.45) 근처에 머물렀다. Test split에서도 FM의 extubation 급변 경로 비율은 0.109(실제 0.114), AUROC는 0.774였다. Event에서는 FM이 respiratory failure와 tachypnea를 실제에 가깝게 생성했지만, SpO₂ 저산소는 실제의 2.7배로 과대였다. SpO₂ 경로가 시간마다 실제보다 크게 흔들려 기준 근처의 경로가 기준을 넘나드는 일이 잦기 때문이다(B.2.1). 두 변수가 함께 기준을 넘는 hypercapnic respiratory failure는 두 모델 모두 실제보다 조금 낮았다. ABG 기준 respiratory failure를 1시간 grid에서 6시간마다 판정하면 FM의 예측 비율이 0.222로 실제의 2.1배가 되지만, 같은 표본을 실제 ABG 시각에서만 판정하면 0.120으로 줄어든다. 검사가 드물어 실제로는 포착되지 않는 구간까지 grid 위에서 촘촘히 판정하면 과대 예측처럼 보이는 셈이다.
+급변 경로 비율은 두 모델 모두 실제와 비슷했지만, extubation 급변 환자를 가르는 능력은 NF가 조금 높았다(AUROC 0.03, rank correlation 0.05 차이). Extubation이 302건뿐이라 두 차이 모두 표준오차보다 작다. 유지 사례에서는 FM의 AUROC가 0.02 높았다. 두 모델 모두 판별력은 이력만으로 급변을 예측하는 상한(rank correlation 0.40–0.45) 근처에 머물렀다. Test split에서도 FM의 extubation 급변 경로 비율은 0.109(실제 0.114), AUROC는 0.774였다. Event에서는 FM이 respiratory failure와 tachypnea를 실제에 가깝게 생성했지만, SpO₂ 저산소는 실제의 2.7배로 과대였다. 생성한 SpO₂의 1시간 변화량이 실제보다 커서(SD 1.11배, B.2.1) 기준 근처의 경로가 기준을 넘나드는 일이 잦기 때문이다. 두 변수가 함께 기준을 넘는 hypercapnic respiratory failure는 두 모델 모두 실제보다 조금 낮았다. ABG 기준 respiratory failure를 1시간 grid에서 6시간마다 판정하면 FM의 예측 비율이 0.222로 실제의 2.1배가 되지만, 같은 표본을 실제 ABG 시각에서만 판정하면 0.120으로 줄어든다. 검사가 드물어 실제로는 포착되지 않는 구간까지 grid 위에서 촘촘히 판정하면 과대 예측처럼 보이는 셈이다.
 
 #### B.2.1 시간·변수 간 결합 구조 (FM, extubation, 실제 짝과 같은 사례·시각)
 
@@ -427,7 +429,7 @@ FiO₂는 의료진이 정하는 설정값이어서 마지막 값이 그대로 �
 | Temperature, 연속 두 시간 | 0.913 / 0.889 | 0.85 | – |
 | pH–PaCO₂, 같은 시각 | −0.390 / −0.333 | – | 0.50 / 0.48 (두 기준 동시) |
 
-같은 변수의 시간 상관과 같은 시각 pH–PaCO₂ 상관은 실제에 가까웠다. 급변 점수의 주성분인 몇 시간에 걸친 평균 변화가 실제처럼 표본 사이에서 퍼지려면 이 시간 상관이 필요하다. 1시간 변화량의 SD는 HR·RR에서 실제와 같았지만 MAP·SpO₂에서는 실제보다 21%·11% 컸고, MAP은 lag 상관도 낮았다(0.56, 실제 0.67). 이 두 변수의 생성 경로가 시간마다 실제보다 크게 흔들리는 것으로, B.2의 SpO₂ 저산소 과대 생성은 여기서 온다.
+같은 변수의 시간 상관과 같은 시각 pH–PaCO₂ 상관은 실제에 가까웠다. 급변 점수의 주성분인 몇 시간에 걸친 평균 변화가 실제처럼 표본 사이에서 퍼지려면 이 시간 상관이 필요하다. 1시간 변화량의 SD는 HR·RR에서 실제와 같았지만 MAP·SpO₂에서는 실제보다 21%·11% 컸고, MAP은 lag 상관도 낮았다(0.56, 실제 0.67). B.2의 SpO₂ 저산소 과대 생성은 이 1시간 변화량의 차이에서 온다.
 
 ### B.3 목표 3: 희소한 extubation 결정의 conditioning
 
