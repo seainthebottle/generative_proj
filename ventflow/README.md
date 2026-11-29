@@ -126,4 +126,5 @@ outputs/<run>/ (체크포인트, 지표, 화면, 버전 관리 제외)
 |---|---|
 | [../tests/](../tests/) | 합성 입력으로 동작하는 테스트(`synthetic.py`가 가짜 자료를 만든다). 실제 환자 자료 없이 실행된다. |
 | [../scripts/build_code_appendix.py](../scripts/build_code_appendix.py) | 보고서 부록 C(핵심 코드와 각주)를 만드는 스크립트. |
+| [../scripts/compose_checkpoint.py](../scripts/compose_checkpoint.py) | 두 run의 체크포인트에서 상태·처치 사슬과 흐름 성분을 골라 하나의 모델로 합친다(다시 학습하지 않음). 두 성분이 매개변수를 공유하지 않는 모델(`separate_components`)에서만 쓴다. |
 | [../docs/](../docs/) | 보고서(이론 부록 포함), 핵심 코드 부록, 실험 기록. |
