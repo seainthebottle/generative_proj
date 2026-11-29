@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from ventflow.models import CaseExample, ProFITiConfig
+from ventflow.models import CaseExample, ModelConfig
 
 N_HIST_VARS = 6
 N_OUT_VARS = 4
@@ -16,7 +16,7 @@ N_STATIC = 3
 STATIC_CATS = (2, 3)
 
 
-def small_config(**overrides) -> ProFITiConfig:
+def small_config(**overrides) -> ModelConfig:
     base = dict(
         n_hist_vars=N_HIST_VARS,
         n_out_vars=N_OUT_VARS,
@@ -33,7 +33,7 @@ def small_config(**overrides) -> ProFITiConfig:
         d_attn=16,
     )
     base.update(overrides)
-    return ProFITiConfig(**base)
+    return ModelConfig(**base)
 
 
 def make_examples(n: int, seed: int = 0, n_queries: tuple[int, int] = (5, 40)) -> list[CaseExample]:

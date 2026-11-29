@@ -1,4 +1,4 @@
-"""검토 화면(ventflow.review): 요약, ProFITi 어댑터, payload·HTML. 합성 입력만 쓴다."""
+"""검토 화면(ventflow.review): 요약, ForecastModel 어댑터, payload·HTML. 합성 입력만 쓴다."""
 
 import json
 import re
@@ -10,9 +10,9 @@ import torch
 
 from ventflow.features import transforms as TR
 from ventflow.features.dataset import FeatureSpace
-from ventflow.models import ProFITi
+from ventflow.models import ForecastModel
 from ventflow.review.export import build_payload, render_html, summarize
-from ventflow.review.forecaster import EXTUBATION, MAINTAIN, UNCONDITIONAL, ProFITiForecaster, QueryGrid
+from ventflow.review.forecaster import EXTUBATION, MAINTAIN, UNCONDITIONAL, ModelForecaster, QueryGrid
 
 from .synthetic import N_OUT_VARS, make_examples, small_config
 
@@ -27,8 +27,8 @@ def _fs():
 
 def _forecaster(n_strategies=0):
     torch.manual_seed(0)
-    m = ProFITi(small_config(n_strategies=n_strategies))
-    return ProFITiForecaster("synthetic", m, _fs(), torch.device("cpu"), batch_size=3)
+    m = ForecastModel(small_config(n_strategies=n_strategies))
+    return ModelForecaster("synthetic", m, _fs(), torch.device("cpu"), batch_size=3)
 
 
 def test_summarize_kinds():
@@ -50,7 +50,7 @@ def test_summarize_kinds():
 
 
 @pytest.mark.parametrize("n_strategies,conds", [(0, (UNCONDITIONAL,)), (2, (EXTUBATION, MAINTAIN))])
-def test_profiti_adapter_shapes_and_conditions(n_strategies, conds):
+def test_model_adapter_shapes_and_conditions(n_strategies, conds):
     f = _forecaster(n_strategies)
     assert f.conditions == conds
     grid = QueryGrid.hourly(["hr", "map", "spo2", "support_state", "death"])

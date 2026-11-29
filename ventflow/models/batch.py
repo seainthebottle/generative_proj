@@ -24,7 +24,7 @@ class CaseExample:
     - strategy: 관찰된 전략(0 발관, 1 유지). 전략 조건 모델에서만 쓴다. 모르면 -1.
     - group_id: 환자 단위 분할·집계용 ID. 모델 입력에는 쓰지 않는다.
     - state_path: 1..24시간의 상태 경로 [24](0..4 support_state, 5 사망, -1 모름). 이산 상태 사슬
-      (ProFITiConfig.discrete_states)의 학습 목표이며, 생성에서는 무시된다. 없으면 None.
+      (ModelConfig.discrete_states)의 학습 목표이며, 생성에서는 무시된다. 없으면 None.
     """
 
     hist_var: np.ndarray

@@ -1,4 +1,4 @@
-"""조건부 Flow Matching 생성기(models/fm.py)와 classifier-free guidance. 합성 자료만 쓴다."""
+"""조건부 Flow Matching generator(models/fm.py)와 classifier-free guidance. 합성 자료만 쓴다."""
 
 import math
 from dataclasses import replace
@@ -8,7 +8,7 @@ import pytest
 import torch
 
 from ventflow.config import seed_everything, select_device
-from ventflow.models import ProFITi, ProFITiConfig, collate_examples
+from ventflow.models import ForecastModel, ModelConfig, collate_examples
 from ventflow.models.fm import MixVelocityField, VelocityField, integrate, make_velocity_field
 from ventflow.models.training import TrainConfig, fit
 
@@ -98,7 +98,7 @@ def test_fm_mix_trains_and_samples():
     seed_everything(0)
     train = _shift(_examples(128, seed=1, with_state_queries=False))
     val = _shift(_examples(32, seed=2, with_state_queries=False))
-    m = ProFITi(_cfg(fm_arch="mix", query_self_attn=False))
+    m = ForecastModel(_cfg(fm_arch="mix", query_self_attn=False))
     assert isinstance(m.flow.field, MixVelocityField)
     hist = fit(m, train, val, TrainConfig(epochs=2, batch_size=32, lr=3e-3, patience=10, max_queries=32),
                select_device("cpu"), log=lambda s: None)
@@ -113,7 +113,7 @@ def test_lr_cosine_uses_last_flow_epoch_without_early_stopping():
     seed_everything(0)
     train = _shift(_examples(64, seed=1, with_state_queries=False))
     val = _shift(_examples(16, seed=2, with_state_queries=False))
-    m = ProFITi(_cfg(fm_arch="mix", query_self_attn=False))
+    m = ForecastModel(_cfg(fm_arch="mix", query_self_attn=False))
     hist = fit(m, train, val, TrainConfig(epochs=4, batch_size=32, lr=3e-3, patience=1, max_queries=32, lr_cosine=True),
                select_device("cpu"), log=lambda s: None)
     assert len(hist["val_nll_flow"]) == 4  # patience = 1이어도 끝까지 돈다
@@ -123,7 +123,7 @@ def test_lr_cosine_uses_last_flow_epoch_without_early_stopping():
 def test_fm_prior_locf_mean_and_decode():
     """fm_prior = "locf": μ는 질의 변수의 anchor 마지막 값(관측 없으면 0)이고, 속도가 0이면 생성값 = z + μ."""
     torch.manual_seed(0)
-    m = ProFITi(_cfg(fm_arch="mix", fm_prior="locf", query_self_attn=False)).eval()
+    m = ForecastModel(_cfg(fm_arch="mix", fm_prior="locf", query_self_attn=False)).eval()
     exs = _examples(3, seed=5)
     exs[0] = replace(exs[0], anchor=np.concatenate([exs[0].anchor[:, :2], np.zeros_like(exs[0].anchor[:, 2:])], -1))
     b = collate_examples(exs)
@@ -140,20 +140,20 @@ def test_fm_prior_locf_mean_and_decode():
 
 def test_fm_prior_validation():
     with pytest.raises(ValueError):
-        ProFITi(_state_cfg(fm_prior="locf"))  # NF에는 쓰지 않는다
+        ForecastModel(_state_cfg(fm_prior="locf"))  # NF에는 쓰지 않는다
     with pytest.raises(ValueError):
-        ProFITi(_cfg(fm_prior="bogus"))
-    assert ProFITi(_cfg()).flow.prior_mean(torch.zeros(1, 4, 3), torch.zeros(1, 2, dtype=torch.long)) is None
+        ForecastModel(_cfg(fm_prior="bogus"))
+    assert ForecastModel(_cfg()).flow.prior_mean(torch.zeros(1, 4, 3), torch.zeros(1, 2, dtype=torch.long)) is None
 
 
 def test_config_validation_and_legacy_default():
     with pytest.raises(ValueError):
-        ProFITi(_state_cfg(path_arch="decoder", state_encoder=False, cfg_drop=0.1))  # 전용 상태 인코더 필요
-    assert ProFITi(_state_cfg(path_arch="decoder", state_encoder=True, cfg_drop=0.1)).encoder.strategy_null is not None
+        ForecastModel(_state_cfg(path_arch="decoder", state_encoder=False, cfg_drop=0.1))  # 전용 상태 인코더 필요
+    assert ForecastModel(_state_cfg(path_arch="decoder", state_encoder=True, cfg_drop=0.1)).encoder.strategy_null is not None
     d = _state_cfg().to_dict()
     for k in ("generator", "fm_layers", "fm_steps", "fm_arch", "fm_prior", "cfg_drop"):
         d.pop(k)
-    old = ProFITiConfig.from_dict(d)
+    old = ModelConfig.from_dict(d)
     assert old.generator == "nf" and old.fm_arch == "attn" and old.fm_prior == "none"  # 예전 체크포인트
 
 
@@ -161,7 +161,7 @@ def test_fm_learns_strategy_effect_and_cfg_strengthens_it():
     seed_everything(0)
     train = _shift(_examples(384, seed=1, with_state_queries=False))
     val = _shift(_examples(64, seed=2, with_state_queries=False))
-    m = ProFITi(_cfg(cfg_drop=0.2))
+    m = ForecastModel(_cfg(cfg_drop=0.2))
     assert m.encoder.strategy_null is not None
     hist = fit(m, train, val, TrainConfig(epochs=10, batch_size=32, lr=3e-3, patience=10, max_queries=32),
                select_device("cpu"), log=lambda s: None)
@@ -189,7 +189,7 @@ def test_nf_cfg_density_ratio_resampling_strengthens_effect():
     seed_everything(0)
     train = _shift(_examples(384, seed=1, with_state_queries=False))
     val = _shift(_examples(64, seed=2, with_state_queries=False))
-    m = ProFITi(_state_cfg(path_arch="decoder", state_encoder=True, cfg_drop=0.2))
+    m = ForecastModel(_state_cfg(path_arch="decoder", state_encoder=True, cfg_drop=0.2))
     fit(m, train, val, TrainConfig(epochs=10, batch_size=32, lr=3e-3, patience=10, max_queries=32),
         select_device("cpu"), log=lambda s: None)
     m.eval()
@@ -236,9 +236,9 @@ def test_cfg_sampler_end_to_end():
             return np.rint(np.asarray(x) * SCALE + CENTER)
 
     seed_everything(0)
-    m = ProFITi(_state_cfg(path_arch="decoder", state_encoder=True, cfg_drop=0.2)).eval()
+    m = ForecastModel(_state_cfg(path_arch="decoder", state_encoder=True, cfg_drop=0.2)).eval()
     with pytest.raises(ValueError):
-        CFGSampler(ProFITi(_state_cfg(path_arch="decoder", state_encoder=True)), _FS(), torch.device("cpu"), w=1.5)
+        CFGSampler(ForecastModel(_state_cfg(path_arch="decoder", state_encoder=True)), _FS(), torch.device("cpu"), w=1.5)
     sp = CFGSampler(m, _FS(), torch.device("cpu"), w=1.5, n_out=10, n_proposals=30, batch_size=3)
     exs = _examples(5, seed=4)
     outs, diags = sp.sample(exs, [0, 1, 0, 1, 1], seed=0)
@@ -252,7 +252,7 @@ def test_legacy_local_mix_keys_are_ignored():
     """지운 local mixing의 설정 키(strategy_v12–v15 체크포인트, 값은 기본값 "all")가 있어도 읽힌다."""
     d = _cfg(fm_arch="mix").to_dict()
     d.update(fm_mix_norm="all", fm_mix_window=3.0, fm_mix_cross=1.0)
-    assert isinstance(ProFITi(ProFITiConfig.from_dict(d)).flow.field, MixVelocityField)
+    assert isinstance(ForecastModel(ModelConfig.from_dict(d)).flow.field, MixVelocityField)
 
 
 # ----- 상관 base noise(fm_noise = "gp") -----
@@ -314,29 +314,29 @@ def test_correlated_noise_has_target_covariance():
 
 def test_gp_noise_validation():
     with pytest.raises(ValueError):
-        ProFITi(_cfg(fm_noise="bogus"))
+        ForecastModel(_cfg(fm_noise="bogus"))
     with pytest.raises(ValueError):
-        ProFITi(_cfg(fm_arch="mix", fm_noise="gp"))  # 모수 길이가 n_out_vars가 아니다
-    with pytest.raises(ValueError):
-        n = _cfg().n_out_vars
-        ProFITi(_cfg(fm_arch="mix", fm_noise="gp", fm_noise_rho=(1.0,) * n, fm_noise_ell=(1.0,) * n))  # ρ < 1
+        ForecastModel(_cfg(fm_arch="mix", fm_noise="gp"))  # 모수 길이가 n_out_vars가 아니다
     with pytest.raises(ValueError):
         n = _cfg().n_out_vars
-        ProFITi(_cfg(fm_arch="mix", fm_noise="gp", fm_noise_rho=(0.1,) * n, fm_noise_ell=(1.0,) * n,
+        ForecastModel(_cfg(fm_arch="mix", fm_noise="gp", fm_noise_rho=(1.0,) * n, fm_noise_ell=(1.0,) * n))  # ρ < 1
+    with pytest.raises(ValueError):
+        n = _cfg().n_out_vars
+        ForecastModel(_cfg(fm_arch="mix", fm_noise="gp", fm_noise_rho=(0.1,) * n, fm_noise_ell=(1.0,) * n,
                      fm_noise_nugget=(1.0,) * n))  # η < 1
-    assert ProFITi(_gp_cfg()).flow.nugget.abs().sum() == 0  # nugget이 비어 있으면 η = 0
+    assert ForecastModel(_gp_cfg()).flow.nugget.abs().sum() == 0  # nugget이 비어 있으면 η = 0
     with pytest.raises(ValueError):
-        ProFITi(_state_cfg(fm_noise="gp"))  # NF에는 쓰지 않는다
+        ForecastModel(_state_cfg(fm_noise="gp"))  # NF에는 쓰지 않는다
     d = _cfg().to_dict()
     for k in ("fm_noise", "fm_noise_rho", "fm_noise_ell", "fm_noise_nugget"):
         d.pop(k)
-    assert ProFITiConfig.from_dict(d).fm_noise == "iid"  # 예전 체크포인트
+    assert ModelConfig.from_dict(d).fm_noise == "iid"  # 예전 체크포인트
 
 
 def test_gp_noise_used_in_decode():
     """속도가 0(초기화)이면 생성값 = base noise이므로, gp에서는 같은 변수 질의끼리 상관이 생긴다."""
     torch.manual_seed(0)
-    m = ProFITi(_gp_cfg()).eval()
+    m = ForecastModel(_gp_cfg()).eval()
     N, Q = 4000, 3
     time = torch.tensor([[1.0, 2.0, 1.0]]).expand(N, Q)
     var = torch.tensor([[0, 0, 1]]).expand(N, Q)
@@ -354,7 +354,7 @@ def test_fm_gp_trains_samples_and_residuals():
     seed_everything(0)
     train = _shift(_examples(64, seed=1, with_state_queries=False))
     val = _shift(_examples(16, seed=2, with_state_queries=False))
-    m = ProFITi(_gp_cfg())
+    m = ForecastModel(_gp_cfg())
     hist = fit(m, train, val, TrainConfig(epochs=1, batch_size=32, lr=3e-3, patience=10, max_queries=32),
                select_device("cpu"), log=lambda s: None)
     assert np.isfinite(hist["best_val_nll_flow"])
@@ -403,7 +403,7 @@ def test_gp_cross_config_validation_and_use():
     R = torch.eye(n)
     R[0, 1] = R[1, 0] = -0.5
     base = dict(fm_arch="mix", fm_noise="gp", fm_noise_rho=(0.2,) * n, fm_noise_ell=(2.0,) * n, query_self_attn=False)
-    m = ProFITi(_cfg(**base, fm_noise_cross=tuple(R.flatten().tolist()))).eval()
+    m = ForecastModel(_cfg(**base, fm_noise_cross=tuple(R.flatten().tolist()))).eval()
     N = 4000
     time = torch.tensor([[1.0, 1.0]]).expand(N, 2)
     var = torch.tensor([[0, 1]]).expand(N, 2)
@@ -414,18 +414,18 @@ def test_gp_cross_config_validation_and_use():
     bad = R.clone()
     bad[0, 1] = bad[1, 0] = 1.5
     with pytest.raises(ValueError):
-        ProFITi(_cfg(**base, fm_noise_cross=tuple(bad.flatten().tolist())))
-    assert ProFITi(_cfg(**base)).flow.mix is None  # 기본: 변수 간 상관 없음
+        ForecastModel(_cfg(**base, fm_noise_cross=tuple(bad.flatten().tolist())))
+    assert ForecastModel(_cfg(**base)).flow.mix is None  # 기본: 변수 간 상관 없음
 
 
 def test_generator_registry_and_build_model():
-    """cfg.generator로 연속 생성기를 고르고, 골격(ForecastModel)은 같다. 예전 이름 ProFITi는 별칭."""
-    from ventflow.models import ContinuousGenerator, ForecastModel, build_generator, build_model
+    """cfg.generator로 연속값 generator를 고르고, 골격(ForecastModel)은 같다."""
+    from ventflow.models import ContinuousGenerator, build_generator, build_model
     from ventflow.models.fm import FMGenerator
     from ventflow.models.nf import ProFITiFlow
 
     nf, fm = build_model(_state_cfg()), build_model(_cfg())
-    assert ProFITi is ForecastModel and type(nf) is type(fm) is ForecastModel
+    assert type(nf) is type(fm) is ForecastModel
     assert isinstance(nf.flow, ProFITiFlow) and isinstance(fm.flow, FMGenerator)
     assert isinstance(nf.flow, ContinuousGenerator) and isinstance(fm.flow, ContinuousGenerator)
     assert not nf.is_fm and fm.is_fm
@@ -435,11 +435,11 @@ def test_generator_registry_and_build_model():
 
 def test_fm_legacy_checkpoint_keys_load():
     """field가 flow 자체였던 예전 FM 체크포인트(flow.*)를 flow.field.*로 바꿔 읽는다."""
-    m = ProFITi(_cfg(fm_arch="mix"))
+    m = ForecastModel(_cfg(fm_arch="mix"))
     sd = m.state_dict()
     old = {(k.replace("flow.field.", "flow.", 1) if k.startswith("flow.field.") else k): v.clone() + 1.0
            for k, v in sd.items()}
-    m2 = ProFITi(_cfg(fm_arch="mix"))
+    m2 = ForecastModel(_cfg(fm_arch="mix"))
     m2.load_state_dict(old)
     for k, v in m2.state_dict().items():
         assert torch.equal(v, sd[k] + 1.0), k

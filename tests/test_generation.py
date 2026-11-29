@@ -12,7 +12,7 @@ from ventflow.guidance.classifier import ClassifierConfig, StrategyClassifier, p
 from ventflow.guidance.grid import ensure_queries
 from ventflow.guidance.sampler import GuidedSampler
 from ventflow.guidance.train_classifier import ClfTrainConfig, fit_classifier, make_items
-from ventflow.models import ProFITi
+from ventflow.models import ForecastModel
 
 from .synthetic import make_examples, small_config
 
@@ -28,7 +28,7 @@ def _fs(ss_center=0.0, ss_scale=1.0):
 
 def _model(n_strategies=2):
     seed_everything(0)
-    m = ProFITi(small_config(n_strategies=n_strategies))
+    m = ForecastModel(small_config(n_strategies=n_strategies))
     g = torch.Generator().manual_seed(1)
     with torch.no_grad():
         for p in m.flow.parameters():
@@ -146,7 +146,7 @@ def test_discrete_state_model_through_filter_and_scoring(arch):
 
     fs = _fs(3.0, 1.0)
     seed_everything(0)
-    m = ProFITi(small_config(n_strategies=2, discrete_states=True, ss_var=SS, death_var=OUT.index("death"),
+    m = ForecastModel(small_config(n_strategies=2, discrete_states=True, ss_var=SS, death_var=OUT.index("death"),
                              ss_center=3.0, ss_scale=1.0, n_path_layers=1, **arch)).eval()
     s = ConditionalSampler(m, fs, torch.device("cpu"), FilterConfig(max_rounds=8, batch_size=4))
     pairs = [(float(h), fs.out_codes[v]) for h in range(1, HOURS + 1) for v in ("support_state", "death")]
@@ -182,7 +182,7 @@ def test_grid_only_scoring(discrete):
     seed_everything(0)
     kw = dict(discrete_states=True, ss_var=SS, death_var=OUT.index("death"), ss_center=3.0, ss_scale=1.0,
               n_path_layers=1, path_arch="decoder", state_encoder=True) if discrete else {}
-    m = ProFITi(small_config(n_strategies=2, **kw)).eval()
+    m = ForecastModel(small_config(n_strategies=2, **kw)).eval()
     s = ConditionalSampler(m, fs, torch.device("cpu"), FilterConfig(max_rounds=8, batch_size=4))
     orig = make_examples(6, seed=4)
     grids = [grid_example(e, len(OUT)) for e in orig]

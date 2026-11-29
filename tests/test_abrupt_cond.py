@@ -10,7 +10,7 @@ import torch
 
 from ventflow.config import seed_everything, select_device
 from ventflow.features.abrupt import N_FEAT, VARS, AbruptReference, features_grid, features_real, pre_stats
-from ventflow.models import ProFITi, collate_examples
+from ventflow.models import ForecastModel, collate_examples
 from ventflow.models.training import TrainConfig, evaluate_nll_parts, fit
 
 from .test_states import SS, DEATH, CENTER, SCALE, _examples
@@ -75,14 +75,14 @@ def _with_abrupt(exs, seed=0, effect=1.5):
 
 def test_requires_decoder_chain():
     with pytest.raises(ValueError):
-        ProFITi(small_config(abrupt_cond=True))
+        ForecastModel(small_config(abrupt_cond=True))
     with pytest.raises(ValueError):
-        ProFITi(_cfg().__class__(**{**_cfg().to_dict(), "path_arch": "ctx", "static_cat_cardinalities": (2, 3)}))
+        ForecastModel(_cfg().__class__(**{**_cfg().to_dict(), "path_arch": "ctx", "static_cat_cardinalities": (2, 3)}))
 
 
 def test_log_prob_parts_and_components():
     seed_everything(0)
-    m = ProFITi(_cfg()).eval()
+    m = ForecastModel(_cfg()).eval()
     b = collate_examples(_with_abrupt(_examples(6)))
     assert b.abrupt.shape == (6,)
     p = m.log_prob_parts(b)
@@ -103,7 +103,7 @@ def test_training_learns_abrupt_effect_and_sampling_uses_it():
     seed_everything(0)
     train = _with_abrupt(_examples(256, seed=1, with_state_queries=False), seed=1)
     val = _with_abrupt(_examples(64, seed=2, with_state_queries=False), seed=2)
-    m = ProFITi(_cfg())
+    m = ForecastModel(_cfg())
     cfg = TrainConfig(epochs=6, batch_size=32, lr=3e-3, patience=6, max_queries=32)
     hist = fit(m, train, val, cfg, select_device("cpu"), log=lambda s: None)
     assert "best_val_nll_abrupt" in hist
@@ -159,18 +159,18 @@ def test_summarize_abrupt_and_compare():
 def test_review_abrupt_prediction():
     from types import SimpleNamespace
 
-    from ventflow.review.forecaster import ProFITiForecaster
+    from ventflow.review.forecaster import ModelForecaster
 
     seed_everything(0)
-    m = ProFITi(_cfg()).eval()
+    m = ForecastModel(_cfg()).eval()
     fake = SimpleNamespace(model=m, batch_size=4, max_history=1024, device=torch.device("cpu"))
     exs = _with_abrupt(_examples(6))
-    p0 = ProFITiForecaster.abrupt_prediction(fake, exs, 0)
-    p1 = ProFITiForecaster.abrupt_prediction(fake, exs, 1)
+    p0 = ModelForecaster.abrupt_prediction(fake, exs, 0)
+    p1 = ModelForecaster.abrupt_prediction(fake, exs, 1)
     assert p0.shape == (6, 2) and np.isfinite(p0).all() and (p0[:, 1] > 0).all()
     assert not np.allclose(p0, p1)  # 전략이 조건으로 들어간다
-    fake.model = ProFITi(small_config())
-    assert ProFITiForecaster.abrupt_prediction(fake, exs, 0) is None
+    fake.model = ForecastModel(small_config())
+    assert ModelForecaster.abrupt_prediction(fake, exs, 0) is None
 
 
 def test_definition_rr_12h_and_legacy_reference():
@@ -194,7 +194,7 @@ def test_definition_rr_12h_and_legacy_reference():
 
 def test_film_identity_at_init_and_component():
     seed_everything(0)
-    m = ProFITi(_cfg(abrupt_film=True)).eval()
+    m = ForecastModel(_cfg(abrupt_film=True)).eval()
     assert m.path_cond.film is not None and m.component_of("path_cond.film.net.2.weight") == "flow"
     h = torch.randn(3, 5, m.cfg.d_model)
     t = torch.rand(3, 5) * 24
@@ -203,7 +203,7 @@ def test_film_identity_at_init_and_component():
     p = m.log_prob_parts(b)
     assert torch.isfinite(p["flow"]).all()
     with pytest.raises(ValueError):
-        ProFITi(small_config(n_strategies=2, discrete_states=True, ss_var=SS, death_var=DEATH, ss_center=CENTER,
+        ForecastModel(small_config(n_strategies=2, discrete_states=True, ss_var=SS, death_var=DEATH, ss_center=CENTER,
                              ss_scale=SCALE, path_arch="decoder", state_encoder=True, abrupt_film=True))
 
 
@@ -211,7 +211,7 @@ def test_film_learns_abrupt_effect():
     seed_everything(0)
     train = _with_abrupt(_examples(256, seed=1, with_state_queries=False), seed=1)
     val = _with_abrupt(_examples(64, seed=2, with_state_queries=False), seed=2)
-    m = ProFITi(_cfg(abrupt_film=True))
+    m = ForecastModel(_cfg(abrupt_film=True))
     fit(m, train, val, TrainConfig(epochs=6, batch_size=32, lr=3e-3, patience=6, max_queries=32),
         select_device("cpu"), log=lambda s: None)
     m.eval()
@@ -258,7 +258,7 @@ def test_abrupt_diagnostics():
 
 def test_abrupt_weight_scales_objective_only():
     seed_everything(0)
-    m = ProFITi(_cfg()).eval()
+    m = ForecastModel(_cfg()).eval()
     b = collate_examples(_with_abrupt(_examples(6)))
     p = m.log_prob_parts(b)
     lp1, n1 = m.log_prob(b)
@@ -282,7 +282,7 @@ def test_abrupt_pre_head_learns_from_pre_stats():
 
     train = with_pre(_examples(256, seed=1, with_state_queries=False))
     val = with_pre(_examples(64, seed=2, with_state_queries=False))
-    m = ProFITi(_cfg(abrupt_pre_dim=4))
+    m = ForecastModel(_cfg(abrupt_pre_dim=4))
     assert m.states.abrupt_norm is not None
     with pytest.raises(ValueError):
         m.log_prob_parts(collate_examples(_with_abrupt(_examples(4))))  # 이전 구간 통계 없음

@@ -7,7 +7,7 @@ import pytest
 import torch
 
 from ventflow.config import seed_everything, select_device
-from ventflow.models import ProFITi, collate_examples
+from ventflow.models import ForecastModel, collate_examples
 from ventflow.models.states import DEAD
 from ventflow.models.training import TrainConfig, evaluate_nll_parts, fit
 
@@ -41,7 +41,7 @@ def _with_treat(exs, seed=0, effect=1.5):
 
 def test_log_prob_parts_components_and_validation():
     seed_everything(0)
-    m = ProFITi(_cfg()).eval()
+    m = ForecastModel(_cfg()).eval()
     b = collate_examples(_with_treat(_examples(6, with_state_queries=False)))
     p = m.log_prob_parts(b)
     assert p["treat"].shape == (6,) and (p["treat_n"] <= 24).all() and torch.isfinite(p["treat"]).all()
@@ -51,7 +51,7 @@ def test_log_prob_parts_components_and_validation():
     lp, n = m.log_prob(b)
     assert torch.allclose(lp, p["flow"] + p["path"] + p["treat"])
     with pytest.raises(ValueError):
-        ProFITi(_state_cfg(path_arch="ctx", treat_chain=True))
+        ForecastModel(_state_cfg(path_arch="ctx", treat_chain=True))
     # 처치 경로 없이 넣으면 사례가 모두 −1이라 항이 0개
     b0 = collate_examples(_examples(3, with_state_queries=False))
     assert (m.log_prob_parts(b0)["treat_n"] == 0).all()
@@ -61,7 +61,7 @@ def test_training_learns_treatment_and_flow_uses_it():
     seed_everything(0)
     train = _with_treat(_examples(384, seed=1, with_state_queries=False), seed=1)
     val = _with_treat(_examples(64, seed=2, with_state_queries=False), seed=2)
-    m = ProFITi(_cfg())
+    m = ForecastModel(_cfg())
     cfg = TrainConfig(epochs=8, batch_size=32, lr=3e-3, patience=8, max_queries=32)
     hist = fit(m, train, val, cfg, select_device("cpu"), log=lambda s: None)
     assert "best_val_nll_treat" in hist and hist["best_val_nll_treat"] < 0.9  # 처음 log 4 ≈ 1.39
@@ -95,7 +95,7 @@ def test_scenarios_are_paired_and_classes():
     assert scenario_class("sedation", 1, 0) == {"keep": 1, "stop": 0}
 
     seed_everything(0)
-    m = ProFITi(_cfg()).eval()
+    m = ForecastModel(_cfg()).eval()
     b = collate_examples([replace(e, strategy=1, treat0=3) for e in _examples(4, seed=5)])
     paths, ys = [], []
     for cls in (3, 1):
