@@ -193,6 +193,17 @@ python -m ventflow.evaluate --run strategy_v19 --grid --batch-size 8 --samples 5
 
 v18 대비 `heldout_pairs`의 sd_diff_ratio(1 근처로), event 비율(호흡부전 `_abgobs` 관측 10.8%, 빈호흡 4.0%), 발관 급변 AUROC(v18 0.75)를 본다.
 
+## strategy_v20: v18의 사슬 + v19의 흐름 (학습 없음)
+
+v19는 흐름 성분이 나아졌으나(문턱 event 과대 해소, 1시간 변화량 SD 비 HR 0.99·RR 1.01, 급변 순위 상관 0.45) 상태 사슬이 흔들렸다(재삽관 4.5%, 실제 10.6%; 사슬 검증 NLL은 v18과 거의 같음). 두 성분은 매개변수를 공유하지 않으므로 v18의 사슬과 v19의 흐름을 합친다.
+
+```powershell
+python scripts/compose_checkpoint.py --path-from strategy_v18 --flow-from strategy_v19 --run strategy_v20
+python -m ventflow.evaluate --run strategy_v20 --grid --batch-size 8 --samples 50 --max-maintain 1000 --fm-steps 16
+```
+
+v18·v19 대비 재삽관(실제 10.6%), extubation state skill, 흐름 지표(v19와 같아야 함)를 본다.
+
 ## 사후 conditioning 재검증: 발관 가중 p(Y|H) (v19 학습이 끝난 뒤)
 
 결정은 첫 시각 상태로 정해지므로, 발관 가중은 p(a|H)만 바꾸고 결정별 경과 p(Y|H,a)는 그대로 둔다. 1단계의 사후 conditioning이 실패한 원인이 "결정 없이 학습한 모델이 드문 발관 갈래를 덜 배운 것"인지 확인한다. 가중 15는 학습 사례 중 발관 비중을 약 6%에서 약 50%로 올린다. 분류기 guidance는 기반의 ext_weight로 분류기 발관 odds를 자동 보정한다. 1단계와 같은 축소 설정(NF, epoch 12)이다.
