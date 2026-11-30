@@ -95,7 +95,7 @@ class ForecastModel(nn.Module):
     # ----- 성분(상태 사슬 / flow) -----
     @property
     def separate_components(self) -> bool:
-        """사슬과 flow이 매개변수를 공유하지 않는가(전용 인코더). 그러면 성분별로 epoch를 고를 수 있다."""
+        """사슬과 flow가 매개변수를 공유하지 않는가(전용 인코더). 그러면 성분별로 epoch를 고를 수 있다."""
         return bool(self.cfg.discrete_states and self.cfg.state_encoder)
 
     @staticmethod
