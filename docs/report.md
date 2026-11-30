@@ -101,7 +101,7 @@ $$
 
 논문은 이 모델이 갖추어야 할 조건으로 세 가지를 든다. 첫째, 모델은 과거 관측과 query에 대한 conditional density를 내야 한다. 둘째, 모델은 query 수 $K$가 사례마다 달라도 다룰 수 있어야 한다. 셋째, query의 순서를 바꾸면 모델의 출력도 같은 순서로 바뀌고 density 값은 변하지 않아야 한다(permutation invariance, 식 2).
 
-VentFlow에서 $x^{\text{OBS}}$는 결정 직전 48시간 이력 $H$이고, 결정 $a$($0$은 extubation, $1$은 유지)와 생성된 state·treatment 경로가 여기에 조건으로 더해진다.
+본 모델에서 $x^{\text{OBS}}$는 결정 직전 48시간 이력 $H$이고, 결정 $a$($0$은 extubation, $1$은 유지)와 생성된 state·treatment 경로가 여기에 조건으로 더해진다.
 
 #### A.3.2 Normalizing flow
 
@@ -263,9 +263,9 @@ $w = 1$인 CFG는 direct conditioning과 같다. 그러나 $w > 1$이면 CFG의 
 
 #### A.6.1 질문과 표기
 
-VentFlow가 답하려는 질문은 두 가지다. 첫째, 같은 이력을 가진 환자에게 지금 extubation을 할 때와 invasive ventilation을 유지할 때 이후 24시간의 경과는 어떻게 다른가? 둘째, 이후 24시간 동안 sedative나 vasopressor를 다르게 투여하면 경과는 어떻게 달라지는가? 첫째 질문은 한 시점에 한 번 내리는 결정에 관한 것이고, 둘째 질문은 시간마다 반복되는 treatment에 관한 것이다. 이 절(A.6)은 첫째 질문을, A.7은 둘째 질문을 다룬다.
+본 모델이 답하려는 질문은 두 가지다. 첫째, 같은 이력을 가진 환자에게 지금 extubation을 할 때와 invasive ventilation을 유지할 때 이후 24시간의 경과는 어떻게 다른가? 둘째, 이후 24시간 동안 sedative나 vasopressor를 다르게 투여하면 경과는 어떻게 달라지는가? 첫째 질문은 한 시점에 한 번 내리는 결정에 관한 것이고, 둘째 질문은 시간마다 반복되는 treatment에 관한 것이다. 이 절(A.6)은 첫째 질문을, A.7은 둘째 질문을 다룬다.
 
-두 질문에 답하는 방식은 같다. VentFlow는 환자의 이력을 그대로 두고 결정이나 treatment만 바꾼 뒤, 모델이 생성한 경과를 비교한다. Wang et al. (2026)도 clinical world model을 이용한 counterfactual simulation을 다음과 같이 정의한다.
+두 질문에 답하는 방식은 같다. 본 모델는 환자의 이력을 그대로 두고 결정이나 treatment만 바꾼 뒤, 모델이 생성한 경과를 비교한다. Wang et al. (2026)도 clinical world model을 이용한 counterfactual simulation을 다음과 같이 정의한다.
 
 결정 직전 48시간의 이력을 $H$, 실제로 내려진 결정을 $A \in \{0, 1\}$($0$은 extubation, $1$은 유지), 이후 24시간의 경과를 $Y$라 하자. 그리고 결정을 $A = a$로 설정했을 때 관찰되었을 경과를 $Y(a)$라 하자. 환자마다 $Y(0)$과 $Y(1)$이 모두 정의되지만, 실제로 관찰되는 경과는 내려진 결정에 따른 경과로 한정된다. 이 실험은 내려지지 않은 결정의 경과를 counterfactual이라 부른다.
 
@@ -297,15 +297,15 @@ $$
 
 첫째 등호는 conditional exchangeability에서 나온다. 이 가정에 따르면, 이력이 같을 때 실제로 $A = a$였던 환자들의 $Y(a)$ 분포는 전체 환자의 $Y(a)$ 분포와 같다. 둘째 등호는 consistency에서 나온다. 실제로 $A = a$였던 환자에게는 $Y(a)$가 관찰된 $Y$와 같다. Positivity는 마지막 조건부 분포가 자료에서 정의되도록 보장한다. 이 관계가 g-formula다(Robins, 1986). 따라서 conditional generative model이 $p(Y \mid H, a)$를 학습하면, 학습된 분포가 곧 $p(Y(a) \mid H)$의 추정이 된다.
 
-#### A.6.4 VentFlow에서의 계산
+#### A.6.4 본 모델에서의 계산
 
 이 실험은 비교할 사건 $B$로 두 결정 모두에서 정의되는 사건을 고른다. 예를 들어 "24시간 시점에 생존해 있고 invasive ventilation을 받지 않는다"는 사건은 어느 결정 뒤에도 판정할 수 있다.
 
-환자 집단 전체의 사건 확률을 비교할 때, VentFlow는 같은 이력 $h_1, \ldots, h_n$에 두 결정을 각각 대입하고 결정마다 $\frac{1}{n}\sum_i \widehat P\{Y\in B\mid H=h_i,A=a\}$를 계산한다. 두 시나리오가 같은 이력 분포를 공유하므로, 두 값의 차이는 이력의 차이가 아니라 결정의 차이에서 나온다. 이 방법을 standardization이라 한다.
+환자 집단 전체의 사건 확률을 비교할 때, 본 모델는 같은 이력 $h_1, \ldots, h_n$에 두 결정을 각각 대입하고 결정마다 $\frac{1}{n}\sum_i \widehat P\{Y\in B\mid H=h_i,A=a\}$를 계산한다. 두 시나리오가 같은 이력 분포를 공유하므로, 두 값의 차이는 이력의 차이가 아니라 결정의 차이에서 나온다. 이 방법을 standardization이라 한다.
 
-VentFlow는 각 $(h_i, a)$마다 24시간 경과를 여러 번 생성한다. 생성된 표본 중 $B$를 만족한 표본의 비율이 사건 확률의 추정치가 되고, 같은 표본들은 연속 임상 변수의 분포도 요약해 준다.
+본 모델는 각 $(h_i, a)$마다 24시간 경과를 여러 번 생성한다. 생성된 표본 중 $B$를 만족한 표본의 비율이 사건 확률의 추정치가 되고, 같은 표본들은 연속 임상 변수의 분포도 요약해 준다.
 
-한 가지 주의할 점이 있다. 위의 가정은 $Y(0)$과 $Y(1)$ 각각의 분포를 식별해 줄 뿐, 한 환자 안에서 두 경과가 어떻게 짝지어지는지는 알려 주지 않는다. VentFlow는 두 시나리오에 같은 난수를 써서 모델 안에서 짝을 지을 수 있지만, 그 짝이 실제 환자 개인의 효과를 뜻하지는 않는다.
+한 가지 주의할 점이 있다. 위의 가정은 $Y(0)$과 $Y(1)$ 각각의 분포를 식별해 줄 뿐, 한 환자 안에서 두 경과가 어떻게 짝지어지는지는 알려 주지 않는다. 본 모델는 두 시나리오에 같은 난수를 써서 모델 안에서 짝을 지을 수 있지만, 그 짝이 실제 환자 개인의 효과를 뜻하지는 않는다.
 
 ### A.7 시간별 treatment에 대한 g-computation
 
@@ -337,7 +337,7 @@ $$
 
 각 인자는 그 시점까지의 상태와 treatment만으로 다음 상태를 생성하는 모델이다. 그러므로 A.7.1의 생성 순서는 단지 구현상의 선택이 아니라, 이 가정들을 모델에 적용하기 위한 조건이다(Keil et al., 2014).
 
-각 시점 propensity $p(t_h \mid \cdot)$의 역수로 관찰 자료를 가중하는 방식(IPTW)도 같은 분포를 나타낸다. Wu et al. (2024, Lemma 1)은 이 가중치로 conditional generative model을 학습한다. 반면 VentFlow는 가중치를 사용하지 않고 위의 곱 형태, 즉 g-computation을 따른다.
+각 시점 propensity $p(t_h \mid \cdot)$의 역수로 관찰 자료를 가중하는 방식(IPTW)도 같은 분포를 나타낸다. Wu et al. (2024, Lemma 1)은 이 가중치로 conditional generative model을 학습한다. 반면 본 모델는 가중치를 사용하지 않고 위의 곱 형태, 즉 g-computation을 따른다.
 
 ### A.8 평가 지표와 절차
 
@@ -516,7 +516,7 @@ FM은 같은 변수의 시간 상관과 같은 시각 pH–PaCO₂ 상관을 NF�
 
 Conditional exchangeability도 의심스럽다. Spontaneous breathing trial(SBT) 결과나 의료진의 임상 판단은 extubation 결정과 이후 경과에 모두 영향을 주지만, 기록된 이력 $H$에 충분히 담기지 않는다. 부록 B.4의 rank correlation 0.40–0.45(과거 이력으로 예측한 향후 24시간 임상 변수 변화의 크기와 실제 변화 크기 사이의 값)는 이력만으로 임상 변수 변화를 예측하기가 얼마나 어려운지를 보여 주는 지표다. 이 값만으로는 unmeasured confounding의 크기를 알 수 없다.
 
-**시간별 treatment.** VentFlow의 구현은 24시간 respiratory support state 경로 $S$를 먼저 생성하고, 그 경로에 따라 treatment $T$를 생성한 뒤, $(S, T)$를 조건으로 연속 임상 변수 $Y_{\mathrm{cont}}$를 생성한다. 이 구조에서 특정 $T$를 지정하는 일은, 이미 정해진 $S$ 경로 아래에서 임상 변수 generator의 입력만 바꾼다.
+**시간별 treatment.** 본 모델의 구현은 24시간 respiratory support state 경로 $S$를 먼저 생성하고, 그 경로에 따라 treatment $T$를 생성한 뒤, $(S, T)$를 조건으로 연속 임상 변수 $Y_{\mathrm{cont}}$를 생성한다. 이 구조에서 특정 $T$를 지정하는 일은, 이미 정해진 $S$ 경로 아래에서 임상 변수 generator의 입력만 바꾼다.
 
 Vasopressor를 예로 들면 이 구조의 문제가 드러난다. 실제 기록에서 의료진은 혈압이 안정된 뒤에 vasopressor를 중단하는 경우가 많다. 그러면 모델은 “vasopressor 중단”과 “안정된 생리값” 사이의 관찰상 연관성을 배운다. 부록 B.4.1의 “중단 − 유지” 비교는 입력 변경에 대한 모델의 반응이며, 약을 끊었을 때의 효과가 아니다. 시간별 intervention을 평가하려면 모델이 A.7.1의 순서를 따라야 한다. 즉 treatment 직전의 생리 상태가 그 시점의 treatment 결정에 반영되고, 지정한 treatment가 이후의 생리 상태와 respiratory support state에 영향을 주어야 한다.
 
