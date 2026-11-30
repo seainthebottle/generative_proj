@@ -76,7 +76,10 @@ Intensive care unit(ICU)에서 invasive mechanical ventilation을 언제 끝낼�
 
 $$p(Y \mid H, a) = p(S \mid H, a)\,p(T \mid S, H, a)\,p(Y_{\text{cont}} \mid S, T, H, a)$$
 
-첫째 항과 둘째 항은 각각 24시간의 respiratory support state 경로와 시간별 treatment를 한 시각씩 차례로 뽑는 autoregressive categorical model이다. 셋째 항은 state와 treatment 경로가 정해진 뒤 24시간의 연속 임상 변수를 함께 생성한다. 따라서 시나리오는 state → treatment → 연속 임상 변수의 순서로 생성되며, B.4에서 다루는 treatment 지정 생성의 한계는 이 순서에서 비롯된다.
+첫째 항과 둘째 항은 각각 24시간의 respiratory support state 경로와 시간별 treatment를 한 시각씩 차례로 뽑는 autoregressive categorical model이다.
+State와 treatment에는 각각 별도의 causal Transformer decoder를 사용한다. 각 decoder는 causal self-attention으로 앞선 범주를, cross-attention으로 환자 이력의 인코딩을 읽어 매시간 범주 확률을 계산한다. State decoder는 호흡 보조 상태 5종과 사망을 합친 6개 범주를, treatment decoder는 진정제·승압제 사용 여부를 조합한 4개 범주를 예측한다.
+
+셋째 항은 state와 treatment 경로가 정해진 뒤 24시간의 연속 임상 변수를 함께 생성한다. 따라서 시나리오는 state → treatment → 연속 임상 변수의 순서로 생성되며, B.4에서 다루는 treatment 지정 생성의 한계는 이 순서에서 비롯된다.
 
 셋째 항의 연속 임상 변수 generator는 두 가지로 구현해 비교했다. 두 모델은 과거 관측과 query를 받아 query마다 조건 embedding을 만드는 조건 encoder, 그리고 앞의 두 항(state·treatment model)을 똑같이 쓰고, 조건 embedding을 받아 연속 임상 변수를 생성하는 마지막 부분만 다르다. 첫째는 ProFITi(Yalavarthi et al., 2025)를 이 자료에 맞게 고친 conditional normalizing flow(NF)로, 목표 1·2의 비교 기준이다(A.3). 둘째는 같은 조건 embedding 위에 이 실험에서 새로 만든 Flow Matching(FM) generator로, 최종 모델이다(A.4). NF는 가역 변환으로 exact likelihood를 계산해 학습하는 반면, FM은 noise를 데이터로 옮기는 속도를 regression loss로 학습하므로 신경망 구조를 자유롭게 고를 수 있다. A.3은 ProFiTi의 조건 encoder와 NF를, A.4는 FM generator를 설명한다.
 

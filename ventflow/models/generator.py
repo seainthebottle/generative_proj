@@ -1,7 +1,8 @@
 """연속값 Generator의 공통 인터페이스와 등록부.
 
-ForecastModel(models/model.py)은 이력 인코더·상태/처치 사슬·classifier-free guidance·생성 순서를 맡고, 연속 질의
-값의 학습과 생성은 여기의 ContinuousGenerator 하나에 맡긴다. 생성기는 cfg.generator 이름으로 고른다.
+ForecastModel(models/model.py)은 이력 인코더, 상태/처치 사슬, classifier-free guidance, 생성 순서를 맡고,
+연속 질의값의 학습과 생성은 여기의 ContinuousGenerator에 맡긴다. 생성기는 cfg.generator 이름으로 고른다.
+[상목] 사실상 이 코드는 연속 질의값을 학습·생성하는 Flow Matching이나 Normalizing Flow를 감싼 래퍼다.
 
     "nf": ProFITiFlow(models/nf.py)   Conditional Triangular Normalizing Flow(ProFITi). 정확한 로그 밀도.
     "fm": FMGenerator(models/fm.py)   Conditional Flow Matching. CFM 손실, ODE 적분으로 생성.
@@ -19,7 +20,7 @@ from torch import nn
 
 
 class ContinuousGenerator(nn.Module, ABC):
-    """조건 h로 continuous한 질의값을 학습·생성하는 부분. ForecastModel은 이 인터페이스만 부른다.
+    """조건 h로 continuous type의 값을 학습·생성하는 부분. ForecastModel은 이 인터페이스만 부른다.
 
     공통 인자: y·z [N, Q](정렬된 질의), h [N, Q, d](질의별 조건), fmask [N, Q](True = 생성기가 맡는 연속 질의),
     time·var [N, Q](질의 시각·변수 번호), anchor [N, V_out, 3](변수별 [마지막 정규화 값, log1p(경과 h), 관측 여부]).

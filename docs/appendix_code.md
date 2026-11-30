@@ -14,15 +14,26 @@
 
 ```python
 def log_prob_parts(self, batch: ForecastBatch) -> dict[str, torch.Tensor]:
-    """사례별 로그우도 성분: flow(연속 질의, 이산 사슬이 없으면 전부)와 path(상태 사슬), 각 개수.
-    FM이면 flow 자리는 CFM 손실의 −½배다(models/fm.py). 학습 중 cfg_drop이면 흐름 쪽 조건(전략·상태 경로·
-    처치 경로)을 그 확률로 뺀다(NF·FM 공통). 상태·처치 사슬은 전용 인코더로 늘 전략을 본다."""
+    """[상목] 학습 손실을 계산하고 검증에서 어디가 잘 맞는지 확인할 수 있도록, 모델이 실제 경과를 얼마나 잘 설명하는지 연속값·상태 경로·처치 경로·급변 점수별로 평가한다.
+
+    모든 반환 텐서의 모양은 [B]이며, 각 점수의 항 수는 같은 이름에 `_n`을 붙인 키에 저장한다.
+    - `flow`는 generator가 담당하는 질의의 점수다.
+      NF는 log-likelihood, FM은 CFM loss에 −½을 곱한 값을 반환한다.
+    - `path`, `treat`, `abrupt`는 각각 상태 경로, 처치 경로, 급변 점수의 log-likelihood다.
+      각 성분은 해당 모델 옵션을 사용할 때 반환한다.
+    """
+    # 생성 시 classifier-free guidance에 필요한 두 예측을 만들 수 있도록, 흐름을 전략과 상태·처치 경로를 아는 경우와 모르는 경우 모두에서 학습한다.
+    # 예를 들어 cfg_drop이 0.1이면 학습 사례마다 10% 확률로 이 정보를 흐름에 전달할 때 가린다.
+    # 선택된 사례의 전략 ID를 -1(모름)로 바꾼 배치를 흐름 인코더에 넘긴다.
     fb, drop = batch, None
-    if self.training and getattr(self.cfg, "cfg_drop", 0.0) > 0:
-        # 무조건 쪽은 전략 정보를 모두 뺀다: 전략 임베딩 + 흐름에 들어가는 상태·처치 경로(사슬 학습은 그대로)
+    if self.training and getattr(self.cfg, "cfg_drop", 0.0) > 0: # [상목] CFG drop이 0보다 크게 지정된 경우만 작동
         drop = torch.rand(batch.batch_size, device=batch.strategy.device) < self.cfg.cfg_drop
         fb = replace(batch, strategy=torch.where(drop, torch.full_like(batch.strategy, -1), batch.strategy))
+    # 같은 사례에서 흐름에 전달할 상태·처치 경로의 24개 시각을 모두 -1로 가린다.
     unk = lambda x: x if drop is None else torch.where(drop.unsqueeze(-1), torch.full_like(x, -1), x)  # noqa: E731
+
+    # Generator가 실제 관측값을 평가할 수 있도록 각 질의의 조건과 관측값을 같은 순서로 맞춘다.
+    # Generator가 맡은 관측값만 점수에 반영하도록 패딩과 상태 사슬이 담당하는 질의를 제외한다.
     c = self.condition(fb)
     y = torch.gather(batch.query_value, 1, c["perm"])
     fmask = self.flow_mask(c["var"], c["mask"])
@@ -32,26 +43,37 @@ def log_prob_parts(self, batch: ForecastBatch) -> dict[str, torch.Tensor]:
         path = batch.state_path
         if path.shape != (batch.batch_size, N_HOURS):
             raise ValueError("이산 상태 사슬 모델에는 batch.state_path [B, 24]가 필요합니다.")
+        # 전용 상태 인코더는 원본 배치에서 관측 이력과 전략을 읽는다.
+        # 전용 인코더가 없으면 흐름 인코더가 계산한 이력 표현을 공유한다.
         mem, valid = self._state_memory(batch, c)
         s = None
         if self.cfg.abrupt_cond:
             s = batch.abrupt
             if s.shape != (batch.batch_size,):
                 raise ValueError("급변 조건 모델에는 batch.abrupt [B]가 필요합니다.")
+            # 이전 구간의 통계와 이력으로 정규분포의 평균과 표준편차를 구한다.
+            # 관측 급변 점수의 log-likelihood를 계산하고, 유한한 점수만 합산에 포함한다.
             mu, sd = self.states.abrupt_dist(mem, batch.abrupt_pre)
             known = torch.isfinite(s)
             ll = -0.5 * ((torch.nan_to_num(s) - mu) / sd) ** 2 - torch.log(sd) - 0.5 * _LOG_2PI
             out["abrupt"], out["abrupt_n"] = torch.where(known, ll, torch.zeros_like(ll)), known.long()
+        # 관측 상태 경로를 평가한다. 급변 조건을 쓰면 관측 급변 점수 s도 전달한다.
         out["path"], out["path_n"] = self._path_log_prob(mem, valid, path, s)
         if self.treats is not None:
             tp = batch.treat_path
             if tp.shape != (batch.batch_size, N_HOURS):
                 raise ValueError("처치 사슬 모델에는 batch.treat_path [B, 24]가 필요합니다.")
+            # 마지막 관측 처치(treat0)와 관측 상태 경로를 바탕으로 처치 경로를 평가한다.
             out["treat"], out["treat_n"] = self.treats.log_prob(mem, valid, tp, batch.treat0, path)
+            # 질의 시각에 해당하는 처치 정보를 흐름 조건 h에 더한다.
             h = self._with_treat(h, c["time"], unk(tp))
+        # 같은 방식으로 상태 정보를 더한다. 급변 점수 s는 cfg_drop 적용 시에도 전달한다.
         h = self.path_cond(h, c["time"], unk(path), s)
-    gen = None if self.training else torch.Generator().manual_seed(0)  # FM 검증 손실은 같은 τ·z로(NF는 안 씀)
+
+    # FM 평가에는 고정 시드를 써서 같은 배치에서 보간 시각과 시작 잡음을 재현한다.
+    gen = None if self.training else torch.Generator().manual_seed(0)
     out["flow"] = self.flow.loss(y, h, fmask, time=c["time"], var=c["var"], anchor=batch.anchor, generator=gen)
+    # 사례별로 generator 점수에 포함된 질의 수를 센다.
     out["flow_n"] = fmask.sum(-1)
     return out
 ```
