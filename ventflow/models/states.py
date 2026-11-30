@@ -1,19 +1,7 @@
-"""support_state·death의 시간별 이산 상태 사슬(project_plan.md 4.4, 5.2).
+"""환자 이력으로 이후 24시간의 호흡 보조 상태와 처치 경로를 한 시간씩 예측한다.
 
-흐름으로 범주를 내면(연속값 + dequantization 뒤 반올림) 두 가지가 함께 생긴다.
-- 폭이 넓으면 이웃 범주로 질량이 샌다(폭 1에서 death가 매시간 4%).
-- 폭이 좁으면 먼 범주로의 드문 전이(저유량 산소 1 → 침습 환기 4, 생존 → 사망)를 거의 내지 않고,
-  4에서 1로 가는 경로의 중간값이 3(NIV)으로 반올림된다(strategy_v2: 재삽관 0.5% 대 관측 10.5%,
-  유지 24h NIV 17% 대 관측 0.15%).
-그래서 두 변수를 합친 6상태(0..4 support_state, 5 사망)를 시간별 범주 분포로 직접 낸다.
-
-    p(S_1..S_24 | H, a) = Π_h p(S_h | S_<h, H, a)
-
-- 사망(5)은 흡수 상태다. 직전이 사망이면 다음도 사망으로 고정한다(4.4의 사망 단조가 구조로 성립).
-- S_0은 침습 환기(4)다(코호트 정의, anchor와 같다).
-- 모르는 시각(퇴실 뒤 등, -1)은 손실에서 빼고, 다음 시각의 입력으로는 "모름" 토큰을 넣는다.
-- 연속 변수 흐름은 PathConditioner로 경로를 조건으로 받는다: p(Y_연속 | S, H, a).
-  학습은 관측 경로(teacher forcing), 생성은 사슬에서 뽑은 경로다.
+호흡 보조 5종과 사망을 별도 범주로 예측해 범주 사이의 중간값이 생기는 문제를 막는다.
+연속값 generator는 학습 때 관측 상태 경로를, 생성할 때 샘플링한 상태 경로를 조건으로 받는다.
 """
 
 from __future__ import annotations
@@ -36,12 +24,12 @@ TX_UNKNOWN = 4  # 입력 전용
 
 
 def hour_index(t: torch.Tensor) -> torch.Tensor:
-    """질의 시각 t(h) → 경로 위치(0..23). (h−1, h]의 상태는 h시 상태로 본다(4.4의 ⌈t⌉ 규칙)."""
+    """질의 시각에 적용할 상태를 찾기 위해 시간을 경로 인덱스 0~23으로 바꾼다. 예를 들어 1.5시간은 2시간 시점에 해당한다."""
     return (torch.ceil(t).clamp(1, N_HOURS) - 1).long()
 
 
 def carry_alive(path: torch.Tensor) -> torch.Tensor:
-    """사망 뒤 시각의 support_state 자리에 마지막 생존 상태를 채운다(사후 처리에서 어차피 지운다)."""
+    """호흡 보조 출력 칸을 채우기 위해 사망이나 미관측 시각에는 마지막으로 확인된 생존 상태를 이어 쓴다."""
     out = path.clone()
     carry = torch.full_like(path[:, 0], START)
     for h in range(path.shape[1]):
@@ -52,7 +40,7 @@ def carry_alive(path: torch.Tensor) -> torch.Tensor:
 
 
 class CrossBlock(nn.Module):
-    """pre-norm cross-attention + feed-forward. 질의끼리의 self-attention은 없다(긴 질의 집합의 메모리)."""
+    """각 질의가 참조 토큰에서 필요한 정보를 골라 자기 벡터에 반영한다."""
 
     def __init__(self, d: int, n_heads: int, dim_ff: int, dropout: float):
         super().__init__()
@@ -69,6 +57,7 @@ class CrossBlock(nn.Module):
 
 
 class StatePathModel(nn.Module):
+    """시간별 환자 이력 표현을 한 번 계산해 상태 경로 전체에서 재사용한다(path_arch="ctx")."""
     def __init__(self, cfg: ModelConfig):
         super().__init__()
         d = cfg.d_model
@@ -82,27 +71,28 @@ class StatePathModel(nn.Module):
         self.register_buffer("causal", torch.triu(torch.ones(N_HOURS, N_HOURS, dtype=torch.bool), 1), persistent=False)
 
     def context(self, memory: torch.Tensor, memory_valid: torch.Tensor) -> torch.Tensor:
-        """시각별 문맥 [B, 24, d]. 경로와 무관하므로 사례당 한 번 계산한다."""
+        """경로를 샘플링하기 전에 각 시간의 질의가 환자 이력에서 필요한 정보를 읽어 둔다."""
         q = self.time_enc(self.hours).unsqueeze(0).expand(memory.shape[0], -1, -1)
         return self.ctx(q, memory, memory_valid)
 
     @staticmethod
     def previous(path: torch.Tensor) -> torch.Tensor:
-        """시각 h의 입력 = S_{h−1}. 첫 시각은 START, 모르는 칸은 UNKNOWN."""
+        """각 시간을 예측할 때 직전 상태를 입력하도록 경로를 한 칸 민다. 첫 입력은 결정 시점의 침습 환기 상태다."""
         prev = torch.cat([torch.full_like(path[:, :1], START), path[:, :-1]], dim=1)
         return torch.where(prev < 0, torch.full_like(prev, UNKNOWN), prev)
 
     def logits(self, ctx: torch.Tensor, prev: torch.Tensor) -> torch.Tensor:
-        """[N, L, 6]. ctx [N, L, d], prev [N, L]. L ≤ 24(앞에서부터)."""
+        """시간별 환자 이력과 앞선 상태를 바탕으로 다음 상태 6개의 logits를 계산한다."""
         L = prev.shape[1]
         x = self.chain(ctx[:, :L] + self.prev_emb(prev), mask=self.causal[:L, :L])
         lg = self.head(x)
+        # 직전 상태가 사망이면 이번 시간도 사망으로 고정한다.
         forced = torch.full_like(lg, -1e9)
         forced[..., DEAD] = 0.0
-        return torch.where((prev == DEAD).unsqueeze(-1), forced, lg)  # 사망은 흡수 상태
+        return torch.where((prev == DEAD).unsqueeze(-1), forced, lg)
 
     def log_prob(self, ctx: torch.Tensor, path: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """사례별 Σ log p(S_h | S_<h) [B]와 손실에 들어간 시각 수 [B](모르는 칸, 사망 뒤 고정 칸 제외)."""
+        """관측 경로의 log-likelihood와 평가한 시간 수를 계산한다. 미관측 시각과 사망으로 이미 고정된 시각은 제외한다."""
         prev = self.previous(path)
         lp = F.log_softmax(self.logits(ctx, prev), dim=-1)
         ll = lp.gather(-1, path.clamp(min=0).unsqueeze(-1)).squeeze(-1)
@@ -111,7 +101,7 @@ class StatePathModel(nn.Module):
 
     @torch.no_grad()
     def sample(self, ctx: torch.Tensor, u: torch.Tensor) -> torch.Tensor:
-        """경로 [N, 24]. u [N, 24]는 균일 난수(역CDF 추출, 장치와 무관하게 재현된다)."""
+        """주어진 균일 난수 u로 매시간 상태를 뽑고 다음 시간의 입력으로 넘겨 24시간 경로를 만든다."""
         N = ctx.shape[0]
         prev = torch.full((N, N_HOURS), UNKNOWN, dtype=torch.long, device=ctx.device)
         prev[:, 0] = START
@@ -125,12 +115,12 @@ class StatePathModel(nn.Module):
         return path
 
     def probs(self, ctx: torch.Tensor, path: torch.Tensor) -> torch.Tensor:
-        """주어진 경로에서 시각별 다음 상태 분포 [N, 24, 6](점검용)."""
+        """관측 경로를 입력했을 때 시간별 상태 확률이 어떻게 바뀌는지 점검한다."""
         return torch.softmax(self.logits(ctx, self.previous(path)), dim=-1)
 
 
 class AbruptEmbed(nn.Module):
-    """급변 점수 s → d차원. 모르는 값(NaN)은 학습되는 "모름" 벡터."""
+    """급변 점수를 예측 조건에 넣을 벡터로 바꾼다. 점수가 없으면 별도로 학습한 벡터를 쓴다."""
 
     def __init__(self, d: int):
         super().__init__()
@@ -144,30 +134,26 @@ class AbruptEmbed(nn.Module):
 
 
 class AbruptFiLM(nn.Module):
-    """급변 점수 s와 질의 시각 t로 흐름 조건 h를 조절한다: h·(1 + γ) + β, (γ, β) = MLP([s 임베딩, 시각 인코딩]).
-
-    마지막 층을 0으로 시작해 처음에는 h를 그대로 둔다. 시각을 함께 받으므로 발관 직후 몇 시간에만 크게
-    작용하는 것을 배울 수 있고, 곱(γ)이 h 안의 변수 정보와 섞여 변수마다 다른 크기·흔들림을 낼 수 있다.
-    """
+    """급변 점수가 연속값 예측에 미치는 영향이 질의 시각마다 달라질 수 있도록 조건 벡터의 크기와 위치를 조절한다."""
 
     def __init__(self, d: int, horizon: float):
         super().__init__()
         self.s_emb = AbruptEmbed(d)
         self.time_enc = TimeEncoding(d, horizon)
         self.net = nn.Sequential(nn.Linear(2 * d, d), nn.GELU(), nn.Linear(d, 2 * d))
+        # 학습 시작 시 급변 점수가 기존 질의 조건을 바꾸지 않도록 배율 보정과 이동량을 0에서 시작한다.
         nn.init.zeros_(self.net[-1].weight)
         nn.init.zeros_(self.net[-1].bias)
 
     def forward(self, h: torch.Tensor, time: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
-        """h [N, Q, d], time [N, Q], s [N](NaN = 모름) → [N, Q, d]."""
+        """급변 점수와 질의 시각을 함께 읽어 조건 h에 적용할 배율과 이동량을 계산한다."""
         e = self.s_emb(s).unsqueeze(1).expand(-1, h.shape[1], -1)
         gamma, beta = self.net(torch.cat([e, self.time_enc(time)], dim=-1)).chunk(2, dim=-1)
         return h * (1 + gamma) + beta
 
 
 class PathConditioner(nn.Module):
-    """흐름 조건 h에 상태 경로를 넣는다. 질의 시각의 상태 임베딩 + 경로 토큰(24개)에 cross-attention.
-    abrupt_film이면 마지막에 급변 점수 FiLM을 더 건다."""
+    """연속값 generator가 예측 시각의 상태와 24시간 상태 변화에 맞는 값을 만들도록 질의 조건을 갱신한다."""
 
     def __init__(self, cfg: ModelConfig):
         super().__init__()
@@ -182,7 +168,7 @@ class PathConditioner(nn.Module):
         self.register_buffer("hours", torch.arange(1, N_HOURS + 1, dtype=torch.float32), persistent=False)
 
     def forward(self, h: torch.Tensor, time: torch.Tensor, path: torch.Tensor, s: torch.Tensor | None = None) -> torch.Tensor:
-        """h [N, Q, d], time [N, Q], path [N, 24](-1 = 모름), s [N] 급변 점수 → [N, Q, d]."""
+        """각 질의에 해당 시각의 상태를 더한 뒤 Cross-attention으로 나머지 경로 정보도 반영한다."""
         p = torch.where(path < 0, torch.full_like(path, UNKNOWN), path)
         x = h + self.cur(p.gather(1, hour_index(time)))
         if self.s_emb is not None and s is not None:
@@ -194,13 +180,9 @@ class PathConditioner(nn.Module):
         return out
 
 
-# ----------------------------------------------------------------------------- decoder 사슬(v4)
+# 상태와 처치 경로에 사용하는 Transformer decoder
 class ChainLayer(nn.Module):
-    """pre-norm [인과 self-attention(표본 안) → 이력 cross-attention → feed-forward].
-
-    x [B, n, L, d]: 사례 B개 × 표본 n개 × 시각 L. self-attention은 표본마다 따로 하고, cross-attention은
-    사례의 memory 하나를 그 사례의 모든 표본·시각이 함께 본다(memory를 표본 수만큼 복사하지 않는다).
-    """
+    """다음 범주를 예측할 수 있도록 같은 경로의 앞선 토큰과 환자의 관측 이력을 함께 읽는 Transformer decoder 층이다."""
 
     def __init__(self, d: int, n_heads: int, dim_ff: int, dropout: float):
         super().__init__()
@@ -212,9 +194,11 @@ class ChainLayer(nn.Module):
 
     def forward(self, x, mem, mem_valid, causal):
         B, n, L, d = x.shape
+        # 각 표본이 자기 경로의 앞선 시간만 참조하도록 표본별로 Self-attention을 적용한다.
         y = self.n1(x).reshape(B * n, L, d)
         a, _ = self.self_attn(y, y, y, attn_mask=causal, need_weights=False)
         x = x + self.drop(a).reshape(B, n, L, d)
+        # 같은 환자에서 뽑는 모든 표본이 환자 이력의 복사본 없이 같은 memory를 읽도록 묶는다.
         z = self.n2(x).reshape(B, n * L, d)
         c, _ = self.cross_attn(z, mem, mem, key_padding_mask=_safe_padding_mask(mem_valid), need_weights=False)
         x = x + self.drop(c).reshape(B, n, L, d)
@@ -222,11 +206,9 @@ class ChainLayer(nn.Module):
 
 
 class StateDecoder(nn.Module):
-    """p(S_h | S_<h, H, a)를 층마다 이력 memory를 다시 읽는 인과 decoder로 낸다(path_arch = "decoder").
+    """환자 이력과 앞선 상태를 바탕으로 매시간 호흡 보조 상태 또는 사망을 예측한다.
 
-    StatePathModel(path_arch = "ctx")은 시각별 문맥을 cross-attention 한 층으로 한 번만 만들어, 첫 epoch 뒤
-    거의 집단 전이율만 배웠다(strategy_v3: 검증 상태 NLL 0.147 → 최저 0.1395, 범주 Brier skill 0.06–0.14,
-    흐름으로 낸 strategy_v2는 0.18–0.38). 이 decoder는 v2의 support_state 질의가 받던 것과 같은 깊이로 이력을 읽는다.
+    각 Transformer decoder 층이 환자 이력을 다시 읽어 상태 전이에 필요한 정보를 반영한다.
     """
 
     def __init__(self, cfg: ModelConfig):
@@ -238,9 +220,7 @@ class StateDecoder(nn.Module):
         self.head = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, N_STATES))
         if getattr(cfg, "abrupt_cond", False):
             self.s_emb = AbruptEmbed(d)
-            # 급변 점수 예측기 p(s | H, a): 이력 memory의 정적 토큰(전략 포함)에서 정규분포의 평균·로그 표준편차
-            # abrupt_pre_dim > 0이면 t₀ 이전 구간 통계를 정적 토큰 표현 뒤에 이어 붙인다(strategy_v8)
-            # (없으면 예전 구조 그대로: v6·v7 체크포인트의 매개변수 이름이 같아야 읽힌다)
+            # 이전 구간 통계를 쓸 때만 예측기 입력을 넓혀 v6·v7 체크포인트도 읽을 수 있게 한다.
             self.pre_dim = int(getattr(cfg, "abrupt_pre_dim", 0))
             if self.pre_dim:
                 self.abrupt_norm = nn.LayerNorm(d)
@@ -255,7 +235,7 @@ class StateDecoder(nn.Module):
         self.register_buffer("causal", torch.triu(torch.ones(N_HOURS, N_HOURS, dtype=torch.bool), 1), persistent=False)
 
     def abrupt_dist(self, memory: torch.Tensor, pre: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
-        """급변 점수 예측 분포: 평균 [B], 표준편차 [B]. pre [B, abrupt_pre_dim]: t₀ 이전 구간 통계."""
+        """환자 이력의 첫 토큰과 설정에 따라 이전 구간 통계를 사용해 급변 점수 분포의 평균과 표준편차를 구한다."""
         x = memory[:, 0]
         if self.pre_dim:
             x = self.abrupt_norm(x)
@@ -266,7 +246,7 @@ class StateDecoder(nn.Module):
         return out[:, 0], torch.exp(out[:, 1].clamp(-4, 2))
 
     def logits(self, memory, memory_valid, prev: torch.Tensor, s: torch.Tensor | None = None) -> torch.Tensor:
-        """prev [B, n, L], s [B, n] 급변 점수(없으면 무시) → [B, n, L, 6]."""
+        """시간과 직전 상태를 입력해 각 시각의 상태 6개에 대한 logits를 계산한다."""
         L = prev.shape[-1]
         x = self.time_enc(self.hours[:L]) + self.prev_emb(prev)
         if self.s_emb is not None and s is not None:
@@ -274,12 +254,14 @@ class StateDecoder(nn.Module):
         for layer in self.layers:
             x = layer(x, memory, memory_valid, self.causal[:L, :L])
         lg = self.head(x)
+        # 직전 상태가 사망이면 이번 시간도 사망으로 고정한다.
         forced = torch.full_like(lg, -1e9)
         forced[..., DEAD] = 0.0
         return torch.where((prev == DEAD).unsqueeze(-1), forced, lg)
 
     def log_prob(self, memory, memory_valid, path: torch.Tensor, s: torch.Tensor | None = None
                  ) -> tuple[torch.Tensor, torch.Tensor]:
+        """관측 상태를 다음 시간의 입력으로 사용해 상태 경로의 log-likelihood와 평가한 시간 수를 계산한다."""
         prev = StatePathModel.previous(path)
         lp = F.log_softmax(self.logits(memory, memory_valid, prev.unsqueeze(1),
                                        None if s is None else s.unsqueeze(1))[:, 0], dim=-1)
@@ -290,16 +272,17 @@ class StateDecoder(nn.Module):
     @torch.no_grad()
     def sample(self, memory, memory_valid, u: torch.Tensor, s: torch.Tensor | None = None,
                first_allowed: torch.Tensor | None = None) -> torch.Tensor:
-        """u [B, n, 24] 균일 난수, s [B, n] 급변 점수 → 경로 [B, n, 24].
+        """앞서 뽑은 상태를 다음 시간의 입력으로 넘겨 24시간 상태 경로를 생성한다.
 
-        first_allowed [B, 6] bool: 주면 첫 시각(+1h) 상태를 이 집합으로 제한해 다시 정규화한다. 사슬이 자기회귀라
-        이후 시각은 그대로 이어 뽑으므로 p(S | H, S_1 ∈ 집합)에서 정확히 뽑는다(버리는 표본 없음)."""
+        발관·유지 시나리오에 맞는 경로를 바로 뽑도록 first_allowed [B, 6]으로 첫 1시간의 허용 상태를 지정할 수 있다.
+        """
         B, n, _ = u.shape
         prev = torch.full((B, n, N_HOURS), UNKNOWN, dtype=torch.long, device=u.device)
         prev[..., 0] = START
         path = torch.empty((B, n, N_HOURS), dtype=torch.long, device=u.device)
         for h in range(N_HOURS):
             p = torch.softmax(self.logits(memory, memory_valid, prev[..., : h + 1], s)[..., h, :], dim=-1)
+            # 첫 시간에는 시나리오에 맞는 상태만 남기고, 남은 확률의 합을 1로 맞춘다.
             if h == 0 and first_allowed is not None:
                 p = p * first_allowed.unsqueeze(1).to(p.dtype)
                 p = p / p.sum(-1, keepdim=True).clamp(min=1e-12)
@@ -311,7 +294,7 @@ class StateDecoder(nn.Module):
 
     @torch.no_grad()
     def first_probs(self, memory, memory_valid, s: torch.Tensor | None = None) -> torch.Tensor:
-        """첫 시각(+1h) 상태 분포 [B, 6]. 상태 제약 조건화에서 p(S_1 ∈ 집합 | H)(전략의 확률) 진단에 쓴다."""
+        """시나리오별 허용 상태에 확률이 얼마나 있는지 확인할 수 있도록 제약을 적용하기 전 첫 1시간의 상태 확률을 반환한다."""
         B = memory.shape[0]
         prev = torch.full((B, 1, 1), START, dtype=torch.long, device=memory.device)
         sb = None if s is None else s[:, :1]
@@ -319,12 +302,7 @@ class StateDecoder(nn.Module):
 
 
 class TreatDecoder(nn.Module):
-    """처치 사슬 p(T_h | T_<h, S, H, a): 시간별 처치 범주(진정제 + 2·승압제)를 인과 decoder로 낸다(strategy_v9).
-
-    시각 h의 입력은 시각 임베딩 + 직전 처치(h = 1이면 t₀ 직전 1시간 창의 처치, 이력) + 그 시각의 상태 S_h다.
-    상태 경로를 먼저 뽑고 그 경로를 조건으로 처치 경로를 뽑는다. 층마다 이력 memory를 다시 읽는다(StateDecoder와 같은 층).
-    사망 뒤와 관측 끝 뒤(상태 −1) 시각은 학습에서 뺀다.
-    """
+    """환자 이력, 이전 처치, 현재 시각까지의 상태를 바탕으로 매시간 진정제와 승압제의 사용 조합을 예측한다."""
 
     def __init__(self, cfg: ModelConfig):
         super().__init__()
@@ -338,7 +316,7 @@ class TreatDecoder(nn.Module):
         self.register_buffer("causal", torch.triu(torch.ones(N_HOURS, N_HOURS, dtype=torch.bool), 1), persistent=False)
 
     def logits(self, memory, memory_valid, prev: torch.Tensor, cur_state: torch.Tensor) -> torch.Tensor:
-        """prev [B, n, L](0..3, 4 모름), cur_state [B, n, L](0..5, 6 모름) → [B, n, L, 4]."""
+        """시간, 직전 처치, 해당 시간의 상태를 모아 각 시각의 처치 4개 범주에 대한 logits를 계산한다."""
         L = prev.shape[-1]
         x = self.time_enc(self.hours[:L]) + self.prev_emb(prev) + self.state_emb(cur_state)
         for layer in self.layers:
@@ -347,7 +325,7 @@ class TreatDecoder(nn.Module):
 
     @staticmethod
     def previous(tpath: torch.Tensor, t0: torch.Tensor) -> torch.Tensor:
-        """[..., 24] 처치 경로, t0 [...] t₀ 직전 창의 처치 → 시각별 직전 처치(모름 4)."""
+        """첫 예측에는 결정 직전의 처치를 주고, 이후 예측에는 한 시간 앞선 처치를 준다."""
         first = torch.where(t0 < 0, torch.full_like(t0, TX_UNKNOWN), t0).unsqueeze(-1)
         prev = torch.cat([first, tpath[..., :-1]], dim=-1)
         return torch.where(prev < 0, torch.full_like(prev, TX_UNKNOWN), prev)
@@ -357,7 +335,7 @@ class TreatDecoder(nn.Module):
         return torch.where(spath < 0, torch.full_like(spath, UNKNOWN), spath)
 
     def log_prob(self, memory, memory_valid, tpath, t0, spath) -> tuple[torch.Tensor, torch.Tensor]:
-        """tpath [B, 24](−1 모름), t0 [B], spath [B, 24] → 사례별 로그우도 [B], 항 수 [B]."""
+        """관측 처치 경로의 log-likelihood와 평가한 시간 수를 계산한다. 상태나 처치가 미관측이거나 사망 상태인 시각은 제외한다."""
         prev = self.previous(tpath, t0)
         lp = F.log_softmax(self.logits(memory, memory_valid, prev.unsqueeze(1), self._state_in(spath).unsqueeze(1))[:, 0], dim=-1)
         ll = lp.gather(-1, tpath.clamp(min=0).unsqueeze(-1)).squeeze(-1)
@@ -367,9 +345,10 @@ class TreatDecoder(nn.Module):
     @torch.no_grad()
     def sample(self, memory, memory_valid, u: torch.Tensor, t0: torch.Tensor, spath: torch.Tensor,
                fixed: torch.Tensor | None = None) -> torch.Tensor:
-        """u [B, n, 24] 균일 난수, t0 [B], spath [B, n, 24] → 처치 경로 [B, n, 24](사망 뒤 −1).
+        """먼저 생성한 상태 경로를 바탕으로 처치를 한 시간씩 뽑는다.
 
-        fixed [B, 24](−1 = 자유): 주면 그 시각의 처치를 그 값으로 둔다(처치를 지정한 생성, 해석은 보고서 한계 참고)."""
+        지정한 처치의 경과를 살펴보려면 fixed [B, 24]에 해당 범주를 넣는다. 값이 −1인 시각은 모델이 뽑는다.
+        """
         B, n, _ = u.shape
         first = torch.where(t0 < 0, torch.full_like(t0, TX_UNKNOWN), t0)
         prev = torch.full((B, n, N_HOURS), TX_UNKNOWN, dtype=torch.long, device=u.device)

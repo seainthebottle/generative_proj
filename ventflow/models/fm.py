@@ -128,11 +128,11 @@ def gp_covariance(time: torch.Tensor, var: torch.Tensor, mask: torch.Tensor, rho
                   mix: torch.Tensor | None = None) -> torch.Tensor:
     """상관 원천 분포 p = N(0, Σ)의 공분산 Σ [N, Q, Q](fm_noise = "gp", 모듈 설명 참고).
 
-    time [N, Q](h), var [N, Q](변수 번호), mask [N, Q](True = 흐름 질의), rho·ell [V](변수별 공통 성분 비율, AR(1)
-    시간 척도 h), nugget [V](η_v, None이면 0). 같은 변수의 서로 다른 흐름 질의끼리
+    time [N, Q](h), var [N, Q](변수 번호), mask [N, Q](True = flow 질의), rho·ell [V](변수별 공통 성분 비율, AR(1)
+    시간 척도 h), nugget [V](η_v, None이면 0). 같은 변수의 서로 다른 flow 질의끼리
     K = (1 - η_v)·[ρ_v + (1 - ρ_v)·exp(-|Δt|/ℓ_v)], 대각 1, 그 밖의 짝은 0, mask 밖 질의는 단위 행렬 행이다.
     반환 Σ = (1 - δ)·K + δ·I(대각 1). K는 (1 - η)·(상수 커널 + 지수 커널) + η·I라 양의 준정부호다.
-    mix [V, V](M = R^(1/2), 행 노름 1)를 주면 흐름 질의의 모든 짝에 대해 K = Σ_w M[v_k, w]·M[v_j, w]·K_w(Δt)
+    mix [V, V](M = R^(1/2), 행 노름 1)를 주면 flow 질의의 모든 짝에 대해 K = Σ_w M[v_k, w]·M[v_j, w]·K_w(Δt)
     (linear model of coregionalization). K_w는 변수 w의 위 커널(nugget 포함, 대각 1)이다.
     """
     v = var.clamp(0, rho.shape[0] - 1)
@@ -375,7 +375,7 @@ class FMGenerator(ContinuousGenerator):
     def decode(self, z: torch.Tensor, h: torch.Tensor, fmask: torch.Tensor, *, time: torch.Tensor | None = None,
                var: torch.Tensor | None = None, anchor: torch.Tensor | None = None,
                h_null: torch.Tensor | None = None, w: float = 1.0) -> torch.Tensor:
-        """독립 표준 정규 ε(인자 z) [N, Q] → 원천 X_0 ~ p → 흐름 ODE 적분(X_1 - μ 공간, 식 3.19) → μ를 더한
+        """독립 표준 정규 ε(인자 z) [N, Q] → 원천 X_0 ~ p → flow ODE 적분(X_1 - μ 공간, 식 3.19) → μ를 더한
         X_1 [N, Q]."""
         x_0 = self.base_noise(z, time, var, fmask)  # X_0 ~ p
         x_1 = integrate(self.field, x_0, h, fmask, self.steps, h_null, w)  # X_1 - μ 공간의 표본

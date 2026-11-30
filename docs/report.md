@@ -7,7 +7,7 @@
 - 독자는 프로젝트 이력을 모른다: 내부 버전 이름·실행 이름·파일 경로·내부 용어를 본문에 쓰지 않는다.
 - 주요 용어(임상·인과추론·ML)는 한국어로 옮기지 않고 영어로 쓴다(extubation, counterfactual, treatment, conditioning 등).
 - 최종 FM은 GP base noise에 변수 간 상관(linear model of coregionalization)을 넣은 구성. 상태·처치 사슬은 검증 손실 최저 epoch,
-  흐름은 cosine 학습률 60 epoch의 마지막 가중치(두 성분은 매개변수를 공유하지 않음). 목표 1·2(LOCF·NF 비교 포함)는 test split(extubation 247건,
+  연속값 generator는 cosine 학습률 60 epoch의 마지막 가중치(두 성분은 매개변수를 공유하지 않음). 목표 1·2(LOCF·NF 비교 포함)는 test split(extubation 247건,
   유지 4,290건), 목표 3·4는 validation split, 사례당 표본 100개(2026-11-29).
 -->
 
@@ -161,9 +161,9 @@ $$
 
 ### A.4 Flow Matching Generator
 
-Flow Matching(FM; Lipman et al., 2023)도 noise를 데이터로 옮기는 생성 모델이지만, 변환 $f$를 직접 정의하지 않는다. 대신 FM은 noise에서 데이터로 흘러가는 velocity field를 학습하고, 생성할 때 그 흐름을 따라간다.
+Flow Matching(FM; Lipman et al., 2023)도 noise를 데이터로 옮기는 생성 모델이지만, 변환 $f$를 직접 정의하지 않는다. 대신 FM은 noise에서 데이터로 흘러가는 velocity field를 학습하고, 생성할 때 그 velocity field를 따라간다.
 
-이 절의 기호는 Lipman et al.(2024, *Flow Matching Guide and Code*)을 따르고, 부록 C의 코드 주석도 같은 기호와 그 책의 식 번호를 쓴다. 이 절에서 "식 2.9"처럼 점이 있는 식 번호와 정리·명제·§ 번호는 그 책의 것이고, "식 3"은 이 보고서의 것이다. 원천(source) 분포에서 뽑은 noise를 $X_0 \sim p$, 목표(target)인 answer를 $X_1 = y \sim q$, 둘을 잇는 경로 위의 점을 $X_\tau$, 학습하는 velocity field를 $u^\theta_\tau$로 쓴다. A.3의 NF에서 $z$는 잠재 변수였지만, FM에서는 원천 쪽 끝점이므로 $X_0$로 구분한다. 흐름의 시각은 임상 시각 $t$와 겹치지 않도록 책의 $t$ 대신 $\tau \in [0, 1]$로 쓴다. 조건은 ProFITi와 같은 query별 조건 embedding $x = (x_1, \dots, x_K)$이다(코드의 `h`).
+이 절의 기호는 Lipman et al.(2024, *Flow Matching Guide and Code*)을 따르고, 부록 C의 코드 주석도 같은 기호와 그 책의 식 번호를 쓴다. 이 절에서 "식 2.9"처럼 점이 있는 식 번호와 정리·명제·§ 번호는 그 책의 것이고, "식 3"은 이 보고서의 것이다. 원천(source) 분포에서 뽑은 noise를 $X_0 \sim p$, 목표(target)인 answer를 $X_1 = y \sim q$, 둘을 잇는 경로 위의 점을 $X_\tau$, 학습하는 velocity field를 $u^\theta_\tau$로 쓴다. A.3의 NF에서 $z$는 잠재 변수였지만, FM에서는 원천 쪽 끝점이므로 $X_0$로 구분한다. Flow의 시각은 임상 시각 $t$와 겹치지 않도록 책의 $t$ 대신 $\tau \in [0, 1]$로 쓴다. 조건은 ProFITi와 같은 query별 조건 embedding $x = (x_1, \dots, x_K)$이다(코드의 `h`).
 
 FM의 학습 방식은 다음과 같다. FM은 $X_0$와 $X_1$을 직선 $X_\tau = \tau X_1 + (1-\tau) X_0$로 잇고(같은 책 식 2.3·4.48), 이 직선 위의 한 점 $X_\tau$에서 신경망 $u^\theta_\tau(\cdot \mid x)$가 직선의 속도 $X_1 - X_0$(식 4.33)를 맞히게 한다. 손실 함수는 다음의 regression loss(conditional flow matching, CFM loss)이다(식 2.9, 조건부 형태는 식 4.86).
 
@@ -171,9 +171,9 @@ $$
 \mathcal{L}_{\text{CFM}}(\theta) := \mathbb{E}_{\tau\sim U[0,1],\ X_0\sim p,\ (x, X_1)\sim q}\ \sum_{k=1}^{K}\Big(u^\theta_\tau(X_\tau \mid x)_k - \big(X_{1,k} - X_{0,k}\big)\Big)^2 .
 $$
 
-이 loss의 gradient는 계산할 수 없는 주변 velocity $u_\tau(X_\tau) = \mathbb{E}[X_1 - X_0 \mid X_\tau]$에 대한 regression loss의 gradient와 같다(정리 4, 식 4.34). 실제로는 사례마다 $\tau$와 $X_0$를 하나씩 뽑아 이 기댓값을 Monte Carlo로 추정한다. 생성할 때 모델은 $X_0$에서 출발해 흐름 ODE $d\psi_\tau/d\tau = u^\theta_\tau(\psi_\tau \mid x)$, $\psi_0 = X_0$(식 3.19)를 $\tau = 0$부터 1까지 midpoint method(16단계, §3.4.2)로 numerical integration해 $X_1 = \psi_1(X_0)$를 얻는다.
+이 loss의 gradient는 계산할 수 없는 주변 velocity $u_\tau(X_\tau) = \mathbb{E}[X_1 - X_0 \mid X_\tau]$에 대한 regression loss의 gradient와 같다(정리 4, 식 4.34). 실제로는 사례마다 $\tau$와 $X_0$를 하나씩 뽑아 이 기댓값을 Monte Carlo로 추정한다. 생성할 때 모델은 $X_0$에서 출발해 flow ODE $d\psi_\tau/d\tau = u^\theta_\tau(\psi_\tau \mid x)$, $\psi_0 = X_0$(식 3.19)를 $\tau = 0$부터 1까지 midpoint method(16단계, §3.4.2)로 numerical integration해 $X_1 = \psi_1(X_0)$를 얻는다.
 
-FM은 신경망이 invertible할 필요가 없어 구조를 자유롭게 고를 수 있다. 그 대신 이 실험의 FM은 식 3과 같은 exact likelihood를 계산해 최적화하지 않는다. 흐름 모델도 instantaneous change of variables(같은 책 식 3.31)로 likelihood를 계산할 수는 있지만, ODE를 거꾸로 적분하고 trace를 추정해야 해서(식 3.32–3.35) 학습과 epoch 선택에는 CFM loss를 썼다. 같은 $(x, X_\tau, \tau)$에서도 데이터마다 정답 속도가 다르므로, CFM loss는 아무리 학습해도 0이 되지 않고 데이터에 내재된 noise의 분산만큼 남는다. 그래서 생성 분포의 중심이 조금 어긋나는 systematic bias는 loss 전체에서 차지하는 비중이 작고, velocity field의 구조가 중심을 옮기는 정보(예: 측정 패턴)를 쓸 수 있으면 그 치우침이 잘 바로잡히지 않는다. 본 FM generator에서 성능 향상을 위해 변경한 세 요소와 그 이유는 다음 표와 같고, 각각의 이론적 근거는 A.4.1–A.4.3에서 설명한다.
+FM은 신경망이 invertible할 필요가 없어 구조를 자유롭게 고를 수 있다. 그 대신 이 실험의 FM은 식 3과 같은 exact likelihood를 계산해 최적화하지 않는다. FM 모델도 instantaneous change of variables(같은 책 식 3.31)로 likelihood를 계산할 수는 있지만, ODE를 거꾸로 적분하고 trace를 추정해야 해서(식 3.32–3.35) 학습과 epoch 선택에는 CFM loss를 썼다. 같은 $(x, X_\tau, \tau)$에서도 데이터마다 정답 속도가 다르므로, CFM loss는 아무리 학습해도 0이 되지 않고 데이터에 내재된 noise의 분산만큼 남는다. 그래서 생성 분포의 중심이 조금 어긋나는 systematic bias는 loss 전체에서 차지하는 비중이 작고, velocity field의 구조가 중심을 옮기는 정보(예: 측정 패턴)를 쓸 수 있으면 그 치우침이 잘 바로잡히지 않는다. 본 FM generator에서 성능 향상을 위해 변경한 세 요소와 그 이유는 다음 표와 같고, 각각의 이론적 근거는 A.4.1–A.4.3에서 설명한다.
 
 | 변경한 요소 | 내용 | 이유 |
 |---|---|---|
@@ -203,7 +203,7 @@ $g_\theta$는 query $k$ 자신의 값과 조건만 보는 pointwise 네트워크
 
 Lipman et al.(2024)의 기본 원천은 query마다 독립인 $X_0 \sim \mathcal{N}(0, I)$(식 2.9)이다. 그런데 이 원천에서는 "1시간 전 값과 지금 값이 비슷하다" 같은 시간 상관을 velocity field가 처음부터 만들어야 하고, A.4.1의 mixing만으로는 부족해 생성 경로가 실제보다 시간마다 따로 흔들렸다. 그래서 원천 자체에 같은 변수의 시간 상관을 넣었다.
 
-CFM의 학습 목적은 원천 분포 $p$가 표준 Gaussian이 아니어도 성립한다. 필요한 조건은 학습과 생성에서 같은 $p$를 쓰고, $X_0$가 조건 $x$가 주어졌을 때 $X_1$과 독립(독립 coupling $\pi_{0,1} = p \otimes q$, 식 4.3)이라는 것, 그리고 $p$가 어디서나 양인 매끄러운 밀도라는 것이다(정리 6의 조건). 그러면 $u^\theta_\tau$가 CFM loss를 최소화할 때 $X_0 \sim p(\cdot \mid x)$에서 출발한 흐름의 끝은 $q(X_1 \mid x)$를 따른다. 이 실험은 같은 변수 $v$의 query끼리 공분산이
+CFM의 학습 목적은 원천 분포 $p$가 표준 Gaussian이 아니어도 성립한다. 필요한 조건은 학습과 생성에서 같은 $p$를 쓰고, $X_0$가 조건 $x$가 주어졌을 때 $X_1$과 독립(독립 coupling $\pi_{0,1} = p \otimes q$, 식 4.3)이라는 것, 그리고 $p$가 어디서나 양인 매끄러운 밀도라는 것이다(정리 6의 조건). 그러면 $u^\theta_\tau$가 CFM loss를 최소화할 때 $X_0 \sim p(\cdot \mid x)$에서 출발해 ODE를 적분한 결과은 $q(X_1 \mid x)$를 따른다. 이 실험은 같은 변수 $v$의 query끼리 공분산이
 
 $$
 \mathrm{Cov}(X_{0,k}, X_{0,j}) = \rho_v + (1 - \rho_v)\exp\!\big(-\lvert t_k - t_j\rvert/\ell_v\big)
@@ -528,7 +528,7 @@ Validation split의 extubation 사례가 302건으로 적고, 각 실험 비교�
 
 ## 부록 C. 핵심 코드 (각주 포함)
 
-전체 코드는 https://github.com/seainthebottle/generative_proj 에 있다. 이 부록은 그중 핵심 코드를 별도 문서(appendix_code.md)로 첨부한다. 핵심 소스를 그대로 옮기고, 주요 구성 요소별로 묶어 묶음과 항목마다 본문과 연결되는 각주를 달았다. 구성은 C.1 전체 모델 구성(log-likelihood의 분해, state → treatment → 임상 변수의 generative order), C.2 conditional normalizing flow(element-wise conditional affine, SITA와 row diagonal dominance, Shiesh, conditional triangular flow, exact density 식 3), C.3 conditional Flow Matching(CFM loss, 흐름 ODE 적분과 classifier-free guidance, query별 중심과 잔차 mixing, Gaussian process 원천 분포), C.4 결정 conditioning과 g-computation(첫 state 제약, state-constrained conditioning, treatment를 지정한 생성)이다.
+전체 코드는 https://github.com/seainthebottle/generative_proj 에 있다. 이 부록은 그중 핵심 코드를 별도 문서(appendix_code.md)로 첨부한다. 핵심 소스를 그대로 옮기고, 주요 구성 요소별로 묶어 묶음과 항목마다 본문과 연결되는 각주를 달았다. 구성은 C.1 전체 모델 구성(log-likelihood의 분해, state → treatment → 임상 변수의 generative order), C.2 conditional normalizing flow(element-wise conditional affine, SITA와 row diagonal dominance, Shiesh, conditional triangular flow, exact density 식 3), C.3 conditional Flow Matching(CFM loss, flow ODE 적분과 classifier-free guidance, query별 중심과 잔차 mixing, Gaussian process 원천 분포), C.4 결정 conditioning과 g-computation(첫 state 제약, state-constrained conditioning, treatment를 지정한 생성)이다.
 
 ## 부록 D. 참고문헌
 

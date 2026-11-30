@@ -43,8 +43,8 @@ GROUPS = [
      [
          ("학습: CFM loss", "ventflow/models/fm.py", ["cfm_loss", "FMGenerator.loss"],
           "직선 경로 X_τ = τ·X_1 + (1−τ)·X_0 위에서 목표 속도 X_1 − X_0를 regression으로 배운다(같은 책 식 2.9·4.86). FMGenerator.loss는 마지막 관측값 μ를 빼고(부록 A.4.2) 원천 분포 변환을 넘긴다."),
-         ("생성: 흐름 ODE 적분과 classifier-free guidance", "ventflow/models/fm.py", ["integrate", "FMGenerator.decode"],
-          "흐름 ODE(식 3.19)를 midpoint method로 적분한다(§3.4.2). 조건을 모두 가린 embedding h_null을 주면 classifier-free guidance로 (1 − w)·u^θ(·|∅) + w·u^θ(·|c)를 쓴다(식 4.93). FMGenerator.decode는 원천 X_0를 뽑아 적분한 뒤 μ를 더한다."),
+         ("생성: flow ODE 적분과 classifier-free guidance", "ventflow/models/fm.py", ["integrate", "FMGenerator.decode"],
+          "Flow ODE(식 3.19)를 midpoint method로 적분한다(§3.4.2). 조건을 모두 가린 embedding h_null을 주면 classifier-free guidance로 (1 − w)·u^θ(·|∅) + w·u^θ(·|c)를 쓴다(식 4.93). FMGenerator.decode는 원천 X_0를 뽑아 적분한 뒤 μ를 더한다."),
          ("Query별 중심과 잔차 mixing", "ventflow/models/fm.py", ["MixVelocityField"],
           "분포의 중심은 query 자신의 값과 조건만 보는 pointwise 네트워크 g가 정하고, query 사이의 상관은 평균 head m으로 중심을 뺀 잔차 X_τ,j − τ·m(h_j)에 거는 유계 선형 mixing이 맡는다. 측정 패턴은 mixing 계수에만 들어가고 평균이 0인 잔차에 곱해지므로 분포의 중심을 옮기지 못한다(부록 A.4.1)."),
          ("Gaussian process 원천 분포", "ventflow/models/fm.py", ["gp_covariance", "coregionalization_mix"],
