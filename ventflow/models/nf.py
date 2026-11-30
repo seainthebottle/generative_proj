@@ -3,9 +3,8 @@
 출처: Yalavarthy et al., "Probabilistic Forecasting of Irregularly Sampled Time Series with Missing Values via Conditional Normalizing Flows" (ProFITi). 
 질의 집합 Y = {(t_k, c_k, y_k)}의 공동 분포 p(Y | H)를, 질의별 조건 h_k로 매개한 가역 변환 z = f(y; h)와 표준정규 기저 분포로 표현한다.
 
-Flow는 다음 세 구성요소로 이루어지며, 이 파일도 같은 순서의 구획으로 나뉜다.
-한 블록 = [1] Conditional affine --> [2] SITA --> [3] Shiesh. 블록을 cfg.n_flow_blocks개 쌓고, 마지막에
-Conditional affine을 하나 더 둔다(ConditionalTriangularFlow).
+[상목] Flow는 다음 세 구성요소로 이루어지며, 이 파일도 같은 순서의 구획으로 나뉜다.
+한 블록 = [1] Conditional affine --> [2] SITA --> [3] Shiesh. 블록을 cfg.n_flow_blocks개 쌓고, 마지막에 Conditional affine을 하나 더 둔다(ConditionalTriangularFlow).
 [1] Conditional affine(논문 식 14의 EL): z_k = y_k · exp(s(h_k)) + t(h_k). 원소별로 늘이고 옮긴다.
 [2] SITA(sorted invertible triangular attention, 식 8–10): z = A y. A는 h로만 만든 하삼각 행렬이고 대각은 양수라
   가역이며 log|det| = Σ log A_kk. 질의를 (시각, 변수 ID) 순으로 정렬해 삼각 구조의 순서를 고정한다.
