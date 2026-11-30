@@ -234,3 +234,10 @@ python -m ventflow.review.export --runs strategy_v10 strategy_v9
 - event 예측 비율·Brier(`heldout_events_*.csv`). 호흡부전 보정은 `_abgobs` 행으로
 - 연속 변수 CRPS(`heldout_forecast_*.csv`)
 - guidance: 버린 비율·ESS(`guidance_diagnostics_*.csv`)
+
+## 2026-11-30 급변 손실 가중치 40
+
+- `experiment/abrupt-weight` (`fa42bf6`)의 비교 스크립트 설정에서 급변 손실 가중치를 40으로 설정해 `abrupt_weight_40`을 학습했다. NF, 전략 직접 조건화, 이산 호흡 지원 상태, 급변 변수 HR·MAP·SpO₂, `--abrupt-pre --no-abrupt-film --derived-inputs all`, 시드 7을 사용했다.
+- 환자 수 제한 없이 CUDA에서 학습했다. 최대 80 epoch 설정에서 44 epoch까지 실행됐고, 학습 보고서의 최고 체크포인트는 39 epoch였다.
+- 검증 분할의 발관 사례를 환자별 화면에서 살펴봤을 때 급변 경과에서 뚜렷한 개선이 보이지 않았다. 정성적 검토 결과이며, 동일 설정의 가중치 1·20과 정량 비교는 수행하지 않았다.
+- 로컬 산출물은 실험 worktree의 `outputs/abrupt_weight_40/{model.pt,report.json}` 및 `outputs/review/abrupt_weight_40_val.html`에 있다.
