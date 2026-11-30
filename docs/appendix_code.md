@@ -22,18 +22,18 @@ def log_prob_parts(self, batch: ForecastBatch) -> dict[str, torch.Tensor]:
     - `path`, `treat`, `abrupt`는 각각 상태 경로, 처치 경로, 급변 점수의 log-likelihood다.
       각 성분은 해당 모델 옵션을 사용할 때 반환한다.
     """
-    # 생성 시 classifier-free guidance에 필요한 두 예측을 만들 수 있도록, 흐름을 전략과 상태·처치 경로를 아는 경우와 모르는 경우 모두에서 학습한다.
-    # 예를 들어 cfg_drop이 0.1이면 학습 사례마다 10% 확률로 이 정보를 흐름에 전달할 때 가린다.
-    # 선택된 사례의 전략 ID를 -1(모름)로 바꾼 배치를 흐름 인코더에 넘긴다.
+    # 생성 시 classifier-free guidance에 필요한 두 예측을 만들 수 있도록, 연속값 generator를 전략과 상태·처치 경로를 아는 경우와 모르는 경우 모두에서 학습한다.
+    # 예를 들어 cfg_drop이 0.1이면 학습 사례마다 10% 확률로 이 정보를 generator에 전달할 때 가린다.
+    # 선택된 사례의 전략 ID를 -1(모름)로 바꾼 배치를 연속값 generator의 인코더에 넘긴다.
     fb, drop = batch, None
     if self.training and getattr(self.cfg, "cfg_drop", 0.0) > 0: # [상목] CFG drop이 0보다 크게 지정된 경우만 작동
         drop = torch.rand(batch.batch_size, device=batch.strategy.device) < self.cfg.cfg_drop
         fb = replace(batch, strategy=torch.where(drop, torch.full_like(batch.strategy, -1), batch.strategy))
-    # 같은 사례에서 흐름에 전달할 상태·처치 경로의 24개 시각을 모두 -1로 가린다.
+    # 같은 사례에서 generator에 전달할 상태·처치 경로의 24개 시각을 모두 -1로 가린다.
     unk = lambda x: x if drop is None else torch.where(drop.unsqueeze(-1), torch.full_like(x, -1), x)  # noqa: E731
 
     # Generator가 실제 관측값을 평가할 수 있도록 각 질의의 조건과 관측값을 같은 순서로 맞춘다.
-    # Generator가 맡은 관측값만 점수에 반영하도록 패딩과 상태 사슬이 담당하는 질의를 제외한다.
+    # Generator가 맡은 관측값만 점수에 반영하도록 패딩과 상태 사슬이 담당하는 질의는 제외한다.
     c = self.condition(fb)
     y = torch.gather(batch.query_value, 1, c["perm"])
     fmask = self.flow_mask(c["var"], c["mask"])
@@ -44,7 +44,7 @@ def log_prob_parts(self, batch: ForecastBatch) -> dict[str, torch.Tensor]:
         if path.shape != (batch.batch_size, N_HOURS):
             raise ValueError("이산 상태 사슬 모델에는 batch.state_path [B, 24]가 필요합니다.")
         # 전용 상태 인코더는 원본 배치에서 관측 이력과 전략을 읽는다.
-        # 전용 인코더가 없으면 흐름 인코더가 계산한 이력 표현을 공유한다.
+        # 전용 인코더가 없으면 연속값 generator의 인코더가 계산한 이력 표현을 공유한다.
         mem, valid = self._state_memory(batch, c)
         s = None
         if self.cfg.abrupt_cond:
@@ -65,7 +65,7 @@ def log_prob_parts(self, batch: ForecastBatch) -> dict[str, torch.Tensor]:
                 raise ValueError("처치 사슬 모델에는 batch.treat_path [B, 24]가 필요합니다.")
             # 마지막 관측 처치(treat0)와 관측 상태 경로를 바탕으로 처치 경로를 평가한다.
             out["treat"], out["treat_n"] = self.treats.log_prob(mem, valid, tp, batch.treat0, path)
-            # 질의 시각에 해당하는 처치 정보를 흐름 조건 h에 더한다.
+            # 질의 시각에 해당하는 처치 정보를 generator 조건 h에 더한다.
             h = self._with_treat(h, c["time"], unk(tp))
         # 같은 방식으로 상태 정보를 더한다. 급변 점수 s는 cfg_drop 적용 시에도 전달한다.
         h = self.path_cond(h, c["time"], unk(path), s)
@@ -86,30 +86,50 @@ def log_prob_parts(self, batch: ForecastBatch) -> dict[str, torch.Tensor]:
 
 ```python
 def _sample_with_states(self, batch, c, z, h, mask, n, generator, first_allowed=None, h_null=None) -> torch.Tensor:
-    """경로를 뽑고, 그 경로를 조건으로 연속 질의를 흐름에서 뽑은 뒤 상태 질의 자리를 채운다. [n·B, Q]"""
+    """한 환자의 상태·처치 경로와 연속 임상 변수가 서로 맞물린 미래 표본을 만든다.
+
+    상태 경로를 먼저 뽑고, 처치 모델이 있으면 그 상태 경로를 보고 처치 경로를 뽑는다.
+    Generator가 두 경로를 조건으로 연속값을 뽑으면, 상태와 사망 값까지 합쳐 정렬된 질의 순서로 반환한다 [n·B, Q].
+    """
+    # 급변 조건을 켠 모델은 급변 점수를 먼저 정해 이후 상태와 연속값 생성에 같은 점수를 쓴다.
     s = self.draw_abrupt(batch, n, generator, cond=c) if self.cfg.abrupt_cond else None
+    # 예측 1시간 뒤부터 상태를 이어 뽑는다. 발관·유지에 맞는 첫 상태를 지정했다면 첫 시간에 적용한다.
     path = self.sample_paths(batch, n, generator, cond=c, s=s, first_allowed=first_allowed)
+
+    # 환자마다 n개 표본을 뽑으므로 각 표본에 같은 질의 시각과 변수 목록을 붙인다.
     time, var = self._expand(c["time"], n), self._expand(c["var"], n)
+    # 호흡 보조 상태와 사망은 상태 경로에서 채우므로 generator에는 연속값 질의만 맡긴다.
     fmask = self.flow_mask(var, mask)
     B = batch.batch_size
+    # 생성한 상태 경로를 나중에 표본별·환자별로 확인할 수 있도록 저장한다.
     self.last_path = path.reshape(n, B, N_HOURS)
     if self.treats is not None:
+        # 이미 뽑은 상태에 맞춰 처치를 생성하고, 각 연속값 질의에는 해당 시각의 처치를 알려준다.
         tpath = self.sample_treats(batch, path, n, generator, cond=c)
         self.last_treat = tpath.reshape(n, B, N_HOURS)
         h = self._with_treat(h, time, tpath)
         if h_null is not None:
+            # CFG의 비교용 조건에는 학습 때처럼 처치를 모른다는 표시를 넣는다.
             h_null = self._with_treat(h_null, time, torch.full_like(tpath, -1))
-    if h_null is not None:  # 무조건 쪽: 전략·상태·처치 경로 모두 모름(학습의 cfg_drop과 같게)
+
+    # CFG의 비교용 조건은 전략과 처치에 이어 상태 경로도 가린다. 급변 점수를 쓰면 양쪽에 같은 점수를 전달한다.
+    if h_null is not None:
         h_null = self.path_cond(h_null, time, torch.full_like(path, -1), s)
+    # 실제로 뽑은 상태 경로를 조건에 반영한 뒤, 표본마다 시작 잡음 z에서 연속값을 생성한다.
     hc = self.path_cond(h, time, path, s)
     y = self.flow.decode(z, hc, fmask, time=time, var=var, anchor=self._expand(batch.anchor, n),
                          h_null=h_null, w=self.cfg_w)
-    if h_null is not None:  # NF만 밀도 비를 낸다(FM은 decode의 속도 결합으로 이미 guidance했다)
+    # NF의 CFG는 이후 재표집에 쓸 log density ratio를 저장한다. FM은 decode에서 두 velocity를 결합한다.
+    if h_null is not None:
         r = self.flow.guidance_log_ratio(y, hc, h_null, fmask)
         self.last_log_ratio = None if r is None else r.reshape(n, B)
+
+    # 각 질의 시각에 해당하는 시간별 상태를 찾아 사망 여부와 호흡 보조 상태를 따로 꺼낸다.
     idx = hour_index(time)
     dead = (path.gather(1, idx) == DEAD).to(y.dtype)
+    # 호흡 보조 출력에는 사망 범주 대신 마지막 생존 상태를 사용하고, 사망은 별도 질의에 기록한다.
     ss = carry_alive(path).gather(1, idx).to(y.dtype)
+    # 연속값과 같은 결과에 담을 수 있도록 호흡 보조 상태를 정규화하고, 상태·사망 질의 자리에 각 값을 넣는다.
     y = torch.where(var == self.cfg.ss_var, (ss - self.cfg.ss_center) / self.cfg.ss_scale, y)
     return torch.where(var == self.cfg.death_var, dead, y)
 ```
@@ -409,9 +429,9 @@ def loss(self, y: torch.Tensor, h: torch.Tensor, fmask: torch.Tensor, *, time: t
                     lambda eps: self.base_noise(eps, time, var, fmask))
 ```
 
-### C.3.2 생성: 흐름 ODE 적분과 classifier-free guidance
+### C.3.2 생성: flow ODE 적분과 classifier-free guidance
 
-【주 C.3.2】 흐름 ODE(식 3.19)를 midpoint method로 적분한다(§3.4.2). 조건을 모두 가린 embedding h_null을 주면 classifier-free guidance로 (1 − w)·u^θ(·|∅) + w·u^θ(·|c)를 쓴다(식 4.93). FMGenerator.decode는 원천 X_0를 뽑아 적분한 뒤 μ를 더한다.
+【주 C.3.2】 Flow ODE(식 3.19)를 midpoint method로 적분한다(§3.4.2). 조건을 모두 가린 embedding h_null을 주면 classifier-free guidance로 (1 − w)·u^θ(·|∅) + w·u^θ(·|c)를 쓴다(식 4.93). FMGenerator.decode는 원천 X_0를 뽑아 적분한 뒤 μ를 더한다.
 
 파일: `ventflow/models/fm.py`
 
@@ -449,7 +469,7 @@ def integrate(field: nn.Module, x_0: torch.Tensor, h: torch.Tensor, mask: torch.
 def decode(self, z: torch.Tensor, h: torch.Tensor, fmask: torch.Tensor, *, time: torch.Tensor | None = None,
            var: torch.Tensor | None = None, anchor: torch.Tensor | None = None,
            h_null: torch.Tensor | None = None, w: float = 1.0) -> torch.Tensor:
-    """독립 표준 정규 ε(인자 z) [N, Q] → 원천 X_0 ~ p → 흐름 ODE 적분(X_1 - μ 공간, 식 3.19) → μ를 더한
+    """독립 표준 정규 ε(인자 z) [N, Q] → 원천 X_0 ~ p → flow ODE 적분(X_1 - μ 공간, 식 3.19) → μ를 더한
     X_1 [N, Q]."""
     x_0 = self.base_noise(z, time, var, fmask)  # X_0 ~ p
     x_1 = integrate(self.field, x_0, h, fmask, self.steps, h_null, w)  # X_1 - μ 공간의 표본
@@ -545,11 +565,11 @@ def gp_covariance(time: torch.Tensor, var: torch.Tensor, mask: torch.Tensor, rho
                   mix: torch.Tensor | None = None) -> torch.Tensor:
     """상관 원천 분포 p = N(0, Σ)의 공분산 Σ [N, Q, Q](fm_noise = "gp", 모듈 설명 참고).
 
-    time [N, Q](h), var [N, Q](변수 번호), mask [N, Q](True = 흐름 질의), rho·ell [V](변수별 공통 성분 비율, AR(1)
-    시간 척도 h), nugget [V](η_v, None이면 0). 같은 변수의 서로 다른 흐름 질의끼리
+    time [N, Q](h), var [N, Q](변수 번호), mask [N, Q](True = flow 질의), rho·ell [V](변수별 공통 성분 비율, AR(1)
+    시간 척도 h), nugget [V](η_v, None이면 0). 같은 변수의 서로 다른 flow 질의끼리
     K = (1 - η_v)·[ρ_v + (1 - ρ_v)·exp(-|Δt|/ℓ_v)], 대각 1, 그 밖의 짝은 0, mask 밖 질의는 단위 행렬 행이다.
     반환 Σ = (1 - δ)·K + δ·I(대각 1). K는 (1 - η)·(상수 커널 + 지수 커널) + η·I라 양의 준정부호다.
-    mix [V, V](M = R^(1/2), 행 노름 1)를 주면 흐름 질의의 모든 짝에 대해 K = Σ_w M[v_k, w]·M[v_j, w]·K_w(Δt)
+    mix [V, V](M = R^(1/2), 행 노름 1)를 주면 flow 질의의 모든 짝에 대해 K = Σ_w M[v_k, w]·M[v_j, w]·K_w(Δt)
     (linear model of coregionalization). K_w는 변수 w의 위 커널(nugget 포함, 대각 1)이다.
     """
     v = var.clamp(0, rho.shape[0] - 1)
@@ -603,16 +623,17 @@ def coregionalization_mix(R: torch.Tensor) -> torch.Tensor:
 @torch.no_grad()
 def sample(self, memory, memory_valid, u: torch.Tensor, s: torch.Tensor | None = None,
            first_allowed: torch.Tensor | None = None) -> torch.Tensor:
-    """u [B, n, 24] 균일 난수, s [B, n] 급변 점수 → 경로 [B, n, 24].
+    """앞서 뽑은 상태를 다음 시간의 입력으로 넘겨 24시간 상태 경로를 생성한다.
 
-    first_allowed [B, 6] bool: 주면 첫 시각(+1h) 상태를 이 집합으로 제한해 다시 정규화한다. 사슬이 자기회귀라
-    이후 시각은 그대로 이어 뽑으므로 p(S | H, S_1 ∈ 집합)에서 정확히 뽑는다(버리는 표본 없음)."""
+    발관·유지 시나리오에 맞는 경로를 바로 뽑도록 first_allowed [B, 6]으로 첫 1시간의 허용 상태를 지정할 수 있다.
+    """
     B, n, _ = u.shape
     prev = torch.full((B, n, N_HOURS), UNKNOWN, dtype=torch.long, device=u.device)
     prev[..., 0] = START
     path = torch.empty((B, n, N_HOURS), dtype=torch.long, device=u.device)
     for h in range(N_HOURS):
         p = torch.softmax(self.logits(memory, memory_valid, prev[..., : h + 1], s)[..., h, :], dim=-1)
+        # 첫 시간에는 시나리오에 맞는 상태만 남기고, 남은 확률의 합을 1로 맞춘다.
         if h == 0 and first_allowed is not None:
             p = p * first_allowed.unsqueeze(1).to(p.dtype)
             p = p / p.sum(-1, keepdim=True).clamp(min=1e-12)

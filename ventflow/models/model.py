@@ -47,7 +47,7 @@ class ForecastModel(nn.Module):
         self.encoder = ConditionEncoder(cfg)
         # 연속값 generator(generator.py의 인터페이스 loss·decode·guidance_log_ratio만 부른다). generator 전용 설정
         # (NF의 n_flow_blocks·sita_*, FM의 fm_*)의 검증과 상태는 generator 안에 있다.
-        # 속성 이름은 generator와 무관하게 flow로 두어 성분(흐름) 구분·체크포인트 키 규칙을 같게 한다
+        # 속성 이름은 generator와 무관하게 flow로 두어 성분 구분·체크포인트 키 규칙을 같게 한다
         self.flow = generator if generator is not None else build_generator(cfg)
         if getattr(cfg, "cfg_drop", 0.0) > 0:
             if cfg.n_strategies == 0:
@@ -74,7 +74,7 @@ class ForecastModel(nn.Module):
                 if cfg.path_arch != "decoder":
                     raise ValueError("treat_chain에는 path_arch='decoder'가 필요합니다.")
                 self.treats = TreatDecoder(cfg)
-                self.treat_cond = nn.Embedding(N_TX + 1, cfg.d_model)  # 질의 시각의 처치 → 흐름 조건(흐름 성분)
+                self.treat_cond = nn.Embedding(N_TX + 1, cfg.d_model)  # 질의 시각의 처치 → generator 조건(flow 성분)
                 nn.init.zeros_(self.treat_cond.weight)
             else:
                 self.treats = self.treat_cond = None
@@ -92,10 +92,10 @@ class ForecastModel(nn.Module):
         self.last_path: torch.Tensor | None = None  # 마지막 생성의 상태 경로 [n, B, 24]
         self.fixed_treat: torch.Tensor | None = None  # [B, 24] 주면 처치를 지정해 생성(−1 자유)
 
-    # ----- 성분(상태 사슬 / 흐름) -----
+    # ----- 성분(상태 사슬 / flow) -----
     @property
     def separate_components(self) -> bool:
-        """사슬과 흐름이 매개변수를 공유하지 않는가(전용 인코더). 그러면 성분별로 epoch를 고를 수 있다."""
+        """사슬과 flow이 매개변수를 공유하지 않는가(전용 인코더). 그러면 성분별로 epoch를 고를 수 있다."""
         return bool(self.cfg.discrete_states and self.cfg.state_encoder)
 
     @staticmethod
@@ -103,7 +103,7 @@ class ForecastModel(nn.Module):
         return "path" if param_name.startswith(("states.", "state_encoder.", "treats.")) else "flow"
 
     def _with_treat(self, h: torch.Tensor, time: torch.Tensor, tpath: torch.Tensor) -> torch.Tensor:
-        """흐름 조건 h에 질의 시각(⌈t⌉시)의 처치 임베딩을 더한다. tpath [N, 24](−1 모름)."""
+        """generator 조건 h에 질의 시각(⌈t⌉시)의 처치 임베딩을 더한다. tpath [N, 24](−1 모름)."""
         t = torch.where(tpath < 0, torch.full_like(tpath, TX_UNKNOWN), tpath)
         return h + self.treat_cond(t.gather(1, hour_index(time)))
 
@@ -153,14 +153,14 @@ class ForecastModel(nn.Module):
         - `path`, `treat`, `abrupt`는 각각 상태 경로, 처치 경로, 급변 점수의 log-likelihood다.
           각 성분은 해당 모델 옵션을 사용할 때 반환한다.
         """
-        # 생성 시 classifier-free guidance에 필요한 두 예측을 만들 수 있도록, 흐름을 전략과 상태·처치 경로를 아는 경우와 모르는 경우 모두에서 학습한다.
-        # 예를 들어 cfg_drop이 0.1이면 학습 사례마다 10% 확률로 이 정보를 흐름에 전달할 때 가린다.
-        # 선택된 사례의 전략 ID를 -1(모름)로 바꾼 배치를 흐름 인코더에 넘긴다.
+        # 생성 시 classifier-free guidance에 필요한 두 예측을 만들 수 있도록, 연속값 generator를 전략과 상태·처치 경로를 아는 경우와 모르는 경우 모두에서 학습한다.
+        # 예를 들어 cfg_drop이 0.1이면 학습 사례마다 10% 확률로 이 정보를 generator에 전달할 때 가린다.
+        # 선택된 사례의 전략 ID를 -1(모름)로 바꾼 배치를 연속값 generator의 인코더에 넘긴다.
         fb, drop = batch, None
         if self.training and getattr(self.cfg, "cfg_drop", 0.0) > 0: # [상목] CFG drop이 0보다 크게 지정된 경우만 작동
             drop = torch.rand(batch.batch_size, device=batch.strategy.device) < self.cfg.cfg_drop
             fb = replace(batch, strategy=torch.where(drop, torch.full_like(batch.strategy, -1), batch.strategy))
-        # 같은 사례에서 흐름에 전달할 상태·처치 경로의 24개 시각을 모두 -1로 가린다.
+        # 같은 사례에서 generator에 전달할 상태·처치 경로의 24개 시각을 모두 -1로 가린다.
         unk = lambda x: x if drop is None else torch.where(drop.unsqueeze(-1), torch.full_like(x, -1), x)  # noqa: E731
 
         # Generator가 실제 관측값을 평가할 수 있도록 각 질의의 조건과 관측값을 같은 순서로 맞춘다.
@@ -175,7 +175,7 @@ class ForecastModel(nn.Module):
             if path.shape != (batch.batch_size, N_HOURS):
                 raise ValueError("이산 상태 사슬 모델에는 batch.state_path [B, 24]가 필요합니다.")
             # 전용 상태 인코더는 원본 배치에서 관측 이력과 전략을 읽는다.
-            # 전용 인코더가 없으면 흐름 인코더가 계산한 이력 표현을 공유한다.
+            # 전용 인코더가 없으면 연속값 generator의 인코더가 계산한 이력 표현을 공유한다.
             mem, valid = self._state_memory(batch, c)
             s = None
             if self.cfg.abrupt_cond:
@@ -196,7 +196,7 @@ class ForecastModel(nn.Module):
                     raise ValueError("처치 사슬 모델에는 batch.treat_path [B, 24]가 필요합니다.")
                 # 마지막 관측 처치(treat0)와 관측 상태 경로를 바탕으로 처치 경로를 평가한다.
                 out["treat"], out["treat_n"] = self.treats.log_prob(mem, valid, tp, batch.treat0, path)
-                # 질의 시각에 해당하는 처치 정보를 흐름 조건 h에 더한다.
+                # 질의 시각에 해당하는 처치 정보를 generator 조건 h에 더한다.
                 h = self._with_treat(h, c["time"], unk(tp))
             # 같은 방식으로 상태 정보를 더한다. 급변 점수 s는 cfg_drop 적용 시에도 전달한다.
             h = self.path_cond(h, c["time"], unk(path), s)
@@ -362,30 +362,50 @@ class ForecastModel(nn.Module):
         return self.states.first_probs(mem, valid)
 
     def _sample_with_states(self, batch, c, z, h, mask, n, generator, first_allowed=None, h_null=None) -> torch.Tensor:
-        """경로를 뽑고, 그 경로를 조건으로 연속 질의를 흐름에서 뽑은 뒤 상태 질의 자리를 채운다. [n·B, Q]"""
+        """한 환자의 상태·처치 경로와 연속 임상 변수가 서로 맞물린 미래 표본을 만든다.
+
+        상태 경로를 먼저 뽑고, 처치 모델이 있으면 그 상태 경로를 보고 처치 경로를 뽑는다.
+        Generator가 두 경로를 조건으로 연속값을 뽑으면, 상태와 사망 값까지 합쳐 정렬된 질의 순서로 반환한다 [n·B, Q].
+        """
+        # 급변 조건을 켠 모델은 급변 점수를 먼저 정해 이후 상태와 연속값 생성에 같은 점수를 쓴다.
         s = self.draw_abrupt(batch, n, generator, cond=c) if self.cfg.abrupt_cond else None
+        # 예측 1시간 뒤부터 상태를 이어 뽑는다. 발관·유지에 맞는 첫 상태를 지정했다면 첫 시간에 적용한다.
         path = self.sample_paths(batch, n, generator, cond=c, s=s, first_allowed=first_allowed)
+
+        # 환자마다 n개 표본을 뽑으므로 각 표본에 같은 질의 시각과 변수 목록을 붙인다.
         time, var = self._expand(c["time"], n), self._expand(c["var"], n)
+        # 호흡 보조 상태와 사망은 상태 경로에서 채우므로 generator에는 연속값 질의만 맡긴다.
         fmask = self.flow_mask(var, mask)
         B = batch.batch_size
+        # 생성한 상태 경로를 나중에 표본별·환자별로 확인할 수 있도록 저장한다.
         self.last_path = path.reshape(n, B, N_HOURS)
         if self.treats is not None:
+            # 이미 뽑은 상태에 맞춰 처치를 생성하고, 각 연속값 질의에는 해당 시각의 처치를 알려준다.
             tpath = self.sample_treats(batch, path, n, generator, cond=c)
             self.last_treat = tpath.reshape(n, B, N_HOURS)
             h = self._with_treat(h, time, tpath)
             if h_null is not None:
+                # CFG의 비교용 조건에는 학습 때처럼 처치를 모른다는 표시를 넣는다.
                 h_null = self._with_treat(h_null, time, torch.full_like(tpath, -1))
-        if h_null is not None:  # 무조건 쪽: 전략·상태·처치 경로 모두 모름(학습의 cfg_drop과 같게)
+
+        # CFG의 비교용 조건은 전략과 처치에 이어 상태 경로도 가린다. 급변 점수를 쓰면 양쪽에 같은 점수를 전달한다.
+        if h_null is not None:
             h_null = self.path_cond(h_null, time, torch.full_like(path, -1), s)
+        # 실제로 뽑은 상태 경로를 조건에 반영한 뒤, 표본마다 시작 잡음 z에서 연속값을 생성한다.
         hc = self.path_cond(h, time, path, s)
         y = self.flow.decode(z, hc, fmask, time=time, var=var, anchor=self._expand(batch.anchor, n),
                              h_null=h_null, w=self.cfg_w)
-        if h_null is not None:  # NF만 밀도 비를 낸다(FM은 decode의 속도 결합으로 이미 guidance했다)
+        # NF의 CFG는 이후 재표집에 쓸 log density ratio를 저장한다. FM은 decode에서 두 velocity를 결합한다.
+        if h_null is not None:
             r = self.flow.guidance_log_ratio(y, hc, h_null, fmask)
             self.last_log_ratio = None if r is None else r.reshape(n, B)
+
+        # 각 질의 시각에 해당하는 시간별 상태를 찾아 사망 여부와 호흡 보조 상태를 따로 꺼낸다.
         idx = hour_index(time)
         dead = (path.gather(1, idx) == DEAD).to(y.dtype)
+        # 호흡 보조 출력에는 사망 범주 대신 마지막 생존 상태를 사용하고, 사망은 별도 질의에 기록한다.
         ss = carry_alive(path).gather(1, idx).to(y.dtype)
+        # 연속값과 같은 결과에 담을 수 있도록 호흡 보조 상태를 정규화하고, 상태·사망 질의 자리에 각 값을 넣는다.
         y = torch.where(var == self.cfg.ss_var, (ss - self.cfg.ss_center) / self.cfg.ss_scale, y)
         return torch.where(var == self.cfg.death_var, dead, y)
 

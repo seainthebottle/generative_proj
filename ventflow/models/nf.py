@@ -1,4 +1,4 @@
-"""Normalizing Flow Generator: 조건부 삼각 정규화 흐름(project_plan.md 5.2의 1단계).
+"""Normalizing Flow Generator: Conditional Triangular Normalizing Flow(project_plan.md 5.2의 1단계).
 
 출처: Yalavarthy et al., "Probabilistic Forecasting of Irregularly Sampled Time Series with Missing Values via Conditional Normalizing Flows" (ProFITi). 
 질의 집합 Y = {(t_k, c_k, y_k)}의 공동 분포 p(Y | H)를, 질의별 조건 h_k로 매개한 가역 변환 z = f(y; h)와 표준정규 기저 분포로 표현한다.

@@ -24,7 +24,8 @@ from .config import ModelConfig
 
 
 class TimeEncoding(nn.Module):
-    """t₀ 이후 시각(h)의 Fourier 특성."""
+    """[상목] Fourier feature로 positional encoding을 하는 클래스. 
+    t/horizon을 2π로 늘려서 sin/cos를 만들고, 선형 변환으로 d_model 차원으로 만든다."""
 
     def __init__(self, d_model: int, horizon: float, n_freq: int = 8):
         super().__init__()
@@ -49,7 +50,11 @@ def _safe_padding_mask(valid: torch.Tensor) -> torch.Tensor:
 
 
 class QueryCrossLayer(nn.Module):
-    """pre-norm [memory cross-attention → feed-forward]. 질의끼리는 보지 않는다(query_self_attn = False)."""
+    """예측할 변수와 시각에 맞춰 환자 이력에서 필요한 정보를 모아 질의 벡터를 갱신한다.
+
+    Cross-attention은 각 질의에 관련성이 높다고 모델이 판단한 이력 정보에 더 큰 가중치를 준다.
+    각 질의는 환자 이력을 독립적으로 읽으므로, 다른 질의를 함께 요청해도 해당 질의가 참고하는 정보는 같다.
+    """
 
     def __init__(self, d: int, n_heads: int, dim_ff: int, dropout: float):
         super().__init__()
@@ -59,8 +64,11 @@ class QueryCrossLayer(nn.Module):
         self.drop = nn.Dropout(dropout)
 
     def forward(self, x, memory, memory_pad):
+        # 정규화한 질의로 인코딩된 환자 이력에서 관련 정보를 읽고 패딩 토큰은 건너뛴다.
         a, _ = self.attn(self.n1(x), memory, memory, key_padding_mask=memory_pad, need_weights=False)
+        # 예측할 변수와 시각이 담긴 기존 질의 벡터에 이력에서 읽은 정보를 더한다.
         x = x + self.drop(a)
+        # 이력을 반영한 질의 벡터에 Feed-forward의 변환 결과를 더해 다음 층에 넘긴다.
         return x + self.drop(self.ff(self.n2(x)))
 
 
@@ -110,16 +118,22 @@ class ConditionEncoder(nn.Module):
         self.out_norm = nn.LayerNorm(d)
 
     def encode_history(self, batch: ForecastBatch) -> tuple[torch.Tensor, torch.Tensor]:
-        """memory [B, 1 + V_out + H, d]와 유효 표시 [B, 1 + V_out + H]를 돌려준다."""
+        """미래 예측에서 기존 환자 기록을 참조할 수 있도록 환자 특성, 변수별 마지막 관측, 과거 측정 기록을 함께 인코딩한다.
+
+        Memory는 예측 질의와 상태·처치 decoder가 cross-attention으로 읽는 환자 이력 표현이다.
+        Memory의 모양은 [B, 1 + V_out + H, d]이며, 함께 반환하는 valid는 실제로 읽을 수 있는 토큰을 표시한다.
+        """
         B = batch.batch_size
         device = batch.query_time.device
         d = self.cfg.d_model
 
+        # [상목] 이후의 예측에 공통으로 쓰이는 환자 특성(나이, 성별, ICU 입실 경과 시간 등)을 사례당 하나의 토큰(static)에 모은다.
         static = self.static_base.expand(B, d)
         if self.static_proj is not None:
             static = static + self.static_proj(batch.static)
         for j, emb in enumerate(self.static_cat):
             static = static + emb(batch.static_cat[:, j])
+        # 전략 조건 모델은 이 토큰에 발관·유지 전략을 넣어 같은 환자 이력으로 두 시나리오를 예측할 수 있게 한다.
         if self.strategy_emb is not None:
             unknown = batch.strategy < 0
             if unknown.any() and self.strategy_null is None:
@@ -130,16 +144,21 @@ class ConditionEncoder(nn.Module):
             static = static + e
         static = (static + self.type_emb.weight[self.TYPE_STATIC]).unsqueeze(1)
 
+        # 각 예측 변수의 마지막 관측값과 관측 시점의 경과 시간을 바로 참조할 수 있도록 변수별 anchor를 만든다.
         var_ids = torch.arange(self.cfg.n_out_vars, device=device)
         anchor = self.anchor_var_emb(var_ids).unsqueeze(0) + self.anchor_proj(batch.anchor)
         anchor = anchor + self.type_emb.weight[self.TYPE_ANCHOR]
 
+        # 마지막 관측에 이르기까지의 변화를 읽을 수 있도록 과거 측정마다 변수와 값, 추가 이력 특성을 하나의 토큰에 담는다.
         hist = self.hist_var_emb(batch.hist_var) + self.hist_value(batch.hist_value.unsqueeze(-1))
         if self.hist_feat is not None:
             hist = hist + self.hist_feat(batch.hist_feat)
         hist = hist + self.type_emb.weight[self.TYPE_HIST]
 
+        # 환자마다 환자 특성 1개, 변수별 마지막 관측, 개별 과거 측정 순으로 토큰을 이어 붙여 Transformer의 입력을 만든다.
         tokens = torch.cat([static, anchor, hist], dim=1)
+        # 환자 특성과 변수별 마지막 관측을 나타내는 토큰은 모두 True로 표시한다.
+        # 과거 측정 부분은 hist_mask를 써서 실제 기록은 True, 환자마다 다른 기록 길이를 맞추려고 채운 빈 칸은 False로 표시한다.
         valid = torch.cat(
             [
                 torch.ones(B, 1 + self.cfg.n_out_vars, dtype=torch.bool, device=device),
@@ -147,7 +166,9 @@ class ConditionEncoder(nn.Module):
             ],
             dim=1,
         )
+        # Transformer는 ~valid가 True인 빈 칸을 참조 대상에서 빼고, 실제 토큰끼리 정보를 주고받아 각 토큰의 벡터를 갱신한다.
         memory = self.encoder(tokens, src_key_padding_mask=~valid)
+        # 이후 예측 질의가 필요한 기록을 골라 읽을 수 있도록 정규화한 토큰 벡터와 유효 표시를 함께 넘긴다.
         return self.memory_norm(memory), valid
 
     def condition_queries(
@@ -158,12 +179,19 @@ class ConditionEncoder(nn.Module):
         query_var: torch.Tensor,
         query_mask: torch.Tensor,
     ) -> torch.Tensor:
-        """질의별 조건 h [B, Q, d]."""
+        """예측할 변수와 시각에 맞춰 환자 이력에서 관련 정보를 모아 generator에 전달할 조건 벡터 h [B, Q, d]를 만든다.
+
+        예를 들어 3시간 뒤 심박수를 예측할 때는 '심박수'와 '+3시간'을 합쳐 어떤 정보를 찾을지 나타내는 질의 벡터를 만든다.
+        Cross-attention은 이 벡터로 환자 이력(memory)을 읽고, 모델이 해당 예측과 관련성이 높다고 판단한 기록을 더 많이 반영한다.
+        """
+        # 변수 embedding과 시간 embedding을 더해 무엇을 언제 예측할지 표현한다.
         q = self.query_var_emb(query_var) + self.time_enc(query_time)
         if not self.cfg.query_self_attn:
+            # 각 질의가 환자 이력을 독립적으로 읽어 자기 예측에 필요한 정보를 모은다.
             for layer in self.decoder:
                 q = layer(q, memory, ~memory_valid)
             return self.out_norm(q)
+        # Query self-attention을 켜면 질의끼리도 정보를 주고받으며 환자 이력을 읽는다.
         h = self.decoder(
             q,
             memory,
