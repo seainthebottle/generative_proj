@@ -11,33 +11,33 @@
   유지 4,290건), 목표 3·4는 validation split, 사례당 표본 100개(2026-11-29).
 -->
 
-# VentFlow: 불규칙·희소한 중환자실 자료에서 Flow Matching으로 중환자 인공호흡기 발관 후 예측 경과 생성
+# 불규칙·희소한 중환자실 자료에서 Flow Matching으로 중환자 인공호흡기 발관 후 예측 경과 생성
+
+의학과(외과학) 박사과정 2026-37059  이상목 
 
 ## 1. 서론
 
-Intensive care unit(ICU)에서 invasive mechanical ventilation을 언제 끝낼지(extubation) 결정하는 것은 매우 까다로운 결정에 속한다. Extubation이 너무 이르면 재삽관 위험이 커지고, 너무 늦으면 호흡기계 합병증과 재원 기간이 늘어난다. 특히 extubation 뒤 소수의 환자에게서 짧은 시간에 활력 징후가 크게 나빠지는 급변이 일어나며, 의료진이 알고 싶은 것은 평균적인 경과보다 이런 급변의 가능성이다. 한 환자에게서는 두 선택 중 하나의 경과만 관찰되므로, 두 선택의 결과를 비교하려면 observational data로 counterfactual을 추정해야 한다. 그 고전적인 방법이 g-computation(Robins, 1986)이며, conditional generative model을 outcome model로 쓰면 경과 전체의 분포를 시나리오로 생성할 수 있다. 다만 ICU 자료는 변수마다 측정 시각과 빈도가 제각각이어서 일반적인 시계열 모델을 그대로 쓰기 어렵다. 이런 자료를 위한 conditional normalizing flow인 ProFITi는 변환이 가역이어야 해서 신경망 구조가 제한되는데, Flow Matching은 이 제약 없이 noise를 데이터로 옮기는 속도를 학습하므로 자료의 특성에 맞춘 구조를 자유롭게 설계할 수 있다.
+Intensive care unit(ICU)에서 invasive mechanical ventilation을 언제 끝낼지(extubation) 결정하기는 매우 까다롭다. Extubation이 너무 이르면 재삽관 위험이 커지고, 너무 늦으면 호흡기계 합병증과 재원 기간이 늘어난다. 특히 extubation 뒤 일부 환자는 짧은 시간에 활력 징후가 크게 나빠지는 급변을 겪으며, 이 경우 환자는 상당한 위기를 겪게 된다. 한 환자에게서는 두 선택 중 하나의 경과만 관찰되므로, 두 선택의 결과를 비교하려면 observational data로 counterfactual을 추정해야 한다. 그 고전적인 방법이 g-computation(Robins, 1986)이며, conditional generative model을 outcome model로 쓰면 경과 전체의 분포를 시나리오로 생성할 수 있다. 다만 ICU 자료는 변수마다 측정 시각과 빈도가 제각각인 irregularly sampled time series여서 일반적인 시계열 모델을 그대로 쓰기 어렵다. 이런 자료를 위한 conditional normalizing flow(NF)인 ProFITi(Yalavarthi et al., 2025)는 변환이 가역이어야 해서 신경망 구조가 제한되는데, Flow Matching(FM; Lipman et al., 2023)은 이 제약 없이 noise를 데이터로 옮기는 속도를 학습하므로 자료에 맞춘 구조를 자유롭게 설계할 수 있다.
 
-이 실험은 irregularly sampled time series를 위한 conditional normalizing flow(NF)인 ProFITi(Yalavarthi et al., 2025)의 조건 encoder 위에 Flow Matching(FM; Lipman et al., 2023) generator를 새로 만들어 네 가지 목표(가설)를 검증했다. 첫째, 향후 24시간의 연속 임상 변수를 마지막 관측값을 이어 쓰는 baseline과 NF보다 정확하게 생성한다. 둘째, extubation 뒤 급변을 실제 빈도로 생성하고 NF만큼 가려낸다. 셋째, 드문 extubation 결정을 생성 조건으로 반영하는 방법 중 가장 정확한 것을 찾는다. 넷째, g-computation으로 결정이나 treatment를 바꾼 counterfactual 경과를 얻는다.
+이 실험은 ProFITi의 조건 encoder에 새 FM generator를 얹어 네 목표(가설)를 검증했다. 첫째, 24시간의 연속 임상 변수를 마지막 관측값을 잇는 baseline과 NF보다 정확히 생성한다. 둘째, extubation 뒤 급변을 실제 빈도로 생성하고 NF만큼 가려낸다. 셋째, 드문 extubation 결정을 조건으로 반영하는 가장 정확한 방법을 찾는다. 넷째, g-computation으로 결정·treatment를 바꾼 counterfactual 경과를 얻는다.
 
 결론적으로 **FM은 NF보다 정확하면서 extubation 뒤 급변을 실제 빈도로 재현했지만, g-computation을 통한 counterfactual 시나리오는 목표에 이르지 못했다.**
 
 ## 2. 이론과 방법
 
-본 실험은 Medical Information Mart for Intensive Care IV(MIMIC-IV; Johnson et al., 2023) v3.1의 invasive mechanical ventilation 환자 7,366명에서 추출한 decision point(extubation 여부를 판단하는 시점) 777,145건(이 중 extubation 1,846건)을 사용했다(부록 A.1). 모델은 결정 시점 $t_0$ 이전 48시간의 이력 $H$와 결정 $a$(0: 발관, 1: 유지)를 받아, 이후 24시간의 시간별 respiratory support state와 treatment(sedative·vasopressor)는 autoregressive categorical model로, 연속 임상 변수 12종은 FM으로 생성한다(부록 A.2). 실제 측정 시각에는 '언제 무엇을 쟀는가'라는 미래 정보가 담기므로, 생성과 평가는 1시간 간격의 grid에서 수행했다.
+본 실험은 Medical Information Mart for Intensive Care IV(MIMIC-IV; Johnson et al., 2023) v3.1의 invasive mechanical ventilation 환자 7,366명에서 추출한 decision point(extubation 여부를 판단하는 시점) 777,145건(이 중 extubation 1,846건)을 사용했다(부록 A.1). 모델은 결정 시점 $t_0$ 이전 48시간의 이력 $H$와 결정 $a$(0: 발관, 1: 유지)를 받아, 이후 24시간의 시간별 respiratory support state와 treatment(sedative·vasopressor)는 autoregressive categorical model로, 연속 임상 변수 12종은 FM으로 생성한다(부록 A.2). 실제 측정 시각에는 '언제 무엇을 쟀는가'라는 미래 정보가 담기므로, 생성과 평가는 1시간 간격의 grid에서 수행했다. 평가에서는 실제로 내려진 결정을 조건으로 사례당 표본 100개를 생성했고, 모델과 설정은 validation split에서, 최종 성능은 test split에서 쟀다(부록 A.8).
 
-목표 1을 위해 FM generator 하나에 다음 두 가지 설계를 넣었다(부록 A.4). 첫째, 각 값의 평균 수준은 다른 query를 보지 않고 정하고, 다른 query는 값들이 함께 오르내리는 정도를 정할 때만 참고한다. 상태가 나쁜 환자일수록 자주 검사하므로, 다른 query를 보고 평균 수준까지 정하면 매시간 값을 생성하는 grid에서 모든 환자를 중증으로 보고 값을 나쁜 쪽으로 치우치게 생성하기 때문이다. 둘째, FM이 생성을 시작하는 무작위 값(noise)을 각 변수의 마지막 관측값 주변에서 뽑아 가까운 시점의 오차를 줄인다. 정확도는 continuous ranked probability score(CRPS; Gneiting & Raftery, 2007)로 재고, last observation carried forward(LOCF), 확률적 LOCF(마지막 값에 경과 시간별 잔차 분포를 더한 것), NF와 비교했다.
+목표 1을 위해 FM generator 하나에 다음 두 가지 설계를 넣었다(부록 A.4). 첫째, 각 값의 평균 수준은 다른 query를 보지 않고 정하고, 다른 query는 값들이 함께 오르내리는 정도를 정할 때만 참고한다. 상태가 나쁜 환자일수록 자주 검사하므로, 다른 query를 보고 평균 수준까지 정하면 매시간 값을 생성하는 grid에서 값이 중증 쪽으로 치우치기 때문이다. 둘째, FM이 생성을 시작하는 무작위 값(noise)을 각 변수의 마지막 관측값 주변에서 뽑아 가까운 시점의 오차를 줄인다. 정확도는 continuous ranked probability score(CRPS; Gneiting & Raftery, 2007)로 재고, last observation carried forward(LOCF), 확률적 LOCF(마지막 값에 경과 시간별 잔차 분포를 더한 것), NF와 비교했다.
 
-목표 2를 위해, FM이 생성을 시작하는 무작위 값(noise)을 시각·변수마다 서로 독립으로 뽑지 않고, 가까운 시각끼리, 그리고 pH와 PaCO₂처럼 함께 움직이는 변수끼리 비슷한 값이 나오도록 상관을 주어 뽑는다(Gaussian process; Rasmussen & Williams, 2006). 서로 독립으로 뽑으면 생성 경로가 시간마다 제각각 오르내려, 몇 시간에 걸쳐 한 방향으로 나빠지는 급변 경로가 드물게 생성되기 때문이다. 급변은 HR·MAP·RR·SpO₂의 $t_0$ 전후 6시간 변화를 표준화한 점수가 유지 사례의 95백분위를 넘는 경우로 정의하고, 급변 경로 비율과 실제 급변 환자를 가르는 AUROC로 평가했다.
+목표 2를 위해 noise를 시각·변수마다 서로 독립으로 뽑지 않고, 가까운 시각끼리, pH와 PaCO₂처럼 함께 움직이는 변수끼리 비슷한 값이 나오게 상관을 주어 뽑는다(Gaussian process; Rasmussen & Williams, 2006). 독립으로 뽑으면 경로가 시간마다 제각각 오르내려, 몇 시간에 걸쳐 한 방향으로 나빠지는 급변 경로가 드물어지기 때문이다. 급변은 HR·MAP·RR·SpO₂의 $t_0$ 전후 6시간 변화를 표준화한 점수가 유지 사례의 95백분위를 넘는 경우로 정의하고, 급변 경로 비율과 급변 판별 AUROC로 평가했다.
 
 목표 3에서는 인공호흡기 유지/발관 여부를 생성 조건으로 반영하는 세 방법을 비교했다. Direct conditioning은 학습 단계부터 $a$를 입력에 넣는다. Classifier guidance(Dhariwal & Nichol, 2021)와 state-constrained conditioning은 결정 없이 학습한 모델에서 생성한 뒤, 각각 결정을 맞히는 classifier의 확률로 표본을 다시 뽑거나 첫 시각의 state를 결정에 맞게 제한한다. 결정 없이 학습할 때 드문 extubation 사례에 손실 가중을 준 설정도 비교했다(부록 A.5). State는 관측 비율 baseline 대비 Brier score(Brier, 1950) 개선율(state skill, 0보다 크면 baseline보다 나음)로 평가했다.
 
 목표 4에서는 생성한 시나리오를 g-computation에 따라 counterfactual 경과로 해석할 수 있는지 따졌다. 결정을 $a$로 정했다면 나타났을 경과를 $Y(a)$라 할 때, consistency·positivity·conditional exchangeability(Hernán & Robins, 2020)가 성립하면 $p(Y(a) \mid H) = p(Y \mid H, a)$이므로, 같은 이력에 두 결정을 각각 넣어 생성한 경과가 곧 counterfactual 시나리오가 된다(부록 A.6). 이 가운데 positivity는 비슷한 이력의 환자 중에 두 결정이 모두 실제로 있었어야 한다는 가정으로, 그래야 반대 결정의 경과를 자료에서 배울 수 있다. 시간별 treatment는 같은 난수를 고정한 채 treatment만 바꿔 비교했다(부록 A.7).
 
-모든 평가는 실제로 내려진 결정을 조건으로 사례당 표본 100개를 생성해 수행했고, 모델과 설정은 validation split에서, 최종 성능은 test split에서 쟀다(부록 A.8).
-
 ## 3. 결과와 해석
 
-아래 표는 네 목표의 결과를 요약한 것이다. 목표 1·2는 test split, 목표 3·4는 validation split의 결과이며, 세부 결과는 부록 B에 있다.
+네 목표의 결과를 아래 표에 요약했다(목표 1·2는 test split, 목표 3·4는 validation split, 세부는 부록 B).
 
 | 목표 | 판정 | 핵심 수치 | 해석 |
 |---|---|---|---|
@@ -46,9 +46,9 @@ Intensive care unit(ICU)에서 invasive mechanical ventilation을 언제 끝낼�
 | 3. 희소한 결정의 conditioning | 성립 | Extubation 직후 1시간 state skill: direct conditioning 0.16, state-constrained 0.07·classifier guidance 0.05 | 결정 없이 학습하면 드문 extubation 경과를 덜 배움 |
 | 4. g-computation | 실패 | 유지 사례의 72%에서 extubation 확률 < 0.05. Vasopressor 중단 시 MAP +1.5 mmHg | 비슷한 이력의 extubation 사례가 드묾. "Vasopressor 중단"이 "이미 안정된 환자"로 인식 |
 
-목표 1에서 FM은 12개 변수 모두에서 LOCF보다 정확했고, 확률적 LOCF보다는 FiO₂의 12–24시간(1.02배, 차이 없음)을 뺀 모든 변수·시간 구간에서 정확했다. NF와의 격차는 예측 시점이 멀수록 커졌고(12–24시간 0.92배), 생성 분포의 중심도 실제에 가까웠다(12–24시간 MAP bias −1.3 mmHg, NF −3.0 mmHg).
+목표 1에서 FM은 12개 변수 모두에서 LOCF보다 정확했고, 확률적 LOCF보다는 FiO₂의 12–24시간(1.02배)을 뺀 모든 구간에서 정확했다. NF와의 격차는 예측 시점이 멀수록 커졌고(12–24시간 0.92배), 생성 분포의 중심도 실제에 가까웠다(12–24시간 MAP bias −1.3 mmHg, NF −3.0 mmHg).
 
-목표 2에서 FM은 시간·변수 간 상관을 NF보다 실제에 가깝게 재현했고(같은 시각 pH–PaCO₂ 상관 −0.47, 실제 −0.56, NF −0.27), respiratory failure와 tachypnea도 NF보다 실제 빈도에 가깝게 생성했다. 급변 판별 AUROC는 test에서 FM이 0.03 높았고 validation에서는 NF가 0.03 높아, 두 차이 모두 표준오차(약 0.05) 안이었다. 두 모델 모두 이력만으로 급변의 크기를 예측하는 상한(rank correlation 0.40–0.45) 근처에 있다. 다만 생성한 SpO₂의 1시간 변화량이 실제보다 커서(SD 1.21배) SpO₂ 저산소를 실제의 1.6배로 생성했다. 결국 FM은 NF보다 정확하면서 급변을 대등하게 재현했다.
+목표 2에서 FM은 시간·변수 간 상관을 NF보다 실제에 가깝게 재현했고(같은 시각 pH–PaCO₂ 상관 −0.47, 실제 −0.56, NF −0.27), respiratory failure와 tachypnea의 빈도도 NF보다 실제에 가까웠다. 급변 판별 AUROC는 test에서 FM이 0.03 높았고 validation에서는 NF가 0.03 높아, 두 차이 모두 표준오차(약 0.05) 안이었다. 두 모델 모두 이력으로 급변 크기를 예측하는 상한(rank correlation 0.40–0.45) 근처다. 다만 FM은 SpO₂의 1시간 변화량을 크게 생성해(SD 1.21배) 저산소가 실제의 1.6배였다.
 
 목표 3에서 결정 없이 학습한 모델은 extubation 경과도 유지 쪽으로 생성해, 생성 뒤에 결정을 반영해도 관측 비율 baseline에 못 미쳤다(state skill −0.21, −0.24). 결정은 첫 시각 state로 정해지므로 extubation 사례에 가중을 주어도 결정별 경과는 바뀌지 않으며, 이렇게 학습하자 두 사후 방법 모두 baseline을 넘었다. **사후 conditioning의 실패는 방법이 아니라 드문 extubation 경과를 덜 배운 탓이었고, 가장 정확한 방법은 direct conditioning이었다.** 최종 모델의 reintubation 비율은 9.1%(실제 10.6%)였다.
 
@@ -56,9 +56,9 @@ Intensive care unit(ICU)에서 invasive mechanical ventilation을 언제 끝낼�
 
 ## 4. 결론과 한계
 
-새로 만든 FM generator는 불규칙·희소한 ICU 자료에서 연속 임상 변수를 baseline과 NF보다 정확하게 생성하고 extubation 뒤 급변을 실제 빈도로 재현했으며, 드문 결정은 direct conditioning으로 반영하는 것이 가장 정확했다. 그러나 positivity 위반과 생성 순서 때문에 시나리오를 counterfactual로 해석할 근거는 얻지 못했다. 따라서 이 모델은 실제로 내려진 결정 아래의 경과와 급변 가능성을 예측하는 데에는 쓸 수 있지만, 두 결정의 효과를 비교하는 도구로 쓰기는 아직 이르다.
+새 FM generator는 불규칙·희소한 ICU 자료에서 연속 임상 변수를 baseline과 NF보다 정확하게 생성하고 extubation 뒤 급변을 실제 빈도로 재현했으며, 드문 결정은 direct conditioning으로 반영할 때 가장 정확했다. 그러나 positivity 위반과 생성 순서 때문에 시나리오를 counterfactual로 해석할 근거는 얻지 못했다. 따라서 이 모델은 실제 결정 아래의 경과와 급변 가능성 예측에는 쓸 수 있지만, 두 결정의 효과를 비교하기에는 아직 이르다.
 
-이 실험에는 한계도 있다. Extubation 사례가 적고(validation 302건, test 247건), 모든 비교를 학습 seed 하나로만 수행했으며, LOCF와 NF 외의 생성 모델과는 비교하지 않았다(부록 B.5). FM이 생성한 MAP·SpO₂는 1시간 변화량의 SD가 실제의 1.22배·1.21배로 커서 SpO₂ 저산소를 과대 생성했다. 또한 treatment의 intervention 효과를 추정하려면 상태와 treatment를 시각마다 번갈아 생성하는 sequential 구조가 필요하다.
+이 실험에는 한계도 있다. Extubation 사례가 적고(validation 302건, test 247건), 모든 비교를 학습 seed 하나로만 수행했으며, LOCF와 NF 외의 생성 모델과는 비교하지 않았다(부록 B.5). FM은 MAP·SpO₂의 1시간 변화량을 실제보다 크게 생성했다(SD 1.22배·1.21배). 또한 treatment의 intervention 효과를 추정하려면 상태와 treatment를 시각마다 번갈아 생성하는 sequential 구조가 필요하다.
 
 ---
 
@@ -128,9 +128,11 @@ Flow는 $x_k$를 조건으로 하는 세 층을 한 block으로 묶고, 이 bloc
 SITA(sorted invertible triangular attention)는 query 값들을 lower-triangular 행렬로 섞어 query 사이의 상관을 표현한다. 일반적인 attention 행렬은 dense해서 inverse를 구하는 데 $O(K^3)$이 들지만, triangular 행렬은 determinant가 대각 원소의 곱이라 $O(K)$에, inverse가 전진 대입이라 $O(K^2)$에 계산된다. Triangular로 제한해도 표현력은 줄지 않는다. Triangular Jacobian을 갖는 변환만으로도 임의의 두 분포를 서로 옮길 수 있기 때문이다(Knothe–Rosenblatt rearrangement; Villani, 2009). 다만 triangular 행렬을 쓰면 query 순서에 따라 결과가 달라지므로, SITA는 query를 정해진 순서로 정렬한 뒤 적용하고 결과를 원래 순서로 되돌린다. 원 논문은 embedding을 학습된 방향 $S$로 사영한 값으로 정렬하고, 이 실험은 시각, 그다음 변수 순으로 정렬한다.
 
 $$
-\pi := \operatorname{argsort}(x_1 S, \ldots, x_K S), \qquad
-A^{\text{tri}}(X) := \text{softplus-diag}\big(\text{lower-triang}(A(X, X))\big) + \epsilon I, \qquad
-\text{SITA}(Z, X) := \big(A^{\text{tri}}(X^{\pi}) \cdot Z^{\pi}\big)^{\pi^{-1}}
+\begin{aligned}
+\pi &:= \operatorname{argsort}(x_1 S, \ldots, x_K S), \\
+A^{\text{tri}}(X) &:= \text{softplus-diag}\big(\text{lower-triang}(A(X, X))\big) + \epsilon I, \\
+\text{SITA}(Z, X) &:= \big(A^{\text{tri}}(X^{\pi}) \cdot Z^{\pi}\big)^{\pi^{-1}}
+\end{aligned}
 $$
 
 이 실험은 이 행렬에 $\sum_{j<k} |A^{\text{tri}}_{kj}| < 0.9\,A^{\text{tri}}_{kk}$라는 row diagonal dominance 제약을 더했다(A.3.4). 이 제약이 없으면 학습 때보다 긴 query 목록(1시간 grid의 $K = 336$)으로 생성할 때 inverse가 수치적으로 발산했다.
