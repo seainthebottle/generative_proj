@@ -19,7 +19,7 @@
   그 시점부터 24시간을 발관 또는 유지 조건으로 생성해 겹쳐 보인다(바이탈 10–90% 범위·중앙값, 호흡 지원 상태
   확률, 생성 급변 확률, 24시간 사망 확률, 예시 표본 경로와 그중 급변한 표본). 코호트 시점이 아닌 시각(발관 뒤 등)은
   모델 범위 밖이라 생성하지 않는다. 환자를 고르면 예측 가능 시점마다(--risk-every 간격) 관찰 전략으로 24시간을
-  생성하고, 표본마다 급변 점수(t 전 6시간 실제 이력 대 t 후 6시간 생성 경과)가 문턱을 넘는 비율을 "예측 위험" 띠로
+  생성하고, 표본마다 급변 점수(t 전 6시간 실제 이력 대 t 후 6시간 생성 경과)가 문턱을 넘는 비율을 "급변 가능성" 띠로
   실제 급변 점수 아래에 그린다. 즉 t 직후 6시간 안 급변 확률이며 같은 시각의 실제 A(t)와 비교한다(처음 고를 때
   계산, 이후 재사용).
 
@@ -214,7 +214,7 @@ class Forecasting:
         out = {"h": [round(float(ix["h"][k]), 2) for k in keep], "every": self.risk_every, "n": self.risk_n,
                "p": [None if not np.isfinite(x) else round(float(x), 3) for x in p]}
         self.risk_cache[pi] = out
-        print(f"예측 위험: P{pi + 1} 시점 {len(keep)}개, 표본 {self.risk_n}개, {time.time() - t:.0f}s", flush=True)
+        print(f"급변 가능성: P{pi + 1} 시점 {len(keep)}개, 표본 {self.risk_n}개, {time.time() - t:.0f}s", flush=True)
         return out
 
     def __call__(self, pi: int, h: float, action: int | None) -> dict:
@@ -319,8 +319,8 @@ def main(argv=None) -> int:
     ap.add_argument("--serve", action="store_true", help="로컬 서버를 띄워 누른 시점의 24시간 예측을 생성")
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--samples", type=int, default=100, help="--serve: 누른 시점의 생성 표본 수")
-    ap.add_argument("--risk-samples", type=int, default=50, help="--serve: 예측 위험 띠의 시점마다 표본 수")
-    ap.add_argument("--risk-every", type=float, default=2.0, help="--serve: 예측 위험 띠의 시점 간격(h)")
+    ap.add_argument("--risk-samples", type=int, default=50, help="--serve: 급변 가능성 띠의 시점마다 표본 수")
+    ap.add_argument("--risk-every", type=float, default=2.0, help="--serve: 급변 가능성 띠의 시점 간격(h)")
     ap.add_argument("--device", default="auto", choices=["auto", "cuda", "mps", "cpu"])
     ap.add_argument("--out", default=None, help="기본: outputs/review/abrupt_view_<split>.html")
     ap.add_argument("--m1", default=str(PROJECT_ROOT / "data" / "m1"))
@@ -420,10 +420,10 @@ const DARK = matchMedia("(prefers-color-scheme: dark)").matches && document.docu
 const BLUE = DARK ? ["#0e3d7e","#1757ac","#2370cd","#338ced","#6aabf1","#9dc8f7","#cce3fd"]
                   : ["#cce3fd","#9dc8f7","#6aabf1","#338ced","#2370cd","#1757ac","#0e3d7e"];
 const SUP = ["var(--empty)","#fbd3bc","#f6a171","#e76624","#a8400f"];
-// 두 번째 순차 맥락(예측 위험 = 생성 급변 확률)은 주황 한 색 램프
+// 두 번째 순차 맥락(급변 가능성 = 생성 급변 확률)은 주황 한 색 램프
 const ORANGE = DARK ? ["#5a2408","#7a2e0a","#a8400f","#d65a1c","#f47230","#f8a578","#fbc6a6"]
                     : ["#fde3d4","#fbc6a6","#f8a578","#f47230","#d65a1c","#a8400f","#7a2e0a"];
-const PMAX = 0.5;  // 예측 위험 색 척도 0 ~ 50%(넘으면 가장 진한 색)
+const PMAX = 0.5;  // 급변 가능성 색 척도 0 ~ 50%(넘으면 가장 진한 색)
 function oramp(v){if(v==null)return "var(--empty)";return ORANGE[Math.min(ORANGE.length-1,Math.floor(ORANGE.length*Math.max(0,v)/PMAX))]}
 function el(tag,a,p){const e=document.createElementNS(NS,tag);for(const k in a)e.setAttribute(k,a[k]);if(p)p.appendChild(e);return e}
 function fmt(x,d=1){return x==null?"–":(+x).toFixed(d)}
@@ -454,7 +454,7 @@ function show(i){
    ${M.states.map((s,k)=>`<span><span class="sw" style="background:${SUP[k]};outline:1px solid var(--grid)"></span>${s}</span>`).join("")}
    <span><svg width="14" height="10"><line x1="7" x2="7" y1="0" y2="10" stroke="var(--text-primary)" stroke-dasharray="2 2"/></svg>발관(코호트 t₀)</span>
    <span><span class="sw" style="background:var(--text-secondary);height:4px"></span>예측 가능 시점</span>
-   ${M.serve?`<span>예측 위험(직후 6시간 급변 확률) <span class="sw" style="background:${ORANGE[0]}"></span>…<span class="sw" style="background:${ORANGE[6]}"></span> 0 → ${Math.round(100*PMAX)}%+</span>
+   ${M.serve?`<span>급변 가능성(직후 6시간 급변 확률) <span class="sw" style="background:${ORANGE[0]}"></span>…<span class="sw" style="background:${ORANGE[6]}"></span> 0 → ${Math.round(100*PMAX)}%+</span>
    <span><svg width="16" height="8"><line x1="0" x2="16" y1="4" y2="4" stroke="var(--flag)" stroke-width="1.5"/></svg>급변한 표본 경로</span>`:""}
    ${M.serve?`<span><span class="sw" style="background:var(--forecast);opacity:.35"></span><svg width="16" height="8"><line x1="0" x2="16" y1="4" y2="4" stroke="var(--forecast)" stroke-width="2"/></svg>예측 10–90% · 중앙값</span>`:""}</div>`);
   const ov=draw(P,p,true), dt=draw(P,p,false);
@@ -504,7 +504,7 @@ function draw(P,p,fit){
   p.A.forEach((a,k)=>{if(a!=null&&a>M.thr)el("rect",{x:x(p.grid[k])-cw/2,y,width:cw+0.4,height:hF,fill:"var(--flag)"},svg)});
   rowLabel("급변",y-1,hF+2); y+=hF+(M.serve?(fit?7:5):8);
   let riskY=null; const hR=fit?8:12;
-  if(M.serve){riskY=y;rowLabel("예측 위험",y,hR,true);y+=hR+8}
+  if(M.serve){riskY=y;rowLabel("급변 가능성",y,hR,true);y+=hR+8}
   // ② 변수별 |z|
   const hz=fit?8:11; Object.entries(p.zvar).forEach(([v,zs])=>{rowLabel(v,y,hz);
     zs.forEach((z,k)=>el("rect",{x:x(p.grid[k])-cw/2,y,width:cw+0.4,height:hz,fill:ramp(z,ZMAX)},svg));y+=hz+2});
@@ -552,7 +552,7 @@ function draw(P,p,fit){
     tip.innerHTML=`<b>입실 후 ${hhmm(h)}</b>`+(inFc?`<span class="k"> · 예측 ${j+1}시간째(${FC.res.action?"유지":"발관"})</span>`:"")+`<br><span class="k">급변 점수 A</span> ${fmt(a,2)}${a!=null&&a>M.thr?" · <b>급변</b>":""}`
       +(zs.length?`<br><span class="k">가장 큰 변화</span> ${zs.slice(0,2).map(e=>`${e[0]} |z| ${fmt(e[1],1)}`).join(", ")}`:"")
       +(RISK&&RISK.p===p&&RISK.res?(()=>{const R=RISK.res;let b=-1,bd=R.every/2+0.6;R.h.forEach((t,q)=>{const d=h-t;if(d>=-0.6&&d<bd){bd=d;b=q}});
-         return b<0?"":`<br><span class="k">예측 위험</span> ${R.p[b]==null?"–":Math.round(100*R.p[b])+"%"} <span class="k">(${hhmm(R.h[b])} 시점, 직후 6시간 급변)</span>`})():"")
+         return b<0?"":`<br><span class="k">급변 가능성</span> ${R.p[b]==null?"–":Math.round(100*R.p[b])+"%"} <span class="k">(${hhmm(R.h[b])} 시점, 직후 6시간 급변)</span>`})():"")
       +`<br><span class="k">호흡 지원</span> ${M.states[p.support[k]]}`
       +vit.map(v=>{const b=near(v,h);const f=inFc&&FC.res.vitals[v.label];
         const fs=f&&f.q50[j]!=null?` <span class="k">예측</span> ${fmt(f.q50[j],1)} (${fmt(f.q10[j],1)}–${fmt(f.q90[j],1)})`:"";
@@ -568,14 +568,14 @@ let FC=null, RISK=null;
 function loadRisk(p,i,views){
   RISK={p,res:null};const want=RISK;
   if(!p.cohort_h.length){views.forEach(v=>{el("text",{x:v.x(0)+4,y:v.riskY+v.hR-2},v.svg).textContent="예측 가능 시점 없음"});return}
-  const marks=views.map(v=>{const t=el("text",{x:v.x(p.cohort_h[0])+4,y:v.riskY+v.hR-2,style:"fill:var(--forecast)"},v.svg);t.textContent="예측 위험 계산 중… (처음 한 번, 수십 초)";return t});
+  const marks=views.map(v=>{const t=el("text",{x:v.x(p.cohort_h[0])+4,y:v.riskY+v.hR-2,style:"fill:var(--forecast)"},v.svg);t.textContent="급변 가능성 계산 중… (처음 한 번, 수십 초)";return t});
   fetch(`/risk?p=${i}`).then(r=>r.json()).then(res=>{
     if(want!==RISK)return;marks.forEach(m=>m.remove());
     if(res.error){views.forEach(v=>{el("text",{x:v.x(0)+4,y:v.riskY+v.hR-2},v.svg).textContent=res.error});return}
     RISK.res=res;
     views.forEach(v=>{const g=el("g",{});v.svg.insertBefore(g,v.hit);
       res.h.forEach((t,q)=>el("rect",{x:v.x(t),y:v.riskY,width:Math.max(0.6,v.pxh*res.every)+0.3,height:v.hR,fill:oramp(res.p[q])},g))});
-  }).catch(e=>marks.forEach(m=>m.textContent="예측 위험을 가져오지 못했다: "+e));
+  }).catch(e=>marks.forEach(m=>m.textContent="급변 가능성을 가져오지 못했다: "+e));
 }
 function markButtons(){FC.box.querySelectorAll("button").forEach(b=>b.classList.toggle("on",(b.dataset.a===""?null:+b.dataset.a)===FC.a))}
 function pickTime(h){
