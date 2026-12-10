@@ -159,6 +159,16 @@ def stay_record(k: int, stay_id: int, ctx, stays: pd.DataFrame, vent, text, ref,
             "hours_over": int(np.nansum(A > thr))}, index
 
 
+CHANNEL_LABEL = {"fio2": "FiO₂", "peep": "PEEP", "ps": "PS", "rr_set": "설정 RR", "vt_set": "설정 VT",
+                 "fluid": "수액", "vaso": "승압제", "sed": "진정제", "nmb": "근이완제"}
+
+
+def _names(idx) -> list[str]:
+    from ventflow.data.therapy import CHANNEL_NAMES
+
+    return [CHANNEL_NAMES[i] for i in idx]
+
+
 class Forecasting:
     """서버에서 누른 시각(화면이 1시간 안의 예측 시점으로 맞춰 보냄)에 가장 가까운 예측 가능 시점(코호트 t₀)의 24시간을 발관·유지 두 조건으로 생성해 바이탈
     10·50·90% 분위수를 낸다(사망 뒤 값 제외). 누를 때마다 새 난수로 다시 생성한다(한 번의 생성 안에서 두 조건은
@@ -174,7 +184,9 @@ class Forecasting:
         self.vars = [v for v in vars_ if v in self.vi]
         self.calls = 0
 
-    def __call__(self, pi: int, h: float) -> dict:
+    def __call__(self, pi: int, h: float, fix: str | None = None) -> dict:
+        """fix: 실제 처치로 고정할 채널(all, oxygen, ventilator, fluid, drug 또는 채널 이름, 쉼표로). 실제 처치는
+        실제 결정 아래에서만 의미가 있어 고정하면 실제 결정 조건 하나만 생성한다."""
         import warnings
 
         from .export import postprocess_grid
@@ -190,16 +202,33 @@ class Forecasting:
         seed = self.seed + pos + 100003 * self.calls
         ex = self.asm.example(pos, rng=None)
         q = {}
-        for a, cond in ((0, EXTUBATION), (1, MAINTAIN)):
-            with torch.no_grad():
-                x = self.f.sample_examples([ex], self.grid, cond, self.n, seed)[0]  # 두 조건 같은 난수
+        obs_a = int(ix["action"][k])
+        fixed = ()
+        if fix:
+            from ventflow.data.therapy import channel_indices
+
+            if not self.f.fs.therapy:
+                return {"error": "이 모델은 처치 채널 사슬이 없어 실제 처치로 고정할 수 없습니다(train --therapy-chain)."}
+            fixed = channel_indices(fix)
+        conds = ((0, EXTUBATION), (1, MAINTAIN))
+        if fixed:
+            conds = tuple(c for c in conds if c[0] == obs_a)
+        model = self.f.model
+        for a, cond in conds:
+            model.fix_actual = fixed
+            try:
+                with torch.no_grad():
+                    x = self.f.sample_examples([ex], self.grid, cond, self.n, seed)[0]  # 두 조건 같은 난수
+            finally:
+                model.fix_actual = ()
             pp = postprocess_grid(x, self.grid.times, self.grid.variables)
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore", RuntimeWarning)  # 모든 표본이 사망 뒤인 시각
                 q[str(a)] = {LABEL.get(v, (v, ""))[0]: [[None if not np.isfinite(z) else round(float(z), 1) for z in row]
                                                         for row in np.nanquantile(pp[:, :, self.vi[v]], [0.1, 0.5, 0.9], axis=0)]
                              for v in self.vars}
-        out = {"t0": round(float(ix["h"][k]), 2), "observed": int(ix["action"][k]), "early": bool(ix["early"][k]), "n": self.n, "q": q, "run": self.calls,
+        out = {"t0": round(float(ix["h"][k]), 2), "observed": obs_a, "early": bool(ix["early"][k]),
+               "fixed": [CHANNEL_LABEL.get(n, n) for n in _names(fixed)], "n": self.n, "q": q, "run": self.calls,
                "times": [float(t) for t in self.grid.times]}
         print(f"예측 범위: P{pi + 1} 입실 후 {ix['h'][k]:.1f}h, 발관·유지 표본 {self.n}개씩, {time.time() - t:.1f}s", flush=True)
         return out
@@ -227,7 +256,7 @@ def serve(page: str, fc: Forecasting, port: int) -> None:
             if u.path == "/forecast":
                 q = parse_qs(u.query)
                 try:
-                    res = fc(int(q["p"][0]), float(q["h"][0]))
+                    res = fc(int(q["p"][0]), float(q["h"][0]), q.get("fix", [None])[0] or None)
                 except (KeyError, ValueError, IndexError) as e:
                     res = {"error": f"잘못된 요청: {e}"}
                 except Exception as e:  # noqa: BLE001 — 생성 실패도 화면에 알린다
@@ -264,6 +293,8 @@ def main(argv=None) -> int:
     ap.add_argument("--out", default=None, help="기본: outputs/review/abrupt_view_<split>.html")
     ap.add_argument("--m1", default=str(PROJECT_ROOT / "data" / "m1"))
     ap.add_argument("--m2", default=str(PROJECT_ROOT / "data" / "m2"))
+    ap.add_argument("--treat-w", type=float, default=1.0,
+                    help="--serve: 처치 guidance 세기(FM, train --treat-drop 모델). 처치 영향을 w배로")
     ap.add_argument("--min-icu-hours", type=float, default=24.0,
                     help="--serve: 예측 시점을 ICU 입실 후 이 시간부터(뷰어 전용, 코호트는 48시간). 48이면 코호트 그대로")
     args = ap.parse_args(argv)
@@ -290,6 +321,7 @@ def main(argv=None) -> int:
 
         seed_everything(args.seed)
         f = load_forecaster(PROJECT_ROOT / "outputs" / args.run, select_device(args.device))
+        f.model.treat_w = args.treat_w
     asm = ctx.assembler(f.fs if f is not None else load_feature_space(args.run))
     ref, thr = abrupt_setup(ctx, asm, args.seed)
     # 호흡 지원 상태: 발관에서 자르지 않은 원래 환기 구간과 기기 기록
@@ -309,7 +341,7 @@ def main(argv=None) -> int:
         rec["early_h"] = [round(float(h), 2) for h, e in zip(ix["h"], ix["early"]) if e]
     meta = {"split": args.split, "n": len(recs), "seed": args.seed, "thr": round(thr, 3), "hours": int(ref.hours),
             "vars": [LABEL.get(v, (v, ""))[0] for v in ref.vars], "states": STATES,
-            "forecast": None if f is None else {"run": args.run, "samples": args.samples},
+            "forecast": None if f is None else {"run": args.run, "samples": args.samples, "therapy": bool(f.fs.therapy)},
             "cohort": {"min_icu_h": min_icu, "base_icu_h": CohortConfig().min_icu_hours,
                        "min_vent_h": CohortConfig().min_vent_hours}}
     out = Path(args.out) if args.out else PROJECT_ROOT / "outputs" / "review" / f"abrupt_view_{args.split}.html"
@@ -407,8 +439,11 @@ function show(i){
       box.innerHTML=`<b>24시간 예측 범위</b><button data-c="both">두 조건</button><button data-c="0">발관</button><button data-c="1">유지</button>
         <span><svg width="26" height="10"><rect width="26" height="10" rx="2" fill="var(--ext)" opacity=".3"/><line x1="0" x2="26" y1="5" y2="5" stroke="var(--ext)" stroke-width="2"/></svg> 발관</span>
         <span><svg width="26" height="10"><rect width="26" height="10" rx="2" fill="var(--mnt)" opacity=".3"/><line x1="0" x2="26" y1="5" y2="5" stroke="var(--mnt)" stroke-width="2" stroke-dasharray="5 3"/></svg> 유지</span>
+        ${M.forecast.therapy?`<label style="font-size:12px">처치 <select class="fix"><option value="">모델이 생성</option><option value="all">실제로 고정: 전부</option><option value="oxygen">실제로 고정: FiO₂·PEEP</option><option value="ventilator">실제로 고정: 환기기 설정</option><option value="fluid">실제로 고정: 수액</option><option value="drug">실제로 고정: 약물</option></select></label>`:""}
         <span class="msg">예측 시점(회색 띠)을 누르면 그 시점에서 24시간을 생성해 10–90% 범위와 중앙값을 보인다</span>`;
-      FC={p,i,dt,ov,box,res:null,c:"both"};
+      FC={p,i,dt,ov,box,res:null,c:"both",fix:""};
+      const fx=box.querySelector("select.fix");
+      if(fx)fx.addEventListener("change",()=>{FC.fix=fx.value;if(FC.res)pick(FC.res.t0)});  // 바꾸면 같은 시점을 다시 생성
       box.querySelectorAll("button").forEach(b=>b.addEventListener("click",()=>{FC.c=b.dataset.c;markBtn();if(FC.res)drawFc()}));
       markBtn();
       dt.hit.style.cursor="crosshair";
@@ -508,7 +543,7 @@ function draw(P,p,fit){
 
 // ----------------------------------------------------------------------------- 24시간 예측 범위(미리 생성)
 let FC=null;
-function conds(){return FC.c==="both"?["0","1"]:[FC.c]}
+function conds(){const c=FC.c==="both"?["0","1"]:[FC.c];return FC.res?c.filter(k=>FC.res.q[k]):c}
 function markBtn(){FC.box.querySelectorAll("button").forEach(b=>b.classList.toggle("on",b.dataset.c===FC.c))}
 function noForecast(p,h,k){
   // 누른 곳 1시간 안에 예측 시점이 없으면 사유 문자열, 있으면 null
@@ -534,7 +569,7 @@ function pick(h){
   el("line",{x1:dt.x(t0),x2:dt.x(t0),y1:2,y2:dt.y-14,stroke:"var(--text-primary)","stroke-width":2,"stroke-dasharray":"4 3"},g0);
   el("text",{x:dt.x(t0)+5,y:14,style:"fill:var(--text-primary);font-weight:600;font-size:12px"},g0).textContent="생성 중…";
   msg.innerHTML=`<b>입실 후 ${hhmm(t0)}</b>에서 발관·유지 24시간 생성 중…`;
-  fetch(`/forecast?p=${FC.i}&h=${t0}`).then(r=>r.json()).then(res=>{
+  fetch(`/forecast?p=${FC.i}&h=${t0}`+(FC.fix?`&fix=${FC.fix}`:"")).then(r=>r.json()).then(res=>{
     if(want!==FC||req!==FC.req)return;g0.remove();
     if(res.error){msg.textContent=res.error;return}
     FC.res=res;drawFc();
@@ -562,6 +597,7 @@ function drawFcOn(dt){
 }
 function msgFc(){const res=FC.res,t0=res.t0;
   FC.box.querySelector(".msg").innerHTML=`t₀ = 입실 후 <b>${hhmm(t0)}</b> · 생성 ${res.run}회째 · 실제 결정 <b>${res.observed?"유지":"발관"}</b> · 조건마다 표본 ${res.n}개, 10–90% 범위와 중앙값`
+    +(res.fixed&&res.fixed.length?`<br><b>실제 처치로 고정</b>(${res.fixed.join("·")}): 실제 결정(${res.observed?"유지":"발관"}) 조건만 생성. t₀ 이후 실제 처치를 쓰므로 예측이 아니라 처치가 같을 때의 경과 대조다`:"")
     +(res.early?`<br><b>코호트 밖 시점</b>(입실 후 ${M.cohort.base_icu_h}시간 전, 뷰어 전용): 모델은 ${M.cohort.base_icu_h}시간 이후 사례로만 학습해 이력이 짧은 이 시점은 학습 분포 밖이다`:"");
 }
 list(); show(0);
