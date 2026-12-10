@@ -14,21 +14,21 @@
 | strategy_v5 | 11-25 19:09 | `a61ed1f` | v4 − 질의 self-attn | 기준선. 발관 초반 skill 최고 |
 | strategy_v6 | 11-25 21:36 | `d95772b` | v5 + 급변 점수 s 조건(HR·MAP·SpO₂) | **유지 skill 최고, 발관 RF 과대 가장 적음** |
 | strategy_v7 | 11-26 00:19 | `d4d8566` | v6 + s에 RR 추가 + 흐름 FiLM 조건 | val NLL 최저이나 격자 지표는 v6보다 약간 나쁨 |
-| strategy_v8 | 11-26 11:00 | `51e0c48` | v6 기반: 급변 예측기 가중 20·이전 구간 통계, 유도 지표 토큰 | 급변 예측기·유지 RF 보정 개선, 유지 상태 skill·사망은 v6보다 나쁨 |
-| strategy_v9 | 11-26 20:14 | `00e5cc2` | v8 기반: treatment 사슬 + treatment 이력 입력(NF) | 보고서의 NF 비교 모델 |
-| strategy_v10 | 11-26 21:33 | `00e5cc2` | v9 + FM 연속값 generator(질의 attention velocity) + CFG | 격자에서 측정 패턴으로 중심이 치우침(CRPS FM/NF 1.05) |
-| strategy_v11 | – | `b153a14` | NF classifier-free guidance(밀도 비 importance resampling) | outputs 없음 |
-| strategy_v12 | 11-28 18:51 | `58f3441` | v10 + query별 중심·잔차 mixing(`--fm-arch mix`) | 치우침 해소, CRPS FM/NF 0.966 |
-| strategy_v13 | 11-28 20:28 | `e6b7955` | v12 + 마지막 관측값 중심 base noise(`--fm-prior locf`) | 가까운 시점 개선, 시간 상관 부족(급변 경로 4.7%) |
-| strategy_v15 | 11-28 22:19 | `12c5192`(추정) | v13 + GP base noise 2모수(`--fm-noise gp`) | 급변 경로 비율 회복(12.6%), AUROC 0.72 |
-| strategy_v16 | 11-28 23:18 | `12c5192` | v13 + GP base noise nugget 3모수 | v15와 차이는 표본 안, lag1 상관 낮아짐 |
-| strategy_v17 | 11-29 00:04 | `0ddab00`(추정) | v15 + `--ext-weight` | 이른 epoch 선택으로 나빠짐. 버림 |
-| strategy_v18 | 11-29 01:17 | `5d9a0aa` | v15 + 변수 간 상관(LMC) GP noise | 변수 간 상관 재현. 경로가 거칠어 event 과대 |
-| strategy_v19 | 11-29 10:52 | `0f81a4a` | v18 + `--lr-cosine`(cosine 학습률, 흐름은 마지막 epoch) | 흐름 개선(event 과대 해소), 상태 사슬 흔들림(재삽관 4.5%) |
-| strategy_v20 | 11-29 11:01 | `c11b7bf` | v18의 상태·처치 사슬 + v19의 흐름(`scripts/compose_checkpoint.py`, 학습 없음) | **최종 FM**(보고서 기준). CRPS NF 대비 0.95, 재삽관 9.1% |
-| q_base_w15 | 미학습 | `a0d9840` | 결정 없는 p(Y\|H)(NF) + 발관 가중 15 | 사후 conditioning 재검증용 |
+| strategy_v8 | 11-26 11:00 | `3c46c71` | v6 기반: 급변 예측기 가중 20·이전 구간 통계, 유도 지표 토큰 | 급변 예측기·유지 RF 보정 개선, 유지 상태 skill·사망은 v6보다 나쁨 |
+| strategy_v9 | 11-26 20:14 | `801ffcd` | v8 기반: treatment 사슬 + treatment 이력 입력(NF) | 보고서의 NF 비교 모델 |
+| strategy_v10 | 11-26 21:33 | `801ffcd` | v9 + FM 연속값 generator(질의 attention velocity) + CFG | 격자에서 측정 패턴으로 중심이 치우침(CRPS FM/NF 1.05) |
+| strategy_v11 | – | `d4e279b` | NF classifier-free guidance(밀도 비 importance resampling) | outputs 없음 |
+| strategy_v12 | 11-28 18:51 | `93ee69a` | v10 + query별 중심·잔차 mixing(`--fm-arch mix`) | 치우침 해소, CRPS FM/NF 0.966 |
+| strategy_v13 | 11-28 20:28 | `173457f` | v12 + 마지막 관측값 중심 base noise(`--fm-prior locf`) | 가까운 시점 개선, 시간 상관 부족(급변 경로 4.7%) |
+| strategy_v15 | 11-28 22:19 | `f73cff3`(추정) | v13 + GP base noise 2모수(`--fm-noise gp`) | 급변 경로 비율 회복(12.6%), AUROC 0.72 |
+| strategy_v16 | 11-28 23:18 | `f73cff3` | v13 + GP base noise nugget 3모수 | v15와 차이는 표본 안, lag1 상관 낮아짐 |
+| strategy_v17 | 11-29 00:04 | `75bd301`(추정) | v15 + `--ext-weight` | 이른 epoch 선택으로 나빠짐. 버림 |
+| strategy_v18 | 11-29 01:17 | `1c241c7` | v15 + 변수 간 상관(LMC) GP noise | 변수 간 상관 재현. 경로가 거칠어 event 과대 |
+| strategy_v19 | 11-29 10:52 | `ae4bcdf` | v18 + `--lr-cosine`(cosine 학습률, 흐름은 마지막 epoch) | 흐름 개선(event 과대 해소), 상태 사슬 흔들림(재삽관 4.5%) |
+| strategy_v20 | 11-29 11:01 | `fcf1850` | v18의 상태·처치 사슬 + v19의 흐름(`scripts/compose_checkpoint.py`, 학습 없음) | **최종 FM**(보고서 기준). CRPS NF 대비 0.95, 재삽관 9.1% |
+| q_base_w15 | 미학습 | `fc587fb` | 결정 없는 p(Y\|H)(NF) + 발관 가중 15 | 사후 conditioning 재검증용 |
 
-학습 시각은 `model.pt` 수정 시각이다. 커밋은 그 시점에 쓰인 코드로, 학습 직후 커밋된 경우(v3, v4)도 포함한다. 각 커밋에는 run 이름과 같은 git tag(`strategy_v2` … `strategy_v19`, `q_base_w15`)가 붙어 있고 원격에도 올렸다(2026-11-29). v12–v19 모델 코드 커밋의 메시지는 run 이름 접두어로 고치고 `[공통]`은 지웠다(2026-11-29, 이력 재작성으로 해시가 바뀜). (추정)은 학습 시작 시각을 몰라 커밋을 시각으로 짐작한 것이다.
+학습 시각은 `model.pt` 수정 시각이다. 커밋은 그 시점에 쓰인 코드로, 학습 직후 커밋된 경우(v3, v4)도 포함한다. 각 커밋에는 run 이름과 같은 git tag(`strategy_v2` … `strategy_v19`, `q_base_w15`)가 붙어 있고 원격에도 올렸다(2026-11-29). v12–v19 모델 코드 커밋의 메시지는 run 이름 접두어로 고치고 `[공통]`은 지웠다(2026-11-29, 이력 재작성으로 해시가 바뀜). 2026-12-10에 커밋 메시지의 `[공통]` 접두어를 모두 지우며 이력을 다시 써서 strategy_v8 이후 커밋의 해시가 다시 바뀌었다(이 문서의 해시와 태그는 새 해시로 고침, v2–v7은 그대로). (추정)은 학습 시작 시각을 몰라 커밋을 시각으로 짐작한 것이다.
 
 ### 커밋·태그 규칙 (v8부터)
 
@@ -93,7 +93,7 @@ v3은 격자 채점이 없다(실제 질의 채점: 발관 0.06–0.09, 유지 0
 
 6시간마다 판정하면 모든 버전이 respiratory_failure를 과대 예측하며, 대부분 고탄산성(PaCO₂) 기준에서 온다.
 
-**실제 ABG 시각에서만 판정(`_abgobs`, 커밋 `5c34840`, 2026-11-26):** 같은 생성 표본을 사례마다 실제로 ABG를 잰 시각에서만 판정하면 과대 예측이 사라진다. 6시간마다 판정한 과대 예측은 대부분 판정 기회(격자 4회/24h 대 실제 발관 약 1.2회, 유지 약 2회) 차이에서 온 것이다.
+**실제 ABG 시각에서만 판정(`_abgobs`, 커밋 `9b9f759`, 2026-11-26):** 같은 생성 표본을 사례마다 실제로 ABG를 잰 시각에서만 판정하면 과대 예측이 사라진다. 6시간마다 판정한 과대 예측은 대부분 판정 기회(격자 4회/24h 대 실제 발관 약 1.2회, 유지 약 2회) 차이에서 온 것이다.
 
 | event (_abgobs) | 관측 | v6 | v8 |
 |---|---|---|---|
