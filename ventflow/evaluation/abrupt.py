@@ -17,7 +17,7 @@
    검증 분할에서 순위 상관과 AUROC(상위 20%를 급변으로 볼 때)를 본다.
 변수별 결과도 함께 낸다. RR·FiO₂·PaO₂의 이전 값은 인공호흡 중 기계 기록·설정 아래 값이라, 발관 사례의 변화에
 측정 방식 전환이 섞인다. 그래서 생리 지표만(HR, MAP, SpO₂)으로 만든 A_physio, 여기에 RR을 더한 A_physio_rr(2026-11-25 정의),
-체온까지 더한 A_physio_rr_t, 여기서 SpO₂를 S/F로 바꾼 A_sf(현재 정의, features/abrupt.py)도 따로 낸다. 전후 구간 길이는 --window(기본 6시간).
+체온까지 더한 A_physio_rr_t(현재 정의, features/abrupt.py), 여기서 SpO₂를 S/F로 바꾼 A_sf(비교용, 채택하지 않음)도 따로 낸다. 전후 구간 길이는 --window(기본 6시간).
 
     python -m ventflow.evaluation.abrupt                 # 전후 6시간
     python -m ventflow.evaluation.abrupt --window 12     # 12시간 구간(비교용)
@@ -49,8 +49,8 @@ from ventflow.features import abrupt as AB
 VARS = ("rr", "hr", "spo2", "sf", "map", "temperature", "fio2", "pao2")
 PHYSIO = ("hr", "map", "spo2")  # 발관 전후 같은 방식으로 재는 지표
 PHYSIO_RR = ("hr", "map", "spo2", "rr")  # 2026-11-25 정의(v7, 보고서 B.2)
-PHYSIO_RR_T = ("hr", "map", "spo2", "rr", "temperature")  # +체온(SpO₂판)
-PHYSIO_SF = ("hr", "map", "sf", "rr", "temperature")  # 현재 정의(features/abrupt.py): SpO₂ → S/F
+PHYSIO_RR_T = ("hr", "map", "spo2", "rr", "temperature")  # 현재 정의(features/abrupt.py)
+PHYSIO_SF = ("hr", "map", "sf", "rr", "temperature")  # SpO₂ → S/F(비교용, 발관 때 FiO₂ 기록 전환으로 튐)
 EPS = {"rr": 1.0, "hr": 1.0, "spo2": 0.5, "map": 1.0, "temperature": 0.1, "fio2": 0.01, "pao2": 5.0,
        "sbp": 1.0, "dbp": 1.0, "sf": 5.0}
 WIN = 6.0  # 전후 구간 길이(h). --window로 바꾼다
@@ -476,7 +476,7 @@ def main(argv=None) -> int:
     res = pd.DataFrame(res)
     res.to_csv(out / "distribution.csv", index=False)
     print("\n① ② 급변 정도 A 분포: 발관(ext) 대 유지(mnt) 분위수, 발관 중 유지 95백분위를 넘는 비율(유지는 정의상 5%)")
-    print("  A = 모든 지표, A_physio = HR·MAP·SpO₂, A_physio_rr = +RR, A_physio_rr_t = +RR·체온, A_sf = HR·MAP·S/F·RR·체온(현재 정의)")
+    print("  A = 모든 지표, A_physio = HR·MAP·SpO₂, A_physio_rr = +RR, A_physio_rr_t = +RR·체온(현재 정의), A_sf = SpO₂ → S/F(비교)")
     if bblock is not None:
         print("  A_physio_bp = HR·SBP·DBP·SpO₂, A_physio_rr_bp = HR·SBP·DBP·SpO₂·RR(MAP을 SBP·DBP로 바꾼 정의)")
     print(res.to_string(index=False))
@@ -535,7 +535,7 @@ def main(argv=None) -> int:
         sets = {**{f"+{g}": cs for g, cs in cols.items()}, "+all_no_leak": no_leak,
                 "+all": [c for cs in cols.values() for c in cs]}
         cmp = pd.concat([compare_feature_sets(df, base, sets, col, args.seed, args.n_boot, args.train_on, args.n_seeds)
-                         for col in ("A_sf", "A_physio_rr_t", "A_physio_rr", "A_physio")], ignore_index=True)
+                         for col in ("A_physio_rr_t", "A_sf", "A_physio_rr", "A_physio")], ignore_index=True)
         cmp.to_csv(out / "extra_predictability.csv", index=False)
         print(f"\n④ 이력 특성(③) + 후보 묶음으로 급변 정도 예측(학습 행 {args.train_on}, 검증 분할 발관 사례). d_* = 기준(base) 대비 차이,")
         print(f"  [lo, hi] = 검증 사례 bootstrap({args.n_boot}회) 95% 구간. 구간이 0을 넘으면 개선이 우연보다 크다")
