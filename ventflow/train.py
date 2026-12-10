@@ -222,6 +222,11 @@ def main(argv=None) -> int:
     ap.add_argument("--therapy-chain", action="store_true",
                     help="처치 사슬을 처치 채널(data/therapy.py: FiO₂·PEEP·환기기 설정·수액·승압제 용량·진정제·근이완제)로. "
                          "--treat-chain을 함께 켠다. 생성에서 채널마다 실제 처치로 고정할 수 있다(evaluate --fix-treat)")
+    ap.add_argument("--treat-drop", type=float, default=0.0,
+                    help="--therapy-chain: 학습 때 generator에 주는 처치를 사례마다 이 확률로 전부, 또 이 확률로 한 묶음만 "
+                         "'모름'으로(처치 guidance evaluate --treat-w의 비교 조건). 권장 0.2")
+    ap.add_argument("--therapy-film", action="store_true",
+                    help="--therapy-chain + FM mix: k·k−1·k−2시 처치와 t₀ 대비 변화를 FM velocity 층마다 FiLM으로 넣는다")
     ap.add_argument("--treat-chain", action="store_true",
                     help="t₀ 이후 시간별 처치를 상태 경로 뒤에 생성하는 처치 사슬(strategy_v9). --treat-inputs를 함께 켠다")
     ap.add_argument("--generator", default="nf", choices=["nf", "fm"],
@@ -392,7 +397,14 @@ def main(argv=None) -> int:
         if args.therapy_chain:
             from ventflow.data.therapy import SIZES
 
+            from ventflow.data.therapy import GROUPS, channel_indices
+
             cfg_model.therapy_sizes = SIZES
+            cfg_model.therapy_groups = tuple(channel_indices(g) for g in GROUPS)
+            cfg_model.treat_drop = args.treat_drop
+            cfg_model.therapy_film = args.therapy_film
+    elif args.treat_drop or args.therapy_film:
+        ap.error("--treat-drop·--therapy-film에는 --therapy-chain이 필요하다.")
     model = build_model(cfg_model)
     cfg = TrainConfig(
         epochs=args.epochs, batch_size=args.batch_size, lr=args.lr, patience=args.patience,
@@ -416,6 +428,8 @@ def main(argv=None) -> int:
         "treat_inputs": bool(args.treat_inputs),
         "treat_chain": bool(args.treat_chain),
         "therapy_chain": bool(args.therapy_chain),
+        "treat_drop": args.treat_drop,
+        "therapy_film": bool(args.therapy_film),
         "more_inputs": list(more),
         "history_h": args.history_h,
         "generator": args.generator,

@@ -78,3 +78,64 @@ def test_training_and_fix_actual_channels():
     m.sample(b, 5, generator=torch.Generator().manual_seed(0))
     assert (m.last_treat[m.last_treat >= 0] == 0).all()
     m.fixed_treat, m.fix_actual = None, ()
+
+
+def _fm_cfg(**kw):
+    return _cfg(generator="fm", fm_arch="mix", cfg_drop=0.1, **kw)
+
+
+def test_treat_drop_hides_groups_only_in_training():
+    seed_everything(0)
+    m = ForecastModel(_fm_cfg(treat_drop=0.3, therapy_groups=((0,), (1,))))
+    tp = torch.ones(4000, 24, 2, dtype=torch.long)
+    t0 = torch.ones(4000, 2, dtype=torch.long)
+    m.train()
+    a, b0 = m._drop_treat(tp, t0)
+    hid = (a[:, 0, :] < 0)
+    assert abs(hid.all(-1).float().mean().item() - 0.3) < 0.03  # 전부 가림
+    one = hid.any(-1) & ~hid.all(-1)
+    assert abs(one.float().mean().item() - 0.3) < 0.03  # 한 묶음만
+    assert torch.equal(b0 < 0, hid) and ((a < 0).all(1) == hid).all()  # 시간 전체·treat0 같이
+    m.eval()
+    a, _ = m._drop_treat(tp, t0)
+    assert (a == 1).all()
+
+
+def test_therapy_film_starts_as_identity_and_trains():
+    seed_everything(0)
+    exs = _with_therapy(_examples(6, with_state_queries=False))
+    b = collate_examples(exs)
+    base = ForecastModel(_fm_cfg()).eval()
+    film = ForecastModel(_fm_cfg(therapy_film=True)).eval()
+    film.load_state_dict(base.state_dict(), strict=False)  # 공통 매개변수 같게, 처치 FiLM은 0 초기화
+    pb, pf = base.log_prob_parts(b), film.log_prob_parts(b)
+    assert torch.allclose(pb["flow"], pf["flow"], atol=1e-5)
+    # 학습하면 처치 표현이 쓰인다: 몇 걸음 뒤 FiLM·처치 표현(treat_film)에 gradient가 흐른다
+    film.train()
+    opt = torch.optim.Adam(film.parameters(), lr=1e-2)
+    for _ in range(3):
+        opt.zero_grad()
+        lp, _ = film.log_prob(b)
+        (-lp.sum()).backward()
+        opt.step()
+    for pre in ("flow.field.films", "treat_film."):
+        g = [p.grad for n, p in film.named_parameters() if n.startswith(pre)]
+        assert g and any(x is not None and x.abs().sum() > 0 for x in g), pre
+
+
+def test_treat_guidance_changes_samples_only_when_w_differs():
+    seed_everything(0)
+    m = ForecastModel(_fm_cfg(therapy_film=True, treat_drop=0.2)).eval()
+    with torch.no_grad():  # 처치 효과가 있는 모델 흉내: FiLM·처치 덧셈을 0이 아니게
+        for n, p in m.named_parameters():
+            if n.startswith("flow.field."):  # 출력 head도 0으로 시작하므로 모두 흔든다
+                p.normal_(0, 0.5)
+    b = collate_examples(_with_therapy(_examples(4, seed=5), seed=5))
+    y1 = m.sample(b, 6, generator=torch.Generator().manual_seed(0))
+    m.treat_w = 1.0
+    y1b = m.sample(b, 6, generator=torch.Generator().manual_seed(0))
+    m.treat_w = 3.0
+    y3 = m.sample(b, 6, generator=torch.Generator().manual_seed(0))
+    m.treat_w = 1.0
+    ok = torch.isfinite(y1) & torch.isfinite(y3)
+    assert torch.allclose(y1[ok], y1b[ok]) and not torch.allclose(y1[ok], y3[ok])

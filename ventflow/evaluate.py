@@ -438,6 +438,8 @@ def main(argv=None) -> int:
                     help="classifier-free guidance 세기 w(1이면 조건부 그대로). FM은 속도 결합, NF는 밀도 비 재표집"
                          "(제안 표본 --proposals개). 파일 이름 _cfgw<w>")
     ap.add_argument("--fm-steps", type=int, default=None, help="FM 생성 적분 단계 수(기본은 학습 설정)")
+    ap.add_argument("--treat-w", type=float, default=1.0,
+                    help="처치 guidance 세기(FM, train --treat-drop 모델). 처치가 만드는 속도 차이를 w배로. 파일 이름 _tw<w>")
     ap.add_argument("--max-maintain", type=int, default=None,
                     help="빠른 비교: 유지 사례를 무작위 N개만(발관 사례는 모두). 파일 이름 _mm<N>")
     ap.add_argument("--constrained", action="store_true",
@@ -506,6 +508,11 @@ def main(argv=None) -> int:
         if args.fm_steps:
             model.flow.steps = args.fm_steps
         print(f"FM 생성: 적분 {model.flow.steps}단계, classifier-free guidance w = {model.cfg_w:g}")
+        if args.treat_w != 1.0:
+            if not getattr(model.cfg, "treat_drop", 0.0):
+                print("주의: treat_drop 없이 학습한 모델이라 처치만 '모름'인 조건을 거의 배우지 않았다")
+            model.treat_w = args.treat_w
+            print(f"처치 guidance w_t = {args.treat_w:g}")
     elif args.cfg_w != 1.0:
         if sampler is not None or getattr(model.encoder, "strategy_null", None) is None:
             ap.error("NF의 --cfg-w에는 --cfg-drop으로 학습한 전략 조건 모델이 필요하다(--classifier·--constrained와 함께 못 씀).")
@@ -639,6 +646,7 @@ def main(argv=None) -> int:
     suffix = f"_w{args.w:g}" if sampler is not None and args.w != 1.0 and not args.constrained else ""
     suffix += "_constrained" if args.constrained else ""
     suffix += f"_cfgw{args.cfg_w:g}" if args.cfg_w != 1.0 else ""
+    suffix += f"_tw{args.treat_w:g}" if args.treat_w != 1.0 else ""
     if args.fm_steps and args.fm_steps != int(getattr(model.cfg, "fm_steps", 16)):  # 학습 설정과 다른 적분 단계 수
         suffix += f"_fmsteps{args.fm_steps}"
     suffix += f"_mm{args.max_maintain}" if args.max_maintain is not None else ""

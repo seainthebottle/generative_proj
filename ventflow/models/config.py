@@ -60,6 +60,14 @@ class ModelConfig:
     # 처치 채널 사슬(models/states.py TherapyDecoder, data/therapy.py): 채널별 범주 수. 비어 있으면 진정제·승압제
     # on/off 결합 범주(TreatDecoder). treat_chain이 필요하다. 생성에서 채널마다 실제 처치로 고정할 수 있다.
     therapy_sizes: tuple = ()
+    # 처치 채널 묶음(채널 번호 튜플들, data/therapy.py GROUPS 순서). treat_drop의 묶음 가리기에 쓴다.
+    therapy_groups: tuple = ()
+    # 처치 조건 가리기(re_v22): 학습 때 사례마다 이 확률로 연속 generator에 주는 처치를 모두 "모름"으로, 또 이 확률로
+    # 한 묶음만 "모름"으로 바꾼다(처치 사슬 손실은 그대로). 생성에서 처치 guidance(ForecastModel.treat_w)의 비교 조건이 된다.
+    treat_drop: float = 0.0
+    # 처치를 generator에 직접(re_v22, models/states.py TherapyWindow): 질의 시각 k의 k·k−1·k−2시 처치와 t₀ 대비 변화로
+    # 처치 표현을 만들어 FM mix velocity의 층마다 FiLM으로 조절한다(0으로 시작). therapy_sizes와 fm_arch "mix"가 필요하다.
+    therapy_film: bool = False
     # 연속값 generator: "nf"(ProFITi 정규화 흐름) | "fm"(조건부 Flow Matching, models/fm.py). 키가 없는 예전 체크포인트는 "nf".
     generator: str = "nf"
     fm_layers: int = 3  # velocity 네트워크의 층 수(attn: 질의 self-attention 층, mix: pointwise 잔차 블록)
@@ -97,4 +105,5 @@ class ModelConfig:
             d.pop(k, None)
         for k in ("fm_noise_rho", "fm_noise_ell", "fm_noise_nugget", "fm_noise_cross", "therapy_sizes"):
             d[k] = tuple(d.get(k, ()))
+        d["therapy_groups"] = tuple(tuple(g) for g in d.get("therapy_groups", ()))
         return cls(**d)

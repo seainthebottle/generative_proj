@@ -65,6 +65,9 @@ class MixVelocityField(nn.Module):
       아핀이므로, 선형 mixing으로 상관을 표현할 수 있다.
     - c: 질의별 mixing 세기(h_k, τ의 선형 head).
     출력 head(g의 마지막 층과 c)는 0으로 초기화해 학습 시작 때 속도가 0이다(생성이 항등).
+
+    therapy_film(re_v22): h는 [조건 d | 처치 표현 d](models/states.py TherapyWindow)를 이어 붙인 [N, Q, 2d]다. 처치 표현은
+    조건에 더해지고(e_add) g의 블록마다 FiLM(hid·(1 + γ) + β)으로 들어간다. 모두 0으로 시작해 처음엔 처치를 안 쓴 것과 같다.
     """
 
     def __init__(self, cfg: ModelConfig):
@@ -83,13 +86,27 @@ class MixVelocityField(nn.Module):
         self.k = nn.Linear(d, d_attn)
         self.scale = 1.0 / math.sqrt(d_attn)
         self.mix_gain = nn.Linear(d, 1)
-        for lin in (self.out[1], self.mix_gain):
+        self.d = d
+        self.film = bool(getattr(cfg, "therapy_film", False))
+        zero = [self.out[1], self.mix_gain]
+        if self.film:
+            self.e_add = nn.Linear(d, d)
+            self.films = nn.ModuleList(nn.Linear(d, 2 * d) for _ in self.blocks)
+            zero += [self.e_add, *self.films]
+        for lin in zero:
             nn.init.zeros_(lin.weight)
             nn.init.zeros_(lin.bias)
 
+    def _split(self, h: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """h → (조건 [N, Q, d], 처치 표현 [N, Q, d] 또는 None)."""
+        if not self.film:
+            return h, None
+        e = h[..., self.d:]
+        return h[..., : self.d] + self.e_add(e), e
+
     def mean_of(self, h: torch.Tensor) -> torch.Tensor:
         """m(h_k) ≈ E[X_1,k | h_k](식 4.26): 질의별 조건부 평균 [N, Q]. h_k만 본다."""
-        return self.mean(h).squeeze(-1)
+        return self.mean(self._split(h)[0]).squeeze(-1)
 
     def aux_loss(self, x_1: torch.Tensor, h: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
         """평균 head의 사례별 제곱 오차 합 Σ_k (m(h_k) - X_1,k)² [N](연속 질의만). 조건부 매칭 손실(식 4.62)에서
@@ -100,9 +117,15 @@ class MixVelocityField(nn.Module):
     def forward(self, x_t: torch.Tensor, tau: torch.Tensor, h: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
         """x_t = X_τ [N, Q], tau = τ [N], h [N, Q, d], mask [N, Q](True = 연속 질의) → u^θ_τ [N, Q](mask 밖은 0)."""
         te = self.tau(tau).unsqueeze(1)  # [N, 1, d]
+        h_in = h
+        h, e = self._split(h)
         hid = h + self.y_in(x_t.unsqueeze(-1)) + te
-        for blk in self.blocks:
-            hid = hid + blk(hid)
+        for i, blk in enumerate(self.blocks):
+            x = hid
+            if e is not None:  # 처치로 층마다 조절(FiLM)
+                g, b = self.films[i](e).chunk(2, dim=-1)
+                x = hid * (1 + g) + b
+            hid = hid + blk(x)
         g = self.out(hid).squeeze(-1)  # pointwise: 자기 질의만 본다
         hc = h + te
         w = torch.tanh(self.q(hc) @ self.k(hc).transpose(1, 2) * self.scale)  # [N, Q, Q]
@@ -111,7 +134,7 @@ class MixVelocityField(nn.Module):
         pair = mask[:, :, None] & mask[:, None, :] & off_diag
         w = torch.where(pair, w, torch.zeros_like(w))
         alpha = w / (1.0 + w.abs().sum(-1, keepdim=True))  # Σ_j |α_kj| < 1
-        r = x_t - tau[:, None] * self.mean_of(h).detach()  # 잔차 r_j = X_τ,j - τ·m(h_j) ≈ X_τ,j - E[X_τ,j | h]
+        r = x_t - tau[:, None] * self.mean_of(h_in).detach()  # 잔차 r_j = X_τ,j - τ·m(h_j) ≈ X_τ,j - E[X_τ,j | h]
         r = torch.where(mask, r, torch.zeros_like(r))
         mix = (alpha @ r.unsqueeze(-1)).squeeze(-1)
         u = g + self.mix_gain(hc).squeeze(-1) * mix
@@ -255,11 +278,13 @@ def cfm_loss(field: nn.Module, x_1: torch.Tensor, h: torch.Tensor, mask: torch.T
 # [상목] Flow ODE를 학습한 u^θ_τ로 적분해 X_1을 산출하는 함수. 
 @torch.no_grad()
 def integrate(field: nn.Module, x_0: torch.Tensor, h: torch.Tensor, mask: torch.Tensor, steps: int = 16,
-              h_null: torch.Tensor | None = None, w: float = 1.0) -> torch.Tensor:
+              h_null: torch.Tensor | None = None, w: float = 1.0,
+              h_tnull: torch.Tensor | None = None, w_t: float = 1.0) -> torch.Tensor:
     """ [상목] Flow ODE d/dτ ψ_τ = u^θ_τ(ψ_τ | h)(식 3.19)를 ψ_0 = X_0(= x_0)에서 τ = 0 → 1로 적분해 X_1을 산출한다.
     여기서는 [REF 3] 교재 12p.에 짧게 소개된 the second-order midpoint method(§3.4.2, Code 1의 step·Code 2)로 적분한다.
     X_{τ+Δ} = X_τ + Δ·u^θ_{τ+Δ/2}(X_τ + (Δ/2)·u^θ_τ(X_τ)), Δ = step_size = 1/steps.
-    h_null을 주면 classifier-free guidance: ũ = (1 - w)·u^θ(· | ∅) + w·u^θ(· | c)(식 4.93)."""
+    h_null을 주면 classifier-free guidance: ũ = (1 - w)·u^θ(· | ∅) + w·u^θ(· | c)(식 4.93).
+    h_tnull(처치만 '모름'으로 둔 조건)을 주면 처치 guidance를 더한다: ũ += (w_t − 1)·(u^θ(· | c) − u^θ(· | c, 처치 ∅))."""
 
     # [상목] u^θ_τ(X_τ) 가 식에 두번 들어가므로 중간에 계산해 재사용한다. 
     def velocity(x_t, tau):
@@ -267,7 +292,11 @@ def integrate(field: nn.Module, x_0: torch.Tensor, h: torch.Tensor, mask: torch.
         u = field(x_t, tau_n, h, mask)  # u^θ_τ(x | H, c) (식 4.93)
         if h_null is not None and w != 1.0:
             u_null = field(x_t, tau_n, h_null, mask)  # u^θ_τ(x | H, ∅) (식 4.93)
-            u = u_null + w * (u - u_null)  # = (1 - w)·u_null + w·u (식 4.93)
+            u_c, u = u, u_null + w * (u - u_null)  # = (1 - w)·u_null + w·u (식 4.93)
+        else:
+            u_c = u
+        if h_tnull is not None and w_t != 1.0:
+            u = u + (w_t - 1.0) * (u_c - field(x_t, tau_n, h_tnull, mask))  # 처치가 만드는 차이만 키운다
         return u
 
     x_t = torch.where(mask, x_0, torch.zeros_like(x_0))  # τ = 0에서 X_τ = X_0
@@ -374,11 +403,12 @@ class FMGenerator(ContinuousGenerator):
 
     def decode(self, z: torch.Tensor, h: torch.Tensor, fmask: torch.Tensor, *, time: torch.Tensor | None = None,
                var: torch.Tensor | None = None, anchor: torch.Tensor | None = None,
-               h_null: torch.Tensor | None = None, w: float = 1.0) -> torch.Tensor:
+               h_null: torch.Tensor | None = None, w: float = 1.0,
+               h_tnull: torch.Tensor | None = None, w_t: float = 1.0) -> torch.Tensor:
         """독립 표준 정규 ε(인자 z) [N, Q] → 원천 X_0 ~ p → flow ODE 적분(X_1 - μ 공간, 식 3.19) → μ를 더한
         X_1 [N, Q]."""
         x_0 = self.base_noise(z, time, var, fmask)  # X_0 ~ p
-        x_1 = integrate(self.field, x_0, h, fmask, self.steps, h_null, w)  # X_1 - μ 공간의 표본
+        x_1 = integrate(self.field, x_0, h, fmask, self.steps, h_null, w, h_tnull, w_t)  # X_1 - μ 공간의 표본
         mu = self.prior_mean(anchor, var)
         return x_1 if mu is None else x_1 + torch.where(fmask, mu, torch.zeros_like(mu))
 

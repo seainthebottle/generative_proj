@@ -476,3 +476,47 @@ class TherapyCondition(nn.Module):
         idx = hour_index(time).unsqueeze(-1).expand(*time.shape, K)
         t = _unknown_to_last(tpath.gather(1, idx), self.size_t)
         return h + sum(e(t[..., k]) for k, e in enumerate(self.embs))
+
+
+class TherapyWindow(nn.Module):
+    """질의 시각 k(⌈t⌉시)의 처치 표현 e [N, Q, d](therapy_film, re_v22). generator 조건 h와 따로 두어 FM mix velocity가
+    층마다 FiLM으로 쓴다(models/fm.py MixVelocityField).
+
+    - 지연: k, k−1, k−2시 처치(0시 이전은 t₀의 처치 treat0)를 시차별·채널별 임베딩으로 더한다. 수액·승압제처럼 효과가
+      늦게 나타나는 처치를 위해서다.
+    - 변화: k시 처치의 t₀ 대비 변화(범주 차 / (범주 수 − 1))와 둘 다 아는지 표시. 처치 수준은 이력에 이미 드러나므로
+      결과를 바꾸는 정보는 대부분 변화 쪽이다.
+    모르는 칸(−1)은 채널마다 따로 둔 '모름' 임베딩이고 변화는 0이다."""
+
+    LAGS = 3
+
+    def __init__(self, sizes, d: int):
+        super().__init__()
+        self.sizes = tuple(int(c) for c in sizes)
+        K = len(self.sizes)
+        self.register_buffer("size_t", torch.tensor(self.sizes, dtype=torch.long), persistent=False)
+        self.register_buffer("span", torch.tensor([max(c - 1, 1) for c in self.sizes], dtype=torch.float32),
+                             persistent=False)
+        self.embs = nn.ModuleList(nn.ModuleList(nn.Embedding(c + 1, d) for c in self.sizes) for _ in range(self.LAGS))
+        self.delta = nn.Linear(2 * K, d)
+        self.out = nn.Sequential(nn.GELU(), nn.Linear(d, d))
+
+    def forward(self, time: torch.Tensor, tpath: torch.Tensor, treat0: torch.Tensor) -> torch.Tensor:
+        """time [N, Q], tpath [N, 24, K], treat0 [N, K](−1 모름) → e [N, Q, d]."""
+        P = torch.cat([treat0.unsqueeze(1), tpath], dim=1)  # [N, 25, K]: 0 = t₀, j = t₀ + j시
+        K = P.shape[-1]
+        j = hour_index(time) + 1  # [N, Q]
+        e = 0.0
+        cur = None
+        for lag, embs in enumerate(self.embs):
+            idx = (j - lag).clamp(min=0).unsqueeze(-1).expand(*j.shape, K)
+            t = P.gather(1, idx)  # [N, Q, K]
+            if lag == 0:
+                cur = t
+            tu = _unknown_to_last(t, self.size_t)
+            e = e + sum(emb(tu[..., k]) for k, emb in enumerate(embs))
+        base = treat0.unsqueeze(1).expand_as(cur)
+        known = (cur >= 0) & (base >= 0)
+        d = torch.where(known, (cur - base).to(self.span.dtype) / self.span, torch.zeros_like(self.span).expand_as(cur))
+        e = e + self.delta(torch.cat([d, known.to(d.dtype)], dim=-1).to(self.delta.weight.dtype))
+        return self.out(e)

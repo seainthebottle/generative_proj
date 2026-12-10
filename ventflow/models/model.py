@@ -27,7 +27,7 @@ from .config import ModelConfig
 from .encoder import ConditionEncoder
 from .generator import ContinuousGenerator, build_generator
 from .states import (DEAD, N_HOURS, N_TX, TX_UNKNOWN, PathConditioner, StateDecoder, StatePathModel, TherapyCondition,
-                     TherapyDecoder, TreatDecoder, carry_alive, hour_index)
+                     TherapyDecoder, TherapyWindow, TreatDecoder, carry_alive, hour_index)
 
 _LOG_2PI = math.log(2 * math.pi)
 
@@ -76,6 +76,10 @@ class ForecastModel(nn.Module):
                 if getattr(cfg, "therapy_sizes", ()):  # 처치 채널 사슬(FiO₂·환기 설정·수액·약물)
                     self.treats = TherapyDecoder(cfg)
                     self.treat_cond = TherapyCondition(cfg.therapy_sizes, cfg.d_model)
+                    if getattr(cfg, "therapy_film", False):  # 처치를 generator에 직접(re_v22)
+                        if getattr(cfg, "generator", "nf") != "fm" or getattr(cfg, "fm_arch", "attn") != "mix":
+                            raise ValueError("therapy_film에는 generator='fm', fm_arch='mix'가 필요합니다.")
+                        self.treat_film = TherapyWindow(cfg.therapy_sizes, cfg.d_model)
                 else:
                     self.treats = TreatDecoder(cfg)
                     self.treat_cond = nn.Embedding(N_TX + 1, cfg.d_model)  # 질의 시각의 처치 → generator 조건(flow 성분)
@@ -98,6 +102,8 @@ class ForecastModel(nn.Module):
         # 처치 채널 사슬: 생성에서 실제 처치(batch.treat_path)로 고정할 채널 번호. 실제값과 대조할 때 쓴다
         # (실제 처치는 t₀ 이후 정보이므로 예측 성능이 아니라 '처치가 실제와 같을 때의 생리 경과'를 본다).
         self.fix_actual: tuple[int, ...] = ()
+        # 처치 guidance 세기(FM, treat_drop으로 학습한 모델): 처치를 아는 조건과 처치만 '모름'인 조건의 속도 차이를 w_t배로.
+        self.treat_w = 1.0
 
     # ----- 성분(상태 사슬 / flow) -----
     @property
@@ -108,6 +114,31 @@ class ForecastModel(nn.Module):
     @staticmethod
     def component_of(param_name: str) -> str:
         return "path" if param_name.startswith(("states.", "state_encoder.", "treats.")) else "flow"
+
+    def _film(self, h: torch.Tensor, time: torch.Tensor, tpath: torch.Tensor, treat0: torch.Tensor) -> torch.Tensor:
+        """therapy_film이면 generator 조건 뒤에 처치 표현을 이어 붙인다 [.., 2d](models/fm.py MixVelocityField)."""
+        if getattr(self, "treat_film", None) is None:
+            return h
+        return torch.cat([h, self.treat_film(time, tpath, treat0).to(h.dtype)], dim=-1)
+
+    def _drop_treat(self, tp: torch.Tensor, t0: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """학습 때 generator에 주는 처치 가리기(treat_drop): 사례마다 확률 p로 전부, 또 확률 p로 한 묶음만 −1."""
+        p = float(getattr(self.cfg, "treat_drop", 0.0))
+        if not (self.training and p > 0 and tp.dim() == 3):
+            return tp, t0
+        B, K = tp.shape[0], tp.shape[-1]
+        u = torch.rand(B, device=tp.device)
+        hide = torch.zeros(B, K, dtype=torch.bool, device=tp.device)
+        hide |= (u < p)[:, None]  # 전부
+        groups = getattr(self.cfg, "therapy_groups", ()) or tuple((k,) for k in range(K))
+        one = (u >= p) & (u < 2 * p)  # 한 묶음
+        g = torch.randint(len(groups), (B,), device=tp.device)
+        for gi, idx in enumerate(groups):
+            m = one & (g == gi)
+            hide[:, list(idx)] |= m[:, None]
+        tp = torch.where(hide[:, None, :], torch.full_like(tp, -1), tp)
+        t0 = torch.where(hide, torch.full_like(t0, -1), t0)
+        return tp, t0
 
     def _with_treat(self, h: torch.Tensor, time: torch.Tensor, tpath: torch.Tensor) -> torch.Tensor:
         """generator 조건 h에 질의 시각(⌈t⌉시)의 처치 임베딩을 더한다. tpath [N, 24](−1 모름)."""
@@ -207,10 +238,13 @@ class ForecastModel(nn.Module):
                     raise ValueError(f"처치 사슬 모델에는 batch.treat_path {list(want)}가 필요합니다.")
                 # 마지막 관측 처치(treat0)와 관측 상태 경로를 바탕으로 처치 경로를 평가한다.
                 out["treat"], out["treat_n"] = self.treats.log_prob(mem, valid, tp, batch.treat0, path)
-                # 질의 시각에 해당하는 처치 정보를 generator 조건 h에 더한다.
-                h = self._with_treat(h, c["time"], unk(tp))
+                # 질의 시각에 해당하는 처치 정보를 generator 조건 h에 더한다(treat_drop이면 일부 사례는 가린다).
+                tpc, t0c = self._drop_treat(unk(tp), unk(batch.treat0))
+                h = self._with_treat(h, c["time"], tpc)
             # 같은 방식으로 상태 정보를 더한다. 급변 점수 s는 cfg_drop 적용 시에도 전달한다.
             h = self.path_cond(h, c["time"], unk(path), s)
+            if self.treats is not None:
+                h = self._film(h, c["time"], tpc, t0c)
 
         # FM 평가에는 고정 시드를 써서 같은 배치에서 보간 시각과 시작 잡음을 재현한다.
         gen = None if self.training else torch.Generator().manual_seed(0)
@@ -234,6 +268,8 @@ class ForecastModel(nn.Module):
             if self.treats is not None:
                 h = self._with_treat(h, c["time"], batch.treat_path)
             h = self.path_cond(h, c["time"], batch.state_path, s)
+            if self.treats is not None:
+                h = self._film(h, c["time"], batch.treat_path, batch.treat0)
         return {"y": torch.gather(batch.query_value, 1, c["perm"]), "h": h,
                 "fmask": self.flow_mask(c["var"], c["mask"]), "time": c["time"], "var": c["var"]}
 
@@ -402,10 +438,17 @@ class ForecastModel(nn.Module):
         B = batch.batch_size
         # 생성한 상태 경로를 나중에 표본별·환자별로 확인할 수 있도록 저장한다.
         self.last_path = path.reshape(n, B, N_HOURS)
+        h_tnull = None
         if self.treats is not None:
             # 이미 뽑은 상태에 맞춰 처치를 생성하고, 각 연속값 질의에는 해당 시각의 처치를 알려준다.
             tpath = self.sample_treats(batch, path, n, generator, cond=c)
             self.last_treat = tpath.reshape(n, B, *tpath.shape[1:])
+            t0n = self._expand(batch.treat0, n)
+            if self.treat_w != 1.0:  # 처치 guidance의 비교 조건: 처치만 '모름'
+                if not self.is_fm:
+                    raise ValueError("처치 guidance(treat_w)는 FM generator에서만 쓴다.")
+                h_tnull = self._film(self.path_cond(self._with_treat(h, time, torch.full_like(tpath, -1)), time, path, s),
+                                     time, torch.full_like(tpath, -1), torch.full_like(t0n, -1))
             h = self._with_treat(h, time, tpath)
             if h_null is not None:
                 # CFG의 비교용 조건에는 학습 때처럼 처치를 모른다는 표시를 넣는다.
@@ -416,8 +459,13 @@ class ForecastModel(nn.Module):
             h_null = self.path_cond(h_null, time, torch.full_like(path, -1), s)
         # 실제로 뽑은 상태 경로를 조건에 반영한 뒤, 표본마다 시작 잡음 z에서 연속값을 생성한다.
         hc = self.path_cond(h, time, path, s)
+        if self.treats is not None:
+            hc = self._film(hc, time, tpath, t0n)
+            if h_null is not None:
+                h_null = self._film(h_null, time, torch.full_like(tpath, -1), torch.full_like(t0n, -1))
+        kw = {"h_tnull": h_tnull, "w_t": self.treat_w} if h_tnull is not None else {}
         y = self.flow.decode(z, hc, fmask, time=time, var=var, anchor=self._expand(batch.anchor, n),
-                             h_null=h_null, w=self.cfg_w)
+                             h_null=h_null, w=self.cfg_w, **kw)
         # NF의 CFG는 이후 재표집에 쓸 log density ratio를 저장한다. FM은 decode에서 두 velocity를 결합한다.
         if h_null is not None:
             r = self.flow.guidance_log_ratio(y, hc, h_null, fmask)
