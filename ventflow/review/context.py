@@ -33,6 +33,20 @@ class ReviewContext:
 
         self.vars = list(TR.OUTPUT_VARS)
         self.disp = _Block.build(self.target_obs, {v: i for i, v in enumerate(self.vars)})
+        self.m1, self.m2 = Path(m1), Path(m2)
+        self._derive()
+
+    def extend_early(self, stay_ids: list[int], min_icu_h: float) -> int:
+        """뷰어 전용: 고른 입실에 'ICU 입실 후 min_icu_h시간'부터의 판단 사례를 더한다(review/early_cases.py)."""
+        from .early_cases import extend
+
+        self.cases, self.hourly, n = extend(self.cases, self.hourly, stay_ids, self.m1, self.m2, min_icu_h)
+        self._asm.clear()
+        self._derive()
+        return n
+
+    def _derive(self) -> None:
+        cases, hourly = self.cases, self.hourly
         self.t0h = hours(cases.t0)
         end = cases.outtime.copy()
         died = cases.death_time.notna() & (cases.death_time < end)

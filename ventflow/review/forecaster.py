@@ -97,6 +97,15 @@ def load_forecaster(run_dir: Path, device: torch.device) -> Forecaster:
     return _LOADERS[arch](run_dir, device)
 
 
+def _train_max_history(run_dir: Path, default: int = 1024) -> int:
+    """학습 때 쓴 이력 token 상한(72시간 이력 모델은 1536). 기록이 없으면 평가 기본값."""
+    p = run_dir / "report.json"
+    if not p.exists():
+        return default
+    mh = json.loads(p.read_text(encoding="utf-8")).get("train_config", {}).get("max_history")
+    return max(default, int(mh)) if mh else default
+
+
 def _report_summary(run_dir: Path) -> dict:
     p = run_dir / "report.json"
     if not p.exists():
@@ -256,4 +265,5 @@ def _load_model(run_dir: Path, device: torch.device) -> ModelForecaster:
 
     model, extra = load_checkpoint(run_dir / "model.pt", device)
     fs = FeatureSpace.from_dict(extra["feature_space"])
-    return ModelForecaster(run_dir.name, model, fs, device, info=_report_summary(run_dir))
+    return ModelForecaster(run_dir.name, model, fs, device, info=_report_summary(run_dir),
+                           max_history=_train_max_history(run_dir))

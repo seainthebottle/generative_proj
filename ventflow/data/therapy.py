@@ -267,28 +267,11 @@ def stay_obs(stays: pd.DataFrame, rates: dict) -> pd.DataFrame:
     return pd.concat(rows, ignore_index=True)[cols] if rows else pd.DataFrame(columns=cols)
 
 
-def main(argv=None) -> int:
-    from ventflow.config.settings import PROJECT_ROOT
-
+def load_sources(m1: Path, m2: Path, stay_ids: list) -> tuple[dict, dict]:
+    """입실들의 환기 설정·FiO₂ 기록(samples)과 주입 적분기(rates). case_channels·stay_obs의 입력."""
     from .treatments import sedation_intervals
 
-    ap = argparse.ArgumentParser(description="시간별 처치 채널(FiO₂·환기 설정·수액·약물)")
-    ap.add_argument("--m1", default=str(PROJECT_ROOT / "data" / "m1"))
-    ap.add_argument("--m2", default=str(PROJECT_ROOT / "data" / "m2"))
-    args = ap.parse_args(argv)
-    m1, m2 = Path(args.m1), Path(args.m2)
-    t = time.time()
-    cases = pd.read_parquet(m1 / "cases.parquet", columns=["stay_id", "t0", "action"])
-    cases["t0"] = cases.t0.astype(NS)
-    hs = pd.read_parquet(m2 / "hourly_states.parquet", columns=["case", "hour", "support_state", "death"])
-    if len(hs) != len(cases) * N_H:
-        raise RuntimeError("hourly_states가 cases와 맞지 않습니다. ventflow.data.support를 다시 실행하세요.")
-    hs = hs.sort_values(["case", "hour"])
-    states = hs.support_state.to_numpy().reshape(len(cases), N_H)
-    death = hs.death.to_numpy().reshape(len(cases), N_H)
-    stay_ids = cases.stay_id.unique().tolist()
-    filt = [("stay_id", "in", stay_ids)]
-
+    filt = [("stay_id", "in", list(stay_ids))]
     print("환기 설정·FiO₂ 기록…", flush=True)
     chart = pd.read_parquet(m2 / "obs_chart.parquet", filters=filt + [("var", "in", list(VENT_VARS.values()))],
                             columns=["stay_id", "var", "charttime", "value"])
@@ -317,7 +300,29 @@ def main(argv=None) -> int:
              "vaso": integrators(ne[(ne.ne_equivalent > 0) & (ne.endtime > ne.starttime)], "ne_equivalent", None),
              "sed": integrators(one(sedation_intervals(sed)), "one", None),
              "nmb": integrators(one(nmb[(nmb.endtime > nmb.starttime) & nmb.rate.notna()]), "one", None)}
+    return samples, rates
 
+
+def main(argv=None) -> int:
+    from ventflow.config.settings import PROJECT_ROOT
+
+    ap = argparse.ArgumentParser(description="시간별 처치 채널(FiO₂·환기 설정·수액·약물)")
+    ap.add_argument("--m1", default=str(PROJECT_ROOT / "data" / "m1"))
+    ap.add_argument("--m2", default=str(PROJECT_ROOT / "data" / "m2"))
+    args = ap.parse_args(argv)
+    m1, m2 = Path(args.m1), Path(args.m2)
+    t = time.time()
+    cases = pd.read_parquet(m1 / "cases.parquet", columns=["stay_id", "t0", "action"])
+    cases["t0"] = cases.t0.astype(NS)
+    hs = pd.read_parquet(m2 / "hourly_states.parquet", columns=["case", "hour", "support_state", "death"])
+    if len(hs) != len(cases) * N_H:
+        raise RuntimeError("hourly_states가 cases와 맞지 않습니다. ventflow.data.support를 다시 실행하세요.")
+    hs = hs.sort_values(["case", "hour"])
+    states = hs.support_state.to_numpy().reshape(len(cases), N_H)
+    death = hs.death.to_numpy().reshape(len(cases), N_H)
+    stay_ids = cases.stay_id.unique().tolist()
+
+    samples, rates = load_sources(m1, m2, stay_ids)
     arr = case_channels(cases, states, death, samples, rates)
     np.save(m2 / "therapy_case_hourly.npy", arr)
     stays = pd.read_parquet(m1 / "raw" / "stays.parquet", columns=["stay_id", "intime", "outtime"])

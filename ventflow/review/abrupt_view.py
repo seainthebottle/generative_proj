@@ -37,6 +37,7 @@ import pandas as pd
 import torch
 
 from ventflow.config.settings import PROJECT_ROOT
+from ventflow.data.cohort import CohortConfig
 
 LABEL = {"hr": ("HR", "/분"), "map": ("MAP", "mmHg"), "spo2": ("SpO₂", "%"), "rr": ("RR", "/분"),
          "temperature": ("체온", "°C"), "sbp": ("SBP", "mmHg"), "dbp": ("DBP", "mmHg")}
@@ -146,7 +147,8 @@ def stay_record(k: int, stay_id: int, ctx, stays: pd.DataFrame, vent, text, ref,
     ch = ((cs.t0 - intime) / pd.Timedelta(hours=1)).to_numpy(float)
     o = np.argsort(ch)
     index = {"h": ch[o], "pos": np.flatnonzero((ctx.cases.stay_id == stay_id).to_numpy())[o],
-             "action": cs.action.to_numpy()[o].astype(int)}
+             "action": cs.action.to_numpy()[o].astype(int),
+             "early": (cs["viewer_early"].to_numpy(bool) if "viewer_early" in cs else np.zeros(len(cs), bool))[o]}
     r = lambda a, d=2: [None if not np.isfinite(x) else round(float(x), d) for x in a]  # noqa: E731
     return {"id": f"P{k + 1}", "los_h": round(los, 1), "died": bool(len(death) and death.iloc[0] <= outtime),
             "ext_t0": [round(float((pd.Timestamp(x) - intime) / pd.Timedelta(hours=1)), 2) for x in ext],
@@ -158,7 +160,7 @@ def stay_record(k: int, stay_id: int, ctx, stays: pd.DataFrame, vent, text, ref,
 
 
 class Forecasting:
-    """서버에서 누른 시각에 가장 가까운 예측 가능 시점(코호트 t₀)의 24시간을 발관·유지 두 조건으로 생성해 바이탈
+    """서버에서 누른 시각(화면이 1시간 안의 예측 시점으로 맞춰 보냄)에 가장 가까운 예측 가능 시점(코호트 t₀)의 24시간을 발관·유지 두 조건으로 생성해 바이탈
     10·50·90% 분위수를 낸다(사망 뒤 값 제외). 누를 때마다 새 난수로 다시 생성한다(한 번의 생성 안에서 두 조건은
     같은 난수). 생성한 급변 값은 내지 않는다."""
 
@@ -197,7 +199,7 @@ class Forecasting:
                 q[str(a)] = {LABEL.get(v, (v, ""))[0]: [[None if not np.isfinite(z) else round(float(z), 1) for z in row]
                                                         for row in np.nanquantile(pp[:, :, self.vi[v]], [0.1, 0.5, 0.9], axis=0)]
                              for v in self.vars}
-        out = {"t0": round(float(ix["h"][k]), 2), "observed": int(ix["action"][k]), "n": self.n, "q": q, "run": self.calls,
+        out = {"t0": round(float(ix["h"][k]), 2), "observed": int(ix["action"][k]), "early": bool(ix["early"][k]), "n": self.n, "q": q, "run": self.calls,
                "times": [float(t) for t in self.grid.times]}
         print(f"예측 범위: P{pi + 1} 입실 후 {ix['h'][k]:.1f}h, 발관·유지 표본 {self.n}개씩, {time.time() - t:.1f}s", flush=True)
         return out
@@ -262,6 +264,8 @@ def main(argv=None) -> int:
     ap.add_argument("--out", default=None, help="기본: outputs/review/abrupt_view_<split>.html")
     ap.add_argument("--m1", default=str(PROJECT_ROOT / "data" / "m1"))
     ap.add_argument("--m2", default=str(PROJECT_ROOT / "data" / "m2"))
+    ap.add_argument("--min-icu-hours", type=float, default=24.0,
+                    help="--serve: 예측 시점을 ICU 입실 후 이 시간부터(뷰어 전용, 코호트는 48시간). 48이면 코호트 그대로")
     args = ap.parse_args(argv)
 
     from tqdm import tqdm
@@ -272,6 +276,12 @@ def main(argv=None) -> int:
     from .scenarios import abrupt_setup
 
     ctx = ReviewContext(Path(args.m1), Path(args.m2), args.seed)
+    stay_ids = pick_stays(ctx.cases, args.split, args.n, np.random.default_rng(args.seed))
+    min_icu = CohortConfig().min_icu_hours
+    if args.serve and args.min_icu_hours < min_icu:
+        n_early = ctx.extend_early(stay_ids, args.min_icu_hours)
+        min_icu = args.min_icu_hours
+        print(f"뷰어 전용 이른 예측 시점: 입실 후 {min_icu:g}–{CohortConfig().min_icu_hours:g}시간 사례 {n_early}개 추가")
     f = None
     if args.serve:
         from ventflow.config import seed_everything, select_device
@@ -282,7 +292,6 @@ def main(argv=None) -> int:
         f = load_forecaster(PROJECT_ROOT / "outputs" / args.run, select_device(args.device))
     asm = ctx.assembler(f.fs if f is not None else load_feature_space(args.run))
     ref, thr = abrupt_setup(ctx, asm, args.seed)
-    stay_ids = pick_stays(ctx.cases, args.split, args.n, np.random.default_rng(args.seed))
     # 호흡 지원 상태: 발관에서 자르지 않은 원래 환기 구간과 기기 기록
     m1, m2 = Path(args.m1), Path(args.m2)
     vent = pd.read_parquet(m1 / "raw" / "ventilation.parquet")
@@ -297,9 +306,12 @@ def main(argv=None) -> int:
     recs, index = [b[0] for b in built], [b[1] for b in built]
     for rec, ix in zip(recs, index):
         rec["cohort_h"] = [round(float(h), 2) for h in ix["h"]]
+        rec["early_h"] = [round(float(h), 2) for h, e in zip(ix["h"], ix["early"]) if e]
     meta = {"split": args.split, "n": len(recs), "seed": args.seed, "thr": round(thr, 3), "hours": int(ref.hours),
             "vars": [LABEL.get(v, (v, ""))[0] for v in ref.vars], "states": STATES,
-            "forecast": None if f is None else {"run": args.run, "samples": args.samples}}
+            "forecast": None if f is None else {"run": args.run, "samples": args.samples},
+            "cohort": {"min_icu_h": min_icu, "base_icu_h": CohortConfig().min_icu_hours,
+                       "min_vent_h": CohortConfig().min_vent_hours}}
     out = Path(args.out) if args.out else PROJECT_ROOT / "outputs" / "review" / f"abrupt_view_{args.split}.html"
     out.parent.mkdir(parents=True, exist_ok=True)
     data = json.dumps({"meta": meta, "patients": recs}, ensure_ascii=False).replace("</", "<\\/")
@@ -395,7 +407,7 @@ function show(i){
       box.innerHTML=`<b>24시간 예측 범위</b><button data-c="both">두 조건</button><button data-c="0">발관</button><button data-c="1">유지</button>
         <span><svg width="26" height="10"><rect width="26" height="10" rx="2" fill="var(--ext)" opacity=".3"/><line x1="0" x2="26" y1="5" y2="5" stroke="var(--ext)" stroke-width="2"/></svg> 발관</span>
         <span><svg width="26" height="10"><rect width="26" height="10" rx="2" fill="var(--mnt)" opacity=".3"/><line x1="0" x2="26" y1="5" y2="5" stroke="var(--mnt)" stroke-width="2" stroke-dasharray="5 3"/></svg> 유지</span>
-        <span class="msg">시간축을 누르면 가장 가까운 예측 시점(회색 띠)에서 24시간을 생성해 10–90% 범위와 중앙값을 보인다</span>`;
+        <span class="msg">예측 시점(회색 띠)을 누르면 그 시점에서 24시간을 생성해 10–90% 범위와 중앙값을 보인다</span>`;
       FC={p,i,dt,ov,box,res:null,c:"both"};
       box.querySelectorAll("button").forEach(b=>b.addEventListener("click",()=>{FC.c=b.dataset.c;markBtn();if(FC.res)drawFc()}));
       markBtn();
@@ -423,6 +435,10 @@ function draw(P,p,fit){
   const tl=document.createElement("div");tl.className="tl";P.appendChild(tl);
   const lab=el("svg",{width:LW,height:10,class:"lab"},tl);
   const sc=document.createElement("div");sc.className="sc";tl.appendChild(sc);
+  if(!fit)sc.addEventListener("wheel",ev=>{  // 상세 화면: 세로 휠도 좌우 이동(끝에 닿으면 페이지 스크롤로 넘김)
+    const d=Math.abs(ev.deltaX)>Math.abs(ev.deltaY)?ev.deltaX:ev.deltaY, max=sc.scrollWidth-sc.clientWidth;
+    if(!d||(d<0&&sc.scrollLeft<=0)||(d>0&&sc.scrollLeft>=max-1))return;
+    ev.preventDefault();sc.scrollLeft+=d*(ev.deltaMode===1?20:1)},{passive:false});
   const visW=Math.max(600,P.clientWidth-28-LW), PAD=8, pxh=fit?(visW-PAD)/T1:visW/VIEW_H;
   const W=fit?visW:Math.max(visW,Math.ceil(T1*pxh)+PAD);
   const svg=el("svg",{width:W,height:10,role:"img","aria-label":`${p.id} 입실 시간축(${fit?"전체":"2일 단위"})`},sc);
@@ -443,7 +459,8 @@ function draw(P,p,fit){
   const hs=fit?10:14; rowLabel("호흡 지원",y,hs,true);
   p.support.forEach((s,k)=>el("rect",{x:x(p.grid[k]),y,width:cw+0.4,height:hs,fill:SUP[s]},svg));
   y+=hs+(M.forecast&&p.cohort_h.length?(fit?5:7):12);
-  if(M.forecast&&p.cohort_h.length){rowLabel("예측 시점",y-3,9);p.cohort_h.forEach(h=>el("rect",{x:x(h)-cw/2,y,width:Math.max(cw,1.5),height:3,fill:"var(--text-secondary)"},svg));y+=3+(fit?6:9)}
+  if(M.forecast&&p.cohort_h.length){rowLabel("예측 시점",y-3,9);const E=new Set(p.early_h||[]);  // 이른 시점(코호트 밖, 뷰어 전용)은 흐리게
+    p.cohort_h.forEach(h=>el("rect",{x:x(h)-cw/2,y,width:Math.max(cw,1.5),height:3,fill:"var(--text-secondary)",opacity:E.has(h)?0.4:1},svg));y+=3+(fit?6:9)}
   const rows={};
   // ④ 바이탈(세로 척도는 입실 전체의 최소·최대)
   const hv=fit?34:62, vit=Object.values(p.vitals);
@@ -472,8 +489,11 @@ function draw(P,p,fit){
   hit.addEventListener("mousemove",ev=>{
     const r=svg.getBoundingClientRect(), h=Math.max(0,Math.min(T1,(ev.clientX-r.left-PAD/2)/pxh));
     const k=Math.max(0,Math.min(n-1,Math.round(h)));cross.setAttribute("x1",x(h));cross.setAttribute("x2",x(h));cross.setAttribute("opacity",1);
+    const why=M.forecast&&FC&&FC.p===p?noForecast(p,h,k):null;  // 예측 불가 시점: 빨간 선, 금지 커서, 툴팁에 사유
+    cross.setAttribute("stroke",why?"var(--flag)":"var(--text-primary)");cross.setAttribute("stroke-width",why?2:0.8);
+    hit.style.cursor=why?"not-allowed":(M.forecast&&FC&&FC.p===p?"crosshair":(fit?"pointer":""));
     const a=p.A[k], zs=Object.entries(p.zvar).map(([v,z])=>[v,z[k]]).filter(e=>e[1]!=null).sort((u,w)=>w[1]-u[1]);
-    tip.innerHTML=`<b>입실 후 ${hhmm(h)}</b><br><span class="k">급변 점수 A</span> ${fmt(a,2)}${a!=null&&a>M.thr?" · <b>급변</b>":""}`
+    tip.innerHTML=(why?`<b style="color:var(--flag)">예측 불가</b> · ${why}<br>`:"")+`<b>입실 후 ${hhmm(h)}</b><br><span class="k">급변 점수 A</span> ${fmt(a,2)}${a!=null&&a>M.thr?" · <b>급변</b>":""}`
       +(zs.length?`<br><span class="k">가장 큰 변화</span> ${zs.slice(0,2).map(e=>`${e[0]} |z| ${fmt(e[1],1)}`).join(", ")}`:"")
       +`<br><span class="k">호흡 지원</span> ${M.states[p.support[k]]}`
       +vit.map(v=>{const b=near(v,h);let fs="";
@@ -490,21 +510,34 @@ function draw(P,p,fit){
 let FC=null;
 function conds(){return FC.c==="both"?["0","1"]:[FC.c]}
 function markBtn(){FC.box.querySelectorAll("button").forEach(b=>b.classList.toggle("on",b.dataset.c===FC.c))}
+function noForecast(p,h,k){
+  // 누른 곳 1시간 안에 예측 시점이 없으면 사유 문자열, 있으면 null
+  const H=p.cohort_h;if(H.some(t=>Math.abs(t-h)<=1))return null;
+  if(!H.length)return "이 입실에는 예측 시점이 없음";
+  if(p.support[k]!==4)return "침습 환기 중이 아님";
+  if(h<M.cohort.min_icu_h)return `입실 후 ${M.cohort.min_icu_h}시간 전`;
+  if(h<H[0])return `연속 침습 환기 ${M.cohort.min_vent_h}시간 미만`;
+  return "환기 종료 직전이거나 코호트 제외 구간(기관절개·계획외 발관 뒤 등)"}
 function pick(h){
   // 누른 시각에서 가장 가까운 예측 시점을 서버에 요청
   const H=FC.p.cohort_h;let k=0;H.forEach((t,q)=>{if(Math.abs(t-h)<Math.abs(H[k]-h))k=q});
-  const t0=H[k],snap=Math.abs(t0-h)>1?h:null,dt=FC.dt,want=FC,msg=FC.box.querySelector(".msg"),req=(FC.req=(FC.req||0)+1);
+  const t0=H[k],dt=FC.dt,want=FC,msg=FC.box.querySelector(".msg");
+  const why=noForecast(FC.p,h,Math.max(0,Math.min(FC.p.grid.length-1,Math.round(h))));
+  if(why){  // 누른 곳 1시간 안에 예측 시점이 없으면 다른 시점으로 옮기지 않고 실패를 알린다
+    msg.innerHTML=`<b style="color:var(--flag)">이동 불가</b>: 입실 후 ${hhmm(Math.max(0,h))} — ${why}. 회색 띠 위를 누른다.`;
+    return}
+  const req=(FC.req=(FC.req||0)+1);
   const vl=dt.sc.scrollLeft,vw=dt.sc.clientWidth;
   if(dt.x(t0)<vl||dt.x(t0+24)>vl+vw)dt.sc.scrollLeft=Math.max(0,dt.x(t0-12));
   const pend=dt.svg.querySelector("g.pend");if(pend)pend.remove();
   const g0=el("g",{class:"pend"});dt.svg.insertBefore(g0,dt.hit);
   el("line",{x1:dt.x(t0),x2:dt.x(t0),y1:2,y2:dt.y-14,stroke:"var(--text-primary)","stroke-width":2,"stroke-dasharray":"4 3"},g0);
   el("text",{x:dt.x(t0)+5,y:14,style:"fill:var(--text-primary);font-weight:600;font-size:12px"},g0).textContent="생성 중…";
-  msg.innerHTML=`<b>입실 후 ${hhmm(t0)}</b>에서 발관·유지 24시간 생성 중…`+(snap!=null?` (누른 곳 ${hhmm(snap)}에서 가장 가까운 예측 시점)`:"");
+  msg.innerHTML=`<b>입실 후 ${hhmm(t0)}</b>에서 발관·유지 24시간 생성 중…`;
   fetch(`/forecast?p=${FC.i}&h=${t0}`).then(r=>r.json()).then(res=>{
     if(want!==FC||req!==FC.req)return;g0.remove();
     if(res.error){msg.textContent=res.error;return}
-    FC.res=res;FC.snap=snap;drawFc();
+    FC.res=res;drawFc();
   }).catch(e=>{if(req!==FC.req)return;g0.remove();msg.textContent="서버에 연결하지 못했다(--serve로 띄운 http://127.0.0.1 주소에서 열었는지 확인): "+e});
 }
 function drawFc(){[FC.ov,FC.dt].forEach(drawFcOn);msgFc()}  // 입실 전체와 48시간 화면 둘 다
@@ -528,8 +561,8 @@ function drawFcOn(dt){
       if(md)el("path",{d:md,fill:"none",stroke:col,"stroke-width":sw,"stroke-dasharray":c==="1"?(dt.fit?"3 2":"6 3"):"none","stroke-linejoin":"round"},g)}});
 }
 function msgFc(){const res=FC.res,t0=res.t0;
-  FC.box.querySelector(".msg").innerHTML=(FC.snap!=null?`누른 곳(${hhmm(FC.snap)})에서 가장 가까운 예측 시점 · `:"")
-    +`t₀ = 입실 후 <b>${hhmm(t0)}</b> · 생성 ${res.run}회째 · 실제 결정 <b>${res.observed?"유지":"발관"}</b> · 조건마다 표본 ${res.n}개, 10–90% 범위와 중앙값`;
+  FC.box.querySelector(".msg").innerHTML=`t₀ = 입실 후 <b>${hhmm(t0)}</b> · 생성 ${res.run}회째 · 실제 결정 <b>${res.observed?"유지":"발관"}</b> · 조건마다 표본 ${res.n}개, 10–90% 범위와 중앙값`
+    +(res.early?`<br><b>코호트 밖 시점</b>(입실 후 ${M.cohort.base_icu_h}시간 전, 뷰어 전용): 모델은 ${M.cohort.base_icu_h}시간 이후 사례로만 학습해 이력이 짧은 이 시점은 학습 분포 밖이다`:"");
 }
 list(); show(0);
 </script></body></html>

@@ -122,7 +122,8 @@ outputs/<run>/ (체크포인트, 지표, 화면, 버전 관리 제외)
 | [review/forecaster.py](review/forecaster.py) | 모델과 무관한 생성 인터페이스 `Forecaster`(이름, 조건 목록, `sample`)와 어댑터 등록(`register`, `load_forecaster`). 새 모델은 이 프로토콜을 구현해 체크포인트의 `architecture` 값에 연결하면 `export.py`를 고치지 않고 화면에 나온다. |
 | [review/context.py](review/context.py) | 검토 화면용 실제 자료 적재와 사례별 표시 자료(원래 단위, $t_0$ 기준 상대 시각). 날짜와 ID는 화면에 넣지 않는다. |
 | [review/export.py](review/export.py) | **CLI.** 사례 선택 → 모델별·조건별 격자 생성 → event 확률·급변 지수 요약 → `review.html`. `--subjects`로 특정 환자를 고를 수 있으며, 화면에는 P1, P2 같은 번호만 넣는다. |
-| [review/abrupt_view.py](review/abrupt_view.py) | **CLI.** 임의 환자 30명의 입실 전체 급변 점수 히트맵, 변수별 \|z\|, 호흡 지원 상태, 바이탈(입실 전체 + 48시간 상세). `--serve`면 127.0.0.1 서버가 누른 시점의 발관·유지 24시간 예측 범위를 생성한다. 생성한 급변 점수는 표시하지 않는다. |
+| [review/abrupt_view.py](review/abrupt_view.py) | **CLI.** 임의 환자 30명의 입실 전체 급변 점수 히트맵, 변수별 \|z\|, 호흡 지원 상태, 바이탈(입실 전체 + 48시간 상세). `--serve`면 127.0.0.1 서버가 누른 시점의 발관·유지 24시간 예측 범위를 생성한다. 예측 시점은 기본으로 ICU 입실 후 24시간부터다(`--min-icu-hours`, 코호트는 48시간). 생성한 급변 점수는 표시하지 않는다. |
+| [review/early_cases.py](review/early_cases.py) | 뷰어 전용. 고른 입실에 코호트 규칙 중 ICU 입실 후 시간 조건만 줄여 이른 판단 사례를 더하고, 사례별 시간별 상태·처치 비트·처치 채널을 같은 함수로 만든다. 학습·평가 자료는 바꾸지 않는다. |
 | [review/scenarios.py](review/scenarios.py) | **CLI.** treatment 사슬 모델(`--treat-chain`)에서 treatment를 지정한 생성(vasopressor·sedative 24시간 유지 대 중단). 같은 난수를 공유해 사례별 차이가 treatment 지정만의 효과가 되게 한다. 이 차이는 관찰 연관성의 재현이며 인과 효과 추정이 아니다(보고서 §4.2). |
 
 ## 10. 관련 위치
