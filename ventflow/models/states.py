@@ -365,3 +365,114 @@ class TreatDecoder(nn.Module):
             if h + 1 < N_HOURS:
                 prev[..., h + 1] = st
         return torch.where(spath == DEAD, torch.full_like(out, -1), out)
+
+
+# ----------------------------------------------------------------------------- 처치 채널 사슬
+def _unknown_to_last(t: torch.Tensor, sizes: torch.Tensor) -> torch.Tensor:
+    """[..., K] 처치 값의 −1(모름)을 채널마다 '모름' 번호(채널 범주 수)로 바꾼다."""
+    return torch.where(t < 0, sizes.expand_as(t), t)
+
+
+class TherapyDecoder(nn.Module):
+    """처치 여러 채널(FiO₂·환기기 설정·수액·승압제 용량·진정제·근이완제 등, data/therapy.py)을 매시간 생성한다.
+
+    시간 사이는 TreatDecoder와 같은 인과 decoder이고, 한 시간 안의 채널은 정해진 순서로 앞 채널 값을 보고 뽑는다
+    (채널 자기회귀). 그래서 FiO₂만 실제값으로 고정해도 같은 시간의 PEEP 등은 고정한 FiO₂를 보고 뽑힌다.
+    입력 텐서: 처치 경로 [..., 24, K], t₀ 직전 처치 [..., K]. −1은 모름(평가에서 빼고, 입력에서는 '모름' 범주).
+    """
+
+    def __init__(self, cfg: ModelConfig):
+        super().__init__()
+        d = cfg.d_model
+        self.sizes = tuple(int(c) for c in cfg.therapy_sizes)
+        self.register_buffer("size_t", torch.tensor(self.sizes, dtype=torch.long), persistent=False)
+        self.time_enc = TimeEncoding(d, cfg.horizon_hours)
+        self.prev_emb = nn.ModuleList(nn.Embedding(c + 1, d) for c in self.sizes)  # 직전 시간의 채널 값
+        self.cur_emb = nn.ModuleList(nn.Embedding(c + 1, d) for c in self.sizes)  # 같은 시간의 앞 채널 값
+        self.state_emb = nn.Embedding(N_STATES + 1, d)
+        self.layers = nn.ModuleList(ChainLayer(d, cfg.n_heads, cfg.dim_ff, cfg.dropout) for _ in range(cfg.n_path_layers))
+        self.norm = nn.LayerNorm(d)
+        self.heads = nn.ModuleList(nn.Sequential(nn.Linear(d, d), nn.GELU(), nn.Linear(d, c)) for c in self.sizes)
+        self.register_buffer("hours", torch.arange(1, N_HOURS + 1, dtype=torch.float32), persistent=False)
+        self.register_buffer("causal", torch.triu(torch.ones(N_HOURS, N_HOURS, dtype=torch.bool), 1), persistent=False)
+
+    def _embed(self, embs: nn.ModuleList, t: torch.Tensor, upto: int | None = None) -> torch.Tensor:
+        t = _unknown_to_last(t, self.size_t)
+        return sum(e(t[..., k]) for k, e in enumerate(embs) if upto is None or k < upto)
+
+    def hidden(self, memory, memory_valid, prev: torch.Tensor, cur_state: torch.Tensor) -> torch.Tensor:
+        """prev [B, n, L, K], cur_state [B, n, L] → 시각별 표현 [B, n, L, d]."""
+        L = prev.shape[-2]
+        x = self.time_enc(self.hours[:L]) + self._embed(self.prev_emb, prev) + self.state_emb(cur_state)
+        for layer in self.layers:
+            x = layer(x, memory, memory_valid, self.causal[:L, :L])
+        return self.norm(x)
+
+    def channel_logits(self, x: torch.Tensor, cur: torch.Tensor, k: int) -> torch.Tensor:
+        """채널 k의 logits. cur [..., K]는 같은 시간의 채널 값(k보다 앞 채널만 쓴다)."""
+        return self.heads[k](x + self._embed(self.cur_emb, cur, upto=k) if k else x)
+
+    @staticmethod
+    def previous(tpath: torch.Tensor, t0: torch.Tensor) -> torch.Tensor:
+        """첫 시간에는 t₀ 직전 처치, 이후에는 한 시간 앞 처치."""
+        return torch.cat([t0.unsqueeze(-2), tpath[..., :-1, :]], dim=-2)
+
+    def log_prob(self, memory, memory_valid, tpath, t0, spath) -> tuple[torch.Tensor, torch.Tensor]:
+        """관측 처치 경로 [B, 24, K]의 log-likelihood와 평가한 항 수. 모름·사망·상태 모름 시각은 뺀다."""
+        prev = self.previous(tpath, t0)
+        x = self.hidden(memory, memory_valid, prev.unsqueeze(1), TreatDecoder._state_in(spath).unsqueeze(1))[:, 0]
+        alive = (spath >= 0) & (spath != DEAD)
+        ll = torch.zeros(tpath.shape[0], device=tpath.device, dtype=x.dtype)
+        n = torch.zeros(tpath.shape[0], device=tpath.device, dtype=torch.long)
+        for k in range(len(self.sizes)):
+            lp = F.log_softmax(self.channel_logits(x, tpath, k), dim=-1)
+            lk = lp.gather(-1, tpath[..., k].clamp(min=0).unsqueeze(-1)).squeeze(-1)
+            free = alive & (tpath[..., k] >= 0)
+            ll = ll + torch.where(free, lk, torch.zeros_like(lk)).sum(-1)
+            n = n + free.sum(-1)
+        return ll, n
+
+    @torch.no_grad()
+    def sample(self, memory, memory_valid, u: torch.Tensor, t0: torch.Tensor, spath: torch.Tensor,
+               fixed: torch.Tensor | None = None) -> torch.Tensor:
+        """u [B, n, 24, K] 균일 난수, spath [B, n, 24] → 처치 경로 [B, n, 24, K](사망 뒤 −1).
+        fixed [B, 24, K]: 0 이상인 칸은 그 값으로 고정(실제 처치 등), −1인 칸은 모델이 뽑는다."""
+        B, n = u.shape[:2]
+        K = len(self.sizes)
+        prev = torch.full((B, n, N_HOURS, K), -1, dtype=torch.long, device=u.device)
+        prev[..., 0, :] = t0.unsqueeze(1)
+        cur_state = TreatDecoder._state_in(spath)
+        out = torch.empty((B, n, N_HOURS, K), dtype=torch.long, device=u.device)
+        for h in range(N_HOURS):
+            x = self.hidden(memory, memory_valid, prev[..., : h + 1, :], cur_state[..., : h + 1])[..., h, :]
+            cur = torch.full((B, n, K), -1, dtype=torch.long, device=u.device)
+            for k, size in enumerate(self.sizes):
+                p = torch.softmax(self.channel_logits(x, cur, k), dim=-1)
+                st = (torch.cumsum(p, -1) < u[..., h, k : k + 1]).sum(-1).clamp(max=size - 1)
+                if fixed is not None:
+                    fh = fixed[:, h, k].unsqueeze(1).expand_as(st)
+                    st = torch.where(fh >= 0, fh, st)
+                cur[..., k] = st
+            out[..., h, :] = cur
+            if h + 1 < N_HOURS:
+                prev[..., h + 1, :] = cur
+        return torch.where((spath == DEAD).unsqueeze(-1), torch.full_like(out, -1), out)
+
+
+class TherapyCondition(nn.Module):
+    """질의 시각(⌈t⌉시)의 처치 채널 값을 generator 조건 h에 더한다(채널별 임베딩의 합, 0으로 시작)."""
+
+    def __init__(self, sizes, d: int):
+        super().__init__()
+        self.sizes = tuple(int(c) for c in sizes)
+        self.register_buffer("size_t", torch.tensor(self.sizes, dtype=torch.long), persistent=False)
+        self.embs = nn.ModuleList(nn.Embedding(c + 1, d) for c in self.sizes)
+        for e in self.embs:
+            nn.init.zeros_(e.weight)
+
+    def forward(self, h: torch.Tensor, time: torch.Tensor, tpath: torch.Tensor) -> torch.Tensor:
+        """h [N, Q, d], time [N, Q], tpath [N, 24, K]."""
+        K = len(self.sizes)
+        idx = hour_index(time).unsqueeze(-1).expand(*time.shape, K)
+        t = _unknown_to_last(tpath.gather(1, idx), self.size_t)
+        return h + sum(e(t[..., k]) for k, e in enumerate(self.embs))

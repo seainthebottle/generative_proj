@@ -3,7 +3,8 @@
 유지 사례가 많아(수십만) 모든 사례의 이력 토큰을 미리 만들지 않는다. 입실별로 정렬한 배열(ObsStore)을
 메모리에 두고, epoch마다 표집한 사례만 그때 조립한다.
 
-- 이력 토큰: charttime ∈ [t₀ − 48h, t₀], available_time ≤ t₀. 특성 = [log1p(나이 h), log1p(저장 지연 h)].
+- 이력 토큰: charttime ∈ [max(t₀ − H, ICU 입실), t₀], available_time ≤ t₀. H = FeatureSpace.history_h(새 학습 72시간,
+  키가 없는 예전 체크포인트 48시간). 입실 뒤 H시간이 안 됐으면 입실 이후만 쓴다. 특성 = [log1p(나이 h), log1p(저장 지연 h)].
 - anchor: 출력 변수별 [마지막 정규화 값, log1p(경과 h), 관측 여부] (4.2). support_state는 t₀ 직전 상태
   (모든 사례에서 침습 환기 4), death는 [0, 0, 1](t₀에 생존). 전략이 H에 드러나지 않게 한다.
 - 질의: (t₀, t₀ + 24h] 안, ICU 퇴실·사망 전 실제 관측. support_state·death는 1..24시간의 시간별 상태.
@@ -24,7 +25,8 @@ from ventflow.models.batch import CaseExample
 from . import transforms as TR
 
 BASE = np.datetime64("2100-01-01T00:00:00", "ns")
-HISTORY_H = 48.0
+HISTORY_H = 72.0  # 새 학습의 이력 창. 표시 자료(review/context.py)도 이 창을 쓴다
+LEGACY_HISTORY_H = 48.0  # history_h 키가 없는 체크포인트
 HORIZON_H = 24.0
 NS = "datetime64[ns]"
 
@@ -109,6 +111,10 @@ class FeatureSpace:
     abrupt: dict | None = None
     # 급변 점수 예측기에 직접 넣는 t₀ 이전 구간 통계의 정의와 중심/척도(fit_abrupt_pre, strategy_v8). 없으면 넣지 않는다.
     abrupt_pre: dict | None = None
+    # 이력 창(시간). 체크포인트마다 저장해 예전 모델은 학습 때의 창(48시간)으로 조립한다.
+    history_h: float = HISTORY_H
+    # 처치 채널 사슬(data/therapy.py)의 채널 이름. 있으면 treat_path가 [24, K] 채널 경로다(없으면 진정제·승압제 결합 범주).
+    therapy: list[str] | None = None
 
     STATIC_CAT = ("gender", "first_careunit", "admission_type")
 
@@ -137,6 +143,8 @@ class FeatureSpace:
             static_num=tuple(d.get("static_num", STATIC_NUM_LEGACY)),  # 키가 없으면 도입 전 체크포인트
             abrupt=d.get("abrupt"),
             abrupt_pre=d.get("abrupt_pre"),
+            history_h=float(d.get("history_h", LEGACY_HISTORY_H)),
+            therapy=d.get("therapy"),
         )
 
     def to_raw(self, var: str, y: np.ndarray) -> np.ndarray:
@@ -156,8 +164,17 @@ class FeatureSpace:
             "static_num": list(self.static_num),
             "abrupt": self.abrupt,
             "abrupt_pre": self.abrupt_pre,
+            "history_h": self.history_h,
+            "therapy": self.therapy,
             "logit_eps": TR.LOGIT_EPS,
         }
+
+
+def refit_static(fs: FeatureSpace, cases: pd.DataFrame, stays: pd.DataFrame) -> None:
+    """정적 연속 공변량(fs.static_num)의 중심/척도를 학습 분할로 다시 맞춘다. 기록 여부(_known)는 0/1 그대로."""
+    st = static_frame(cases[cases.split == "train"], stays)
+    for c in fs.static_num:
+        fs.static_scalers[c] = TR.Scaler.fit(st[c].to_numpy(), apply=not c.endswith("_known"))
 
 
 def fit_feature_space(
@@ -209,6 +226,11 @@ def static_frame(cases: pd.DataFrame, stays: pd.DataFrame) -> pd.DataFrame:
     out["icu_elapsed_log1p_h"] = np.log1p((cases.t0 - cases.intime) / pd.Timedelta(hours=1))
     if "prior_imv_episodes" in cases:
         out["prior_imv_log1p"] = np.log1p(cases.prior_imv_episodes.to_numpy(dtype=float))
+    for c in ("weight_kg", "height_cm"):  # extra_inputs body.parquet(train --more-inputs body). 모르면 NaN → 조립 때 0
+        if c in s:
+            x = cases.stay_id.map(s[c]).astype(float).to_numpy()
+            out[c] = x
+            out[c.split("_")[0] + "_known"] = np.isfinite(x).astype(float)
     for c in FeatureSpace.STATIC_CAT:
         out[c] = cases.stay_id.map(s[c]).astype(str).to_numpy()
     return out
@@ -240,6 +262,8 @@ class CaseAssembler:
         self.cases = cases
         self.state_queries = True  # False: support_state·death 질의를 만들지 않는다(이산 상태 사슬 학습)
         self.t0h = hours(cases.t0)
+        # 이력 하한: ICU 입실 시각(입실 전 검사값은 넣지 않는다). 열이 없으면 제한하지 않는다.
+        self.in_h = hours(cases.intime) if "intime" in cases else np.full(len(cases), -np.inf)
         end = cases.outtime.copy()
         died = cases.death_time.notna() & (cases.death_time < end)
         end[died] = cases.death_time[died]
@@ -248,9 +272,9 @@ class CaseAssembler:
         self.hourly_ss = hs.support_state.to_numpy().reshape(len(cases), -1)
         self.hourly_death = hs.death.to_numpy().reshape(len(cases), -1)
         st = static_frame(cases, stays)
-        self.static_num = np.stack(
+        self.static_num = np.nan_to_num(np.stack(  # 모르는 체중·키는 학습 중앙값(정규화 0)
             [fs.static_scalers[c](st[c].to_numpy()) for c in fs.static_num], axis=1
-        ).astype(np.float32)
+        ), nan=0.0).astype(np.float32)
         self.static_cat = np.stack(
             [st[c].map({v: i + 1 for i, v in enumerate(fs.cat_vocab[c])}).fillna(0).to_numpy() for c in fs.STATIC_CAT],
             axis=1,
@@ -325,15 +349,16 @@ class CaseAssembler:
         c = self.cases.iloc[i]
         t0, end = self.t0h[i], self.end_h[i]
         fs = self.fs
+        lo = max(t0 - fs.history_h, self.in_h[i])
 
         var, t, av, _ = self.hist.slice(c.stay_id)
         a, b = self.hist.offsets.get(int(c.stay_id), (0, 0))
-        m = (t >= t0 - HISTORY_H) & (t <= t0) & (av <= t0)
+        m = (t >= lo) & (t <= t0) & (av <= t0)
         hist_feat = np.stack([np.log1p(t0 - t[m]), np.log1p(np.clip(av[m] - t[m], 0, None))], axis=1)
 
         tv, tt, tav, tval = self.targ.slice(c.stay_id)
         anchor = np.zeros((len(fs.out_vars), 3), dtype=np.float32)
-        hist_t = (tt >= t0 - HISTORY_H) & (tt <= t0) & (tav <= t0)
+        hist_t = (tt >= lo) & (tt <= t0) & (tav <= t0)
         for v, code in fs.out_codes.items():
             if v in ("support_state", "death"):
                 continue
@@ -385,6 +410,13 @@ class CaseAssembler:
     def treat_target(self, i: int) -> dict:
         """사례 i의 처치 경로 [24](진정제 + 2·승압제, 사망·관측 끝 뒤 −1)와 t₀ 직전 창의 처치. 자료가 없으면 빈 dict."""
         c = self.cases
+        if self.fs.therapy:  # 처치 채널 [25, K](0…24시) → 1…24시 경로와 t₀ 직전 창
+            if "therapy" not in c.attrs or "therapy_idx" not in c:
+                raise RuntimeError("처치 채널 자료가 없습니다(python -m ventflow.data.therapy).")
+            arr = np.asarray(c.attrs["therapy"][int(c["therapy_idx"].iat[i])], dtype=np.int64)
+            sp = state_path(self.hourly_ss[i], self.hourly_death[i])
+            tp = np.where(((sp >= 0) & (sp != 5))[:, None], arr[1:25], -1)
+            return {"treat_path": tp, "treat0": arr[0]}
         if "tx_sedation_bits" not in c:
             return {}
         from ventflow.data.treatments import unpack_bits

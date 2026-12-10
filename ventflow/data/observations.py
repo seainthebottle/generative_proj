@@ -2,7 +2,7 @@
 
     python -m ventflow.data.observations
 
-- 대상: M1 판단 사례가 있는 입실의 [가장 이른 t₀ − 48h, 가장 늦은 t₀ + 24h].
+- 대상: M1 판단 사례가 있는 입실의 [가장 이른 t₀ − 72h, 가장 늦은 t₀ + 24h](이력 창 72시간).
 - chartevents·labevents는 itemid 인덱스가 없어 매번 전체를 훑으므로, 필요한 항목을 한 번의 스캔으로
   뽑아 스트리밍으로 저장한다.
 - 단위 변환과 허용 범위 필터를 적용하고, available_time = storetime(없으면 charttime)을 붙인다.
@@ -52,7 +52,7 @@ TEXT_SCHEMA = pa.schema(
 )
 
 
-def stay_windows(cases: pd.DataFrame, history_h: float = 48, horizon_h: float = 24) -> pd.DataFrame:
+def stay_windows(cases: pd.DataFrame, history_h: float = 72, horizon_h: float = 24) -> pd.DataFrame:
     g = cases.groupby("stay_id").agg(hadm_id=("hadm_id", "first"), lo=("t0", "min"), hi=("t0", "max"))
     g["lo"] = g.lo - pd.Timedelta(hours=history_h)
     g["hi"] = g.hi + pd.Timedelta(hours=horizon_h)

@@ -37,6 +37,17 @@ NS = "datetime64[ns]"
 
 
 TREAT_VARS = ("tx_sedation", "tx_vasopressor")  # data/treatments.py의 이력 관측 변수
+# train --more-inputs 묶음 → 이력 변수(또는 정적 공변량). 고르지 않은 묶음의 변수는 이력에서 뺀다(예전 실행과 같은 입력).
+MORE_INPUTS = {
+    "labs": ("platelets", "bilirubin", "glucose"),  # observations.py(variables.py)
+    "therapy": ("tx_fluid", "tx_vaso_dose", "tx_nmb"),  # data/therapy.py의 therapy_obs.parquet
+    "urine": ("urine_output",),  # extra_inputs urine.parquet
+    # 이탈 평가(extra_inputs weaning.parquet). 발관을 고려할 때 시행하므로 의사의 발관 의도가 입력에 드러난다
+    # (처치 결정이 이력에 새어 들어가 발관·유지 조건 비교와 양성성이 약해진다). 따로 켜고 끄며 비교한다.
+    "weaning": ("sbt_started", "sbt_success", "sbt_stopped", "sbt_deferred", "rsbi_deferred", "nif"),
+    "body": (),  # 정적: weight_kg, height_cm(+ 기록 여부). extra_inputs body.parquet
+}
+BODY_STATIC = ("weight_kg", "height_cm", "weight_known", "height_known")
 
 
 def load_fm_noise(path: str, out_vars: list[str]) -> dict:
@@ -57,6 +68,29 @@ def load_fm_noise(path: str, out_vars: list[str]) -> dict:
     return out
 
 
+# 이탈 평가 itemid(MIMIC-IV) → (이력 변수, 값). 값이 "yesno"면 Yes 1·No 0, "mark"면 기록 자체를 1로.
+# RSBI 수치 항목은 없고 'RSBI Deferred'(사유 문자열)만 있다. cuff leak 항목은 찾지 못했다(첫 추출).
+WEANING_ITEMS = {224715: ("sbt_started", "yesno"), 224717: ("sbt_success", "yesno"), 224716: ("sbt_stopped", "mark"),
+                 224833: ("sbt_deferred", "mark"), 224740: ("rsbi_deferred", "mark"), 224419: ("nif", "num")}
+
+
+def weaning_obs(w: pd.DataFrame) -> pd.DataFrame:
+    """이탈 평가 기록(extra_inputs weaning.parquet) → 이력 관측(WEANING_ITEMS). NIF는 부호 표기가 섞여 절댓값(cmH₂O),
+    150 넘는 값은 버린다."""
+    cols = ["stay_id", "var", "charttime", "available_time", "value"]
+    if not len(w):
+        return pd.DataFrame(columns=cols)
+    num = pd.to_numeric(w.valuenum, errors="coerce").astype(float).abs()
+    kind = w.itemid.map({k: v[1] for k, v in WEANING_ITEMS.items()})
+    txt = w.value.astype(str).str.strip().str.lower()
+    val = np.where(kind == "yesno", np.where(txt == "yes", 1.0, np.where(txt == "no", 0.0, np.nan)),
+                   np.where(kind == "mark", 1.0, num))
+    out = pd.DataFrame({"stay_id": w.stay_id, "var": w.itemid.map({k: v[0] for k, v in WEANING_ITEMS.items()}),
+                        "charttime": w.charttime, "available_time": w.available_time, "value": val})
+    ok = out["var"].notna() & np.isfinite(out.value) & ~((out["var"] == "nif") & (out.value > 150))
+    return out[ok][cols]
+
+
 def load_inputs(m1: Path, m2: Path, limit_patients: int | None, seed: int):
     cases = pd.read_parquet(m1 / "cases.parquet")
     for c in ("t0", "vent_start", "vent_end", "intime", "outtime", "death_time"):
@@ -70,6 +104,15 @@ def load_inputs(m1: Path, m2: Path, limit_patients: int | None, seed: int):
             raise RuntimeError("treat_case_hourly가 cases와 맞지 않습니다. ventflow.data.treatments를 다시 실행하세요.")
         for v in TREAT_VARS:
             cases[f"{v}_bits"] = tx[f"{v}_bits"].to_numpy()
+    th_path = m2 / "therapy_case_hourly.npy"
+    if th_path.exists():  # 처치 채널(data/therapy.py) [사례, 25, K], cases 순서. 조립(CaseAssembler)이 attrs로 읽는다
+        arr = np.load(th_path, mmap_mode="r")
+        if arr.shape[0] != len(cases):
+            raise RuntimeError("therapy_case_hourly가 cases와 맞지 않습니다. ventflow.data.therapy를 다시 실행하세요.")
+        from ventflow.data.therapy import SharedArray
+
+        cases["therapy_idx"] = np.arange(len(cases))
+        cases.attrs["therapy"] = SharedArray(arr)  # 행 접근마다 복사되지 않게
     hourly = pd.read_parquet(m2 / "hourly_states.parquet")
     if len(hourly) != len(cases) * 25:
         raise RuntimeError("hourly_states가 cases와 맞지 않습니다. ventflow.data.support를 다시 실행하세요.")
@@ -85,7 +128,9 @@ def load_inputs(m1: Path, m2: Path, limit_patients: int | None, seed: int):
         remap[pos] = np.arange(len(pos))
         hourly = hourly[np.isin(hourly.case.to_numpy(), pos)].copy()
         hourly["case"] = remap[hourly.case.to_numpy()]
+        attrs = dict(cases.attrs)
         cases = cases.iloc[pos].reset_index(drop=True)
+        cases.attrs.update(attrs)  # 처치 채널 배열(therapy_idx가 가리킨다)
 
     stays = pd.read_parquet(m1 / "raw" / "stays.parquet")
     stays["age"] = stays.age.astype(float)
@@ -97,6 +142,17 @@ def load_inputs(m1: Path, m2: Path, limit_patients: int | None, seed: int):
     )
     if (m2 / "treat_obs.parquet").exists():  # 처치 이력 관측. 특성 공간에 넣을지는 train --treat-inputs가 정한다
         obs = pd.concat([obs, pd.read_parquet(m2 / "treat_obs.parquet", filters=filt)], ignore_index=True)
+    # 추가 이력(train --more-inputs가 고른다): 처치 채널 이력, 소변량, 이탈 평가
+    for f in (m2 / "therapy_obs.parquet", m2 / "extra" / "urine.parquet"):
+        if f.exists():
+            obs = pd.concat([obs, pd.read_parquet(f, filters=filt, columns=["stay_id", "var", "charttime",
+                                                                             "available_time", "value"])],
+                            ignore_index=True)
+    if (m2 / "extra" / "weaning.parquet").exists():
+        obs = pd.concat([obs, weaning_obs(pd.read_parquet(m2 / "extra" / "weaning.parquet", filters=filt))],
+                        ignore_index=True)
+    if (m2 / "extra" / "body.parquet").exists():
+        stays = stays.merge(pd.read_parquet(m2 / "extra" / "body.parquet"), on="stay_id", how="left")
     for c in ("charttime", "available_time"):
         obs[c] = obs[c].astype(NS)
     fio2 = pd.read_parquet(m2 / "fio2_effective.parquet", filters=filt)
@@ -155,8 +211,17 @@ def main(argv=None) -> int:
                     help="급변 점수 예측기에 t₀ 이전 6시간 통계(HR·MAP·SpO₂·RR 평균·SD·측정 수)를 직접 넣는다(strategy_v8)")
     ap.add_argument("--derived-inputs", default=None,
                     help="유도 지표 이력 토큰(쉼표로, features/derived.py): pf_ratio,sf_ratio,rox,ve_corr,f_vt 또는 all")
+    ap.add_argument("--history-h", type=float, default=72.0,
+                    help="이력 창(시간). 입실 뒤 이보다 짧으면 입실 이후만 쓴다. 72시간은 data/m2를 72시간 창으로 다시 추출해야 한다")
     ap.add_argument("--treat-inputs", action="store_true",
                     help="t₀ 이전 시간별 진정제·승압제 on/off를 이력 토큰으로(ventflow.data.treatments 필요)")
+    ap.add_argument("--more-inputs", default=None,
+                    help="추가 입력 묶음(쉼표로) 또는 all: " + ", ".join(MORE_INPUTS)
+                         + ". labs 혈소판·빌리루빈·혈당, therapy 수액·승압제 용량·근이완제 이력, urine 소변량, "
+                           "weaning SBT 시행·성공·중단·보류, RSBI 보류, NIF(발관 의도가 드러남), body 체중·키(정적)")
+    ap.add_argument("--therapy-chain", action="store_true",
+                    help="처치 사슬을 처치 채널(data/therapy.py: FiO₂·PEEP·환기기 설정·수액·승압제 용량·진정제·근이완제)로. "
+                         "--treat-chain을 함께 켠다. 생성에서 채널마다 실제 처치로 고정할 수 있다(evaluate --fix-treat)")
     ap.add_argument("--treat-chain", action="store_true",
                     help="t₀ 이후 시간별 처치를 상태 경로 뒤에 생성하는 처치 사슬(strategy_v9). --treat-inputs를 함께 켠다")
     ap.add_argument("--generator", default="nf", choices=["nf", "fm"],
@@ -184,6 +249,8 @@ def main(argv=None) -> int:
         ap.error("--fm-noise gp에는 --generator fm과 --fm-noise-params가 필요하다.")
     if args.cfg_drop > 0 and (not args.strategy or not args.discrete_states):
         ap.error("--cfg-drop은 --strategy --discrete-states에서만 쓴다.")
+    if args.therapy_chain:
+        args.treat_chain = True
     if args.treat_chain:
         args.treat_inputs = True
         if not args.discrete_states:
@@ -223,6 +290,20 @@ def main(argv=None) -> int:
         obs = obs[~obs["var"].isin(TREAT_VARS)]
     if args.treat_chain and "tx_sedation_bits" not in cases:
         ap.error("처치 경로가 없습니다. 먼저 python -m ventflow.data.treatments 를 실행하세요.")
+    more = ()
+    if args.more_inputs:
+        more = tuple(MORE_INPUTS) if args.more_inputs == "all" else tuple(v.strip() for v in args.more_inputs.split(","))
+        if set(more) - set(MORE_INPUTS):
+            ap.error(f"--more-inputs는 {', '.join(MORE_INPUTS)} 또는 all.")
+    drop = [v for g, vs in MORE_INPUTS.items() if g not in more for v in vs]
+    obs = obs[~obs["var"].isin(drop)]
+    for g in more:
+        if MORE_INPUTS[g] and not obs["var"].isin(MORE_INPUTS[g]).any():
+            ap.error(f"--more-inputs {g}의 자료가 없습니다(ventflow.data.observations·extra_inputs·therapy를 먼저 실행).")
+    if "body" in more and "weight_kg" not in stays:
+        ap.error("--more-inputs body: data/m2/extra/body.parquet가 없습니다(extra_inputs --only body).")
+    if args.therapy_chain and "therapy" not in cases.attrs:
+        ap.error("처치 채널이 없습니다. 먼저 python -m ventflow.data.therapy 를 실행하세요.")
     if derived:  # 유도 지표를 이력 관측에 붙여 특성 공간(hist_vars, 중심/척도)에 넣는다
         from ventflow.features.derived import derived_obs
 
@@ -231,6 +312,16 @@ def main(argv=None) -> int:
         print("유도 지표 관측: " + ", ".join(f"{v} {n:,}" for v, n in d_obs["var"].value_counts().items()))
     train_stays = set(cases.loc[cases.split == "train", "stay_id"].tolist())
     fs = fit_feature_space(obs, target_obs, hourly, cases, stays, train_stays)
+    fs.history_h = args.history_h
+    if "body" in more:  # 정적 공변량을 늘리면 중심/척도도 다시 맞춘다
+        from ventflow.features.dataset import refit_static
+
+        fs.static_num = tuple(fs.static_num) + BODY_STATIC
+        refit_static(fs, cases, stays)
+    if args.therapy_chain:
+        from ventflow.data.therapy import CHANNEL_NAMES
+
+        fs.therapy = list(CHANNEL_NAMES)
     asm = CaseAssembler(fs, obs, target_obs, hourly, cases, stays)
     asm.state_queries = not args.discrete_states  # 이산 사슬은 state_path로 배우므로 상태 질의가 필요 없다
     if args.abrupt:
@@ -298,6 +389,10 @@ def main(argv=None) -> int:
         cfg_model.abrupt_film = args.abrupt and not args.no_abrupt_film
         cfg_model.abrupt_pre_dim = 5 * len(fs.abrupt_pre["vars"]) if fs.abrupt_pre else 0
         cfg_model.treat_chain = args.treat_chain
+        if args.therapy_chain:
+            from ventflow.data.therapy import SIZES
+
+            cfg_model.therapy_sizes = SIZES
     model = build_model(cfg_model)
     cfg = TrainConfig(
         epochs=args.epochs, batch_size=args.batch_size, lr=args.lr, patience=args.patience,
@@ -320,6 +415,9 @@ def main(argv=None) -> int:
         "derived_inputs": list(derived),
         "treat_inputs": bool(args.treat_inputs),
         "treat_chain": bool(args.treat_chain),
+        "therapy_chain": bool(args.therapy_chain),
+        "more_inputs": list(more),
+        "history_h": args.history_h,
         "generator": args.generator,
         "fm_arch": args.fm_arch if args.generator == "fm" else None,
         "fm_prior": args.fm_prior if args.generator == "fm" else None,

@@ -453,6 +453,11 @@ def main(argv=None) -> int:
                     help="격자 채점에서 ABG 기준(PaO₂, 고탄산성)을 판정하는 간격(h). 0이면 매시간 전부(예전 동작)")
     ap.add_argument("--abrupt-actual", action="store_true",
                     help="급변 조건 모델을 실제 급변 점수로 생성(구조 점검용: 점수만큼 급격해지는가. 예측 성능이 아님)")
+    ap.add_argument("--fix-treat", default=None,
+                    help="실제값과 대조: 처치 채널 사슬 모델(train --therapy-chain)에서 이 처치를 실제로 쓰인 그대로 넣고 생성한다. "
+                         "all | 묶음 oxygen(FiO₂·PEEP), ventilator(압력 지지·설정 호흡수·설정 일회호흡량), fluid, "
+                         "drug(승압제 용량·진정제·근이완제) | 채널 이름(쉼표로). 실제 처치는 t₀ 이후 정보라 예측 성능이 아니다"
+                         "(파일 이름 _fix<묶음>)")
     ap.add_argument("--grid", action="store_true",
                     help="격자 전용 채점: 실제 질의 없이 1시간 격자로 생성해 event·상태만 채점(파일 이름 _grid)")
     ap.add_argument("--split", default="val", choices=["val", "test"])
@@ -539,6 +544,18 @@ def main(argv=None) -> int:
             ap.error("--abrupt-actual은 급변 조건 모델(--abrupt로 학습)에만 쓴다.")
         model.abrupt_mode = "actual"
         print("주의: 실제 급변 점수로 생성합니다(구조 점검용, 예측 성능 아님)")
+    if args.fix_treat:
+        from ventflow.data.therapy import CHANNEL_NAMES, channel_indices
+
+        if not fs.therapy:
+            ap.error("--fix-treat은 처치 채널 사슬 모델(train --therapy-chain)에만 쓴다.")
+        try:
+            fixed = channel_indices(args.fix_treat)
+        except ValueError as e:
+            ap.error(str(e))
+        model.fix_actual = fixed  # sampler들도 같은 model 객체로 생성한다
+        print("주의: 실제 처치로 고정해 생성합니다(" + ", ".join(CHANNEL_NAMES[k] for k in fixed)
+              + "). t₀ 이후 정보이므로 예측 성능이 아니라 처치가 실제와 같을 때의 경과 대조입니다.")
     examples = [asm.example(i, rng=None) for i in pos]
     names = np.array(fs.out_vars)
     lvr = None
@@ -628,7 +645,8 @@ def main(argv=None) -> int:
     suffix += "_nofilter" if args.no_filter and sampler is None else ""
     suffix += f"_pos{args.positivity_min:g}" if args.positivity_min is not None else ""
     suffix += "_grid" if args.grid else ""
-    suffix += "_actual" if args.abrupt_actual else ""  # 실제 급변 점수로 생성한 점검 결과는 따로
+    suffix += "_actual" if args.abrupt_actual else ""
+    suffix += ("_fix" + args.fix_treat.replace(",", "-")) if args.fix_treat else ""  # 실제 처치로 고정한 대조  # 실제 급변 점수로 생성한 점검 결과는 따로
     if args.grid:
         print("격자 전용 채점: 실제 관측 질의 없이 1시간 격자 × 모든 출력 변수로 생성. "
               "1차 지표는 실제 측정값 대 ⌈t⌉시 격자 생성값")

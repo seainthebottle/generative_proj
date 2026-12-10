@@ -57,6 +57,9 @@ class ModelConfig:
     # 처치 사슬(models/states.py TreatDecoder, strategy_v9): 시간별 진정제·승압제 on/off를 상태 경로 뒤에 생성하고,
     # 연속 흐름은 질의 시각의 처치를 조건으로 받는다. discrete_states + path_arch "decoder"가 필요하다.
     treat_chain: bool = False
+    # 처치 채널 사슬(models/states.py TherapyDecoder, data/therapy.py): 채널별 범주 수. 비어 있으면 진정제·승압제
+    # on/off 결합 범주(TreatDecoder). treat_chain이 필요하다. 생성에서 채널마다 실제 처치로 고정할 수 있다.
+    therapy_sizes: tuple = ()
     # 연속값 generator: "nf"(ProFITi 정규화 흐름) | "fm"(조건부 Flow Matching, models/fm.py). 키가 없는 예전 체크포인트는 "nf".
     generator: str = "nf"
     fm_layers: int = 3  # velocity 네트워크의 층 수(attn: 질의 self-attention 층, mix: pointwise 잔차 블록)
@@ -92,6 +95,6 @@ class ModelConfig:
         d.setdefault("sita_norm", "sqrt")  # sita_norm 도입 전에 저장된 체크포인트
         for k in ("fm_mix_norm", "fm_mix_window", "fm_mix_cross", "fm_noise_cross_scale", "fm_noise_cross_ell"):  # 지운 local mixing(strategy_v12–v15는 기본값 "all")
             d.pop(k, None)
-        for k in ("fm_noise_rho", "fm_noise_ell", "fm_noise_nugget", "fm_noise_cross"):
+        for k in ("fm_noise_rho", "fm_noise_ell", "fm_noise_nugget", "fm_noise_cross", "therapy_sizes"):
             d[k] = tuple(d.get(k, ()))
         return cls(**d)

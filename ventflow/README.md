@@ -59,7 +59,8 @@ outputs/<run>/ (체크포인트, 지표, 화면, 버전 관리 제외)
 | [data/observations.py](data/observations.py) | **CLI.** chartevents·labevents에서 관측값을 한 번의 스캔으로 뽑아 단위 변환·범위 필터를 적용하고 `available_time`(저장 시각)을 붙인다. 혈액가스는 동맥혈 검체만 남긴다. NE equivalent도 추출한다(2.4). | `data/m2/obs.parquet`, `obs_text.parquet`, `ne_equivalent.parquet`, `obs_report.json` |
 | [data/readiness.py](data/readiness.py) | **CLI.** 각 $t_0$의 weaning readiness 표시(선정 기준 아님)와 변수별 결측률·측정 빈도를 학습 표집 규칙으로 뽑은 사례에서 낸다(2.2, 11.1). | `cases.parquet`의 `ready_*` 열, `data/m1/obs_summary.json` |
 | [data/support.py](data/support.py) | **CLI.** 시간별 support_state(0 room air, 1 low-flow oxygen, 2 HFNC, 3 NIV, 4 invasive ventilation)와 death, 학습 목표용 FiO₂ 환산값을 만든다(4.4). | `data/m2/hourly_states.parquet`, `fio2_effective.parquet`, `support_summary.json` |
-| [data/extra_inputs.py](data/extra_inputs.py) | **CLI.** 분석 전용 추가 입력(SBT·NIF·RSBI·cuff leak, 진정제·마약성 진통제, 이전 입원 동반 질환)을 추출한다. 모델 학습·생성은 이 파일들을 읽지 않는다. 단, `treatments.py`가 진정제 기록을 입력으로 쓴다. | `data/m2/extra/*.parquet` |
+| [data/extra_inputs.py](data/extra_inputs.py) | **CLI.** 추가 입력(SBT·NIF·RSBI·cuff leak, 진정제·마약성 진통제, 이전 입원 동반 질환, SBP·DBP, 수액, 근이완제, 소변량, 체중·키)을 추출한다. `train --more-inputs`가 이탈 평가·소변량·체중·키를 입력으로 쓰고, `treatments.py`·`therapy.py`가 진정제·수액·근이완제 기록을 쓴다. | `data/m2/extra/*.parquet` |
+| [data/therapy.py](data/therapy.py) | **CLI.** 시간별 처치 채널(FiO₂, PEEP, 압력 지지, 설정 호흡수, 설정 일회호흡량, 수액량, 승압제 평균 용량, 진정제·근이완제 on/off)을 구간 범주로 만든다. 처치 채널 사슬(`train --therapy-chain`)의 학습 목표이고, 실제값과 대조할 때 `evaluate --fix-treat`이 이 실제 처치로 고정해 생성한다. 수액·승압제·근이완제 시간별 이력 토큰도 만든다. | `data/m2/therapy_case_hourly.npy`, `therapy_obs.parquet` |
 | [data/treatments.py](data/treatments.py) | **CLI.** 시간별 treatment(sedative 지속 주입 on/off, vasopressor on/off)를 사례별 비트열과 입실별 시간 관측으로 만든다(11.4). 한 시간 창 $(t-1h, t]$에 주입 구간이 조금이라도 겹치면 on이다. | `data/m2/treat_case_hourly.parquet` 등 |
 
 ## 5. `features/`: 사례 조립
@@ -121,6 +122,7 @@ outputs/<run>/ (체크포인트, 지표, 화면, 버전 관리 제외)
 | [review/forecaster.py](review/forecaster.py) | 모델과 무관한 생성 인터페이스 `Forecaster`(이름, 조건 목록, `sample`)와 어댑터 등록(`register`, `load_forecaster`). 새 모델은 이 프로토콜을 구현해 체크포인트의 `architecture` 값에 연결하면 `export.py`를 고치지 않고 화면에 나온다. |
 | [review/context.py](review/context.py) | 검토 화면용 실제 자료 적재와 사례별 표시 자료(원래 단위, $t_0$ 기준 상대 시각). 날짜와 ID는 화면에 넣지 않는다. |
 | [review/export.py](review/export.py) | **CLI.** 사례 선택 → 모델별·조건별 격자 생성 → event 확률·급변 지수 요약 → `review.html`. `--subjects`로 특정 환자를 고를 수 있으며, 화면에는 P1, P2 같은 번호만 넣는다. |
+| [review/abrupt_view.py](review/abrupt_view.py) | **CLI.** 임의 환자 30명의 입실 전체 급변 점수 히트맵, 변수별 \|z\|, 호흡 지원 상태, 바이탈(입실 전체 + 48시간 상세). `--serve`면 127.0.0.1 서버가 누른 시점의 발관·유지 24시간 예측 범위를 생성한다. 생성한 급변 점수는 표시하지 않는다. |
 | [review/scenarios.py](review/scenarios.py) | **CLI.** treatment 사슬 모델(`--treat-chain`)에서 treatment를 지정한 생성(vasopressor·sedative 24시간 유지 대 중단). 같은 난수를 공유해 사례별 차이가 treatment 지정만의 효과가 되게 한다. 이 차이는 관찰 연관성의 재현이며 인과 효과 추정이 아니다(보고서 §4.2). |
 
 ## 10. 관련 위치

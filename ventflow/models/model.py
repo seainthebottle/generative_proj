@@ -26,8 +26,8 @@ from .batch import ForecastBatch
 from .config import ModelConfig
 from .encoder import ConditionEncoder
 from .generator import ContinuousGenerator, build_generator
-from .states import (DEAD, N_HOURS, N_TX, TX_UNKNOWN, PathConditioner, StateDecoder, StatePathModel, TreatDecoder,
-                     carry_alive, hour_index)
+from .states import (DEAD, N_HOURS, N_TX, TX_UNKNOWN, PathConditioner, StateDecoder, StatePathModel, TherapyCondition,
+                     TherapyDecoder, TreatDecoder, carry_alive, hour_index)
 
 _LOG_2PI = math.log(2 * math.pi)
 
@@ -73,9 +73,13 @@ class ForecastModel(nn.Module):
             if getattr(cfg, "treat_chain", False):
                 if cfg.path_arch != "decoder":
                     raise ValueError("treat_chain에는 path_arch='decoder'가 필요합니다.")
-                self.treats = TreatDecoder(cfg)
-                self.treat_cond = nn.Embedding(N_TX + 1, cfg.d_model)  # 질의 시각의 처치 → generator 조건(flow 성분)
-                nn.init.zeros_(self.treat_cond.weight)
+                if getattr(cfg, "therapy_sizes", ()):  # 처치 채널 사슬(FiO₂·환기 설정·수액·약물)
+                    self.treats = TherapyDecoder(cfg)
+                    self.treat_cond = TherapyCondition(cfg.therapy_sizes, cfg.d_model)
+                else:
+                    self.treats = TreatDecoder(cfg)
+                    self.treat_cond = nn.Embedding(N_TX + 1, cfg.d_model)  # 질의 시각의 처치 → generator 조건(flow 성분)
+                    nn.init.zeros_(self.treat_cond.weight)
             else:
                 self.treats = self.treat_cond = None
         else:
@@ -90,7 +94,10 @@ class ForecastModel(nn.Module):
         self.last_abrupt: torch.Tensor | None = None  # 마지막 생성에 쓴 급변 점수 [n, B]
         self.last_treat: torch.Tensor | None = None  # 마지막 생성의 처치 경로 [n, B, 24](처치 사슬 모델)
         self.last_path: torch.Tensor | None = None  # 마지막 생성의 상태 경로 [n, B, 24]
-        self.fixed_treat: torch.Tensor | None = None  # [B, 24] 주면 처치를 지정해 생성(−1 자유)
+        self.fixed_treat: torch.Tensor | None = None  # [B, 24(, K)] 주면 처치를 지정해 생성(−1 자유)
+        # 처치 채널 사슬: 생성에서 실제 처치(batch.treat_path)로 고정할 채널 번호. 실제값과 대조할 때 쓴다
+        # (실제 처치는 t₀ 이후 정보이므로 예측 성능이 아니라 '처치가 실제와 같을 때의 생리 경과'를 본다).
+        self.fix_actual: tuple[int, ...] = ()
 
     # ----- 성분(상태 사슬 / flow) -----
     @property
@@ -104,6 +111,8 @@ class ForecastModel(nn.Module):
 
     def _with_treat(self, h: torch.Tensor, time: torch.Tensor, tpath: torch.Tensor) -> torch.Tensor:
         """generator 조건 h에 질의 시각(⌈t⌉시)의 처치 임베딩을 더한다. tpath [N, 24](−1 모름)."""
+        if isinstance(self.treat_cond, TherapyCondition):
+            return self.treat_cond(h, time, tpath)
         t = torch.where(tpath < 0, torch.full_like(tpath, TX_UNKNOWN), tpath)
         return h + self.treat_cond(t.gather(1, hour_index(time)))
 
@@ -161,7 +170,8 @@ class ForecastModel(nn.Module):
             drop = torch.rand(batch.batch_size, device=batch.strategy.device) < self.cfg.cfg_drop
             fb = replace(batch, strategy=torch.where(drop, torch.full_like(batch.strategy, -1), batch.strategy))
         # 같은 사례에서 generator에 전달할 상태·처치 경로의 24개 시각을 모두 -1로 가린다.
-        unk = lambda x: x if drop is None else torch.where(drop.unsqueeze(-1), torch.full_like(x, -1), x)  # noqa: E731
+        unk = lambda x: x if drop is None else torch.where(  # noqa: E731
+            drop.reshape(-1, *([1] * (x.dim() - 1))), torch.full_like(x, -1), x)
 
         # Generator가 실제 관측값을 평가할 수 있도록 각 질의의 조건과 관측값을 같은 순서로 맞춘다.
         # Generator가 맡은 관측값만 점수에 반영하도록 패딩과 상태 사슬이 담당하는 질의는 제외한다.
@@ -192,8 +202,9 @@ class ForecastModel(nn.Module):
             out["path"], out["path_n"] = self._path_log_prob(mem, valid, path, s)
             if self.treats is not None:
                 tp = batch.treat_path
-                if tp.shape != (batch.batch_size, N_HOURS):
-                    raise ValueError("처치 사슬 모델에는 batch.treat_path [B, 24]가 필요합니다.")
+                want = (batch.batch_size, N_HOURS) + ((len(self.treats.sizes),) if isinstance(self.treats, TherapyDecoder) else ())
+                if tuple(tp.shape) != want:
+                    raise ValueError(f"처치 사슬 모델에는 batch.treat_path {list(want)}가 필요합니다.")
                 # 마지막 관측 처치(treat0)와 관측 상태 경로를 바탕으로 처치 경로를 평가한다.
                 out["treat"], out["treat_n"] = self.treats.log_prob(mem, valid, tp, batch.treat0, path)
                 # 질의 시각에 해당하는 처치 정보를 generator 조건 h에 더한다.
@@ -346,11 +357,23 @@ class ForecastModel(nn.Module):
         c = cond if cond is not None else self.condition(batch)
         mem, valid = self._state_memory(batch, c)
         B = mem.shape[0]
-        u = torch.rand(n_samples * B, N_HOURS, generator=generator).to(mem.device, mem.dtype)
+        tail = (len(self.treats.sizes),) if isinstance(self.treats, TherapyDecoder) else ()
+        u = torch.rand(n_samples * B, N_HOURS, *tail, generator=generator).to(mem.device, mem.dtype)
         sp = path.reshape(n_samples, B, N_HOURS).transpose(0, 1)
-        t = self.treats.sample(mem, valid, u.reshape(n_samples, B, N_HOURS).transpose(0, 1), batch.treat0, sp,
-                               self.fixed_treat)
-        return t.transpose(0, 1).reshape(n_samples * B, N_HOURS)
+        t = self.treats.sample(mem, valid, u.reshape(n_samples, B, N_HOURS, *tail).transpose(0, 1), batch.treat0, sp,
+                               self.treat_fixed(batch))
+        return t.transpose(0, 1).reshape(n_samples * B, N_HOURS, *tail)
+
+    def treat_fixed(self, batch: ForecastBatch) -> torch.Tensor | None:
+        """생성에서 고정할 처치 [B, 24(, K)](−1은 모델이 뽑음). fixed_treat(지정 시나리오)가 먼저이고, 그 밖의 칸은
+        fix_actual 채널만 실제 처치(batch.treat_path)로 채운다."""
+        fx = self.fixed_treat
+        if self.fix_actual and isinstance(self.treats, TherapyDecoder):
+            keep = torch.zeros(len(self.treats.sizes), dtype=torch.bool, device=batch.treat_path.device)
+            keep[list(self.fix_actual)] = True
+            act = torch.where(keep, batch.treat_path, torch.full_like(batch.treat_path, -1))
+            fx = act if fx is None else torch.where(fx >= 0, fx.to(act.device), act)
+        return fx
 
     @torch.no_grad()
     def first_state_probs(self, batch: ForecastBatch) -> torch.Tensor:
@@ -382,7 +405,7 @@ class ForecastModel(nn.Module):
         if self.treats is not None:
             # 이미 뽑은 상태에 맞춰 처치를 생성하고, 각 연속값 질의에는 해당 시각의 처치를 알려준다.
             tpath = self.sample_treats(batch, path, n, generator, cond=c)
-            self.last_treat = tpath.reshape(n, B, N_HOURS)
+            self.last_treat = tpath.reshape(n, B, *tpath.shape[1:])
             h = self._with_treat(h, time, tpath)
             if h_null is not None:
                 # CFG의 비교용 조건에는 학습 때처럼 처치를 모른다는 표시를 넣는다.

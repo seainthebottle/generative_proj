@@ -107,6 +107,14 @@ HIST_TRANSFORMS: dict[str, Transform] = {
     "rox": Transform("log"),
     "ve_corr": Transform("log"),
     "f_vt": Transform("log"),
+    # 추가 입력(train --more-inputs)
+    "platelets": Transform("log"),
+    "bilirubin": Transform("log"),
+    "glucose": Transform("log"),
+    "urine_output": Transform("slog1p"),
+    "tx_fluid": Transform("slog1p"),
+    "tx_vaso_dose": Transform("slog1p"),
+    "rsbi": Transform("log"),
 }
 
 # 출력 14개(4.4, 5.2). 순서가 출력 변수 번호다.

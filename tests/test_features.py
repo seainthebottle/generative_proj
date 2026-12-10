@@ -5,7 +5,7 @@ import pandas as pd
 import pytest
 
 from ventflow.features import transforms as TR
-from ventflow.features.dataset import CaseAssembler, fit_feature_space, sample_cases
+from ventflow.features.dataset import CaseAssembler, FeatureSpace, fit_feature_space, sample_cases
 
 T = pd.Timestamp("2150-01-01")
 
@@ -38,7 +38,7 @@ def _setup(val_extreme=False):
     )
     rows = [
         # stay 1 (train)
-        (1, "hr", h(40), h(40), 80.0),  # 48h 창 밖
+        (1, "hr", h(40), h(40), 80.0),  # 48h 창 밖, 72h 창 안
         (1, "hr", h(90), h(90.1), 90.0),
         (1, "hr", h(99), h(101), 95.0),  # 측정은 t₀ 전, 저장은 t₀ 후 → 입력 아님
         (1, "hr", h(105), h(105), 100.0),  # 미래
@@ -72,10 +72,29 @@ def test_history_has_no_future_or_unstored_records():
     fs, asm = _asm()
     ex = asm.example(0, rng=None)
     hr = fs.hist_codes["hr"]
-    # 48h 창 안, t₀까지 저장된 hr은 90h 값 하나
-    assert (ex.hist_var == hr).sum() == 1
+    # 72h 창 안, t₀까지 저장된 hr은 40h·90h 값 둘(99h는 t₀ 뒤 저장, 105h는 미래)
+    assert (ex.hist_var == hr).sum() == 2
     age_h = np.expm1(ex.hist_feat[:, 0])
-    assert (age_h >= 0).all() and (age_h <= 48).all()
+    assert (age_h >= 0).all() and (age_h <= 72 + 1e-4).all()
+
+
+def test_legacy_checkpoint_keeps_48h_history():
+    fs, _ = _asm()
+    d = fs.to_dict()
+    del d["history_h"]  # 키가 없는 예전 체크포인트
+    old = FeatureSpace.from_dict(d)
+    assert old.history_h == 48.0
+    cases, stays, obs, hourly = _setup()
+    ex = CaseAssembler(old, obs, obs, hourly, cases, stays).example(0, rng=None)
+    assert (ex.hist_var == old.hist_codes["hr"]).sum() == 1  # 40h 값은 48h 창 밖
+
+
+def test_history_starts_no_earlier_than_icu_admission():
+    fs, _ = _asm()
+    cases, stays, obs, hourly = _setup()
+    cases["intime"] = cases["intime"] + pd.Timedelta(hours=60)  # 입실 60h → 창 [60h, 100h]
+    ex = CaseAssembler(fs, obs, obs, hourly, cases, stays).example(0, rng=None)
+    assert (ex.hist_var == fs.hist_codes["hr"]).sum() == 1
 
 
 def test_queries_are_after_t0_within_horizon_and_before_discharge():
@@ -261,3 +280,18 @@ def test_assembler_rebuilds_derived_tokens_and_pre_stats():
     assert ex.abrupt_pre[2] == pytest.approx(np.log1p(2))  # 94–100h 안 hr: 97·98h(90h는 6시간 밖, 99h는 저장이 t₀ 뒤)
     fs2 = type(fs).from_dict(fs.to_dict())
     assert fs2.abrupt_pre == fs.abrupt_pre
+
+
+def test_therapy_target_from_channel_array():
+    """처치 채널 사슬: cases.attrs['therapy'][therapy_idx] [25, K] → 1…24시 경로(관측 끝 뒤 −1)와 t₀ 직전 창."""
+    fs, _ = _asm()
+    fs.therapy = ["a", "b"]
+    cases, stays, obs, hourly = _setup()
+    arr = np.zeros((2, 25, 2), dtype=np.int8)
+    arr[0, :, 0] = np.arange(25) % 3
+    arr[0, 0, 1] = 1
+    cases["therapy_idx"] = [0, 1]
+    cases.attrs["therapy"] = arr
+    ex = CaseAssembler(fs, obs, obs, hourly, cases, stays).example(0, rng=None)
+    assert ex.treat_path.shape == (24, 2) and list(ex.treat0) == [0, 1]
+    assert ex.treat_path[0, 0] == 1 and (ex.treat_path[15:] == -1).all()  # 사례 0은 15시 뒤 상태 모름(퇴실)

@@ -52,6 +52,10 @@ VARIABLES: list[Variable] = [
     Variable("wbc", "lab", (51301, 51300), 0.01, 500),
     Variable("hb", "lab", (51222,), 1, 25),
     Variable("bicarbonate", "lab", (50882,), 2, 60),
+    # SOFA 구성 검사(혈소판·빌리루빈)와 혈당
+    Variable("platelets", "lab", (51265,), 1, 2000),
+    Variable("bilirubin", "lab", (50885,), 0.05, 80),
+    Variable("glucose", "lab", (50931, 50809), 10, 2000),
     # 환기 설정
     Variable("fio2", "chart", (223835,), 0.21, 1.0, convert={223835: _fio2_fraction}),
     Variable("peep", "chart", (220339,), 0, 40),

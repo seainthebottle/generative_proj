@@ -41,8 +41,9 @@ class CaseExample:
     state_path: np.ndarray | None = None
     abrupt: float = float("nan")  # 급변 점수 s(features/abrupt.py). 학습 목표·조건, 생성에서는 예측기가 뽑는다. 모르면 NaN
     abrupt_pre: np.ndarray | None = None  # 급변 점수 예측기 입력: t₀ 이전 구간 통계(CaseAssembler.abrupt_pre). 없으면 None
-    treat_path: np.ndarray | None = None  # 처치 경로 [24](진정제 + 2·승압제, −1 모름). 처치 사슬의 학습 목표
-    treat0: int = -1  # t₀ 직전 1시간 창의 처치 범주(이력, −1 모름)
+    # 처치 경로 [24](진정제 + 2·승압제, −1 모름) 또는 처치 채널 [24, K](data/therapy.py). 처치 사슬의 학습 목표
+    treat_path: np.ndarray | None = None
+    treat0: int | np.ndarray = -1  # t₀ 직전 1시간 창의 처치 범주(이력, −1 모름). 처치 채널이면 [K]
 
 
 @dataclass
@@ -63,8 +64,8 @@ class ForecastBatch:
     state_path: torch.Tensor = field(default_factory=lambda: torch.empty(0, 24, dtype=torch.long))  # [B, 24], -1 = 모름
     abrupt: torch.Tensor = field(default_factory=lambda: torch.empty(0))  # [B] 급변 점수, NaN = 모름
     abrupt_pre: torch.Tensor = field(default_factory=lambda: torch.empty(0, 0))  # [B, P] 예측기 입력, P = 0이면 없음
-    treat_path: torch.Tensor = field(default_factory=lambda: torch.empty(0, 24, dtype=torch.long))  # [B, 24], −1 모름
-    treat0: torch.Tensor = field(default_factory=lambda: torch.empty(0, dtype=torch.long))  # [B], −1 모름
+    treat_path: torch.Tensor = field(default_factory=lambda: torch.empty(0, 24, dtype=torch.long))  # [B, 24(, K)], −1 모름
+    treat0: torch.Tensor = field(default_factory=lambda: torch.empty(0, dtype=torch.long))  # [B(, K)], −1 모름
 
     def to(self, device: torch.device | str) -> "ForecastBatch":
         return ForecastBatch(**{f.name: getattr(self, f.name).to(device) for f in fields(self)})
@@ -154,10 +155,23 @@ def collate_examples(
         state_path=torch.from_numpy(state_path),
         abrupt=torch.tensor([float(getattr(ex, "abrupt", float("nan"))) for ex in examples], dtype=torch.float32),
         abrupt_pre=_stack_pre(examples),
-        treat_path=torch.from_numpy(np.stack([np.full(24, -1) if getattr(ex, "treat_path", None) is None
-                                              else np.asarray(ex.treat_path) for ex in examples]).astype(np.int64)),
-        treat0=torch.tensor([int(getattr(ex, "treat0", -1)) for ex in examples], dtype=torch.long),
+        **_stack_treat(examples),
     )
+
+
+def _stack_treat(examples) -> dict:
+    """처치 경로·t₀ 직전 처치. 처치 채널([24, K])이 하나라도 있으면 모두 [24, K]로(없는 사례는 −1)."""
+    tps = [getattr(ex, "treat_path", None) for ex in examples]
+    K = next((np.shape(t)[1] for t in tps if t is not None and np.ndim(t) == 2), None)
+    if K is None:
+        return {"treat_path": torch.from_numpy(np.stack([np.full(24, -1) if t is None else np.asarray(t)
+                                                         for t in tps]).astype(np.int64)),
+                "treat0": torch.tensor([int(getattr(ex, "treat0", -1)) for ex in examples], dtype=torch.long)}
+    t0 = [getattr(ex, "treat0", None) for ex in examples]
+    return {"treat_path": torch.from_numpy(np.stack([np.full((24, K), -1) if t is None else np.asarray(t)
+                                                     for t in tps]).astype(np.int64)),
+            "treat0": torch.from_numpy(np.stack([np.full(K, -1) if np.ndim(a) == 0 else np.asarray(a)
+                                                 for a in t0]).astype(np.int64))}
 
 
 def _stack_pre(examples) -> torch.Tensor:
