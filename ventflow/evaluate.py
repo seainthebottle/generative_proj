@@ -18,6 +18,8 @@ heldout_pairs_<split>.csv (시간·변수 간 결합 구조: 같은 변수 1시�
 
 --grid는 급변 점수 비례도 본다(heldout_abrupt_<split>_grid.csv): 사례마다 실제 급변 점수 s와, 생성 경과에서
 같은 함수(features/abrupt.py)로 잰 s의 평균을 비교한다. 실제로 급변한 환자일수록 생성도 급격해야 한다.
+slope(생성 평균을 실제에 회귀)는 이상적인 예측기라도 이력으로 설명되는 분산 비율만큼만 나온다. 보정은
+calib_slope(실제를 생성 평균에 회귀, 1이면 보정, 1보다 크면 생성 쪽 차이가 눌림, 작으면 과장)로 본다.
 급변 조건 모델에 --abrupt-actual을 주면 예측 대신 실제 s를 조건으로 생성한다(구조 점검용, 예측 성능 아님).
 
 --grid: 격자 전용 채점. 실제 관측 질의 없이 1시간 격자(+1…+24h) × 모든 출력 변수로 생성해 event와 상태만 채점한다
@@ -184,7 +186,7 @@ def abrupt_compare(g: dict, strategy: int, pre: np.ndarray, s_actual: float, ref
     """
     from ventflow.features import abrupt as AB
 
-    grid = {v: hourly(g["t"], g["names"], g["keep"], v)[:, 1: ref.hours + 1] for v in ref.vars}
+    grid = {v: hourly(g["t"], g["names"], g["keep"], v)[:, 1: ref.hours + 1] for v in AB.base_vars(ref.vars)}
     F = AB.features_grid(pre, grid, ref.hours, ref.vars)
     s_gen, A_gen = ref.score(F, strategy), ref.magnitude(F)
     fin = s_gen[np.isfinite(s_gen)]
@@ -206,7 +208,8 @@ def abrupt_compare(g: dict, strategy: int, pre: np.ndarray, s_actual: float, ref
         for k, nm in enumerate(names):
             out[f"a_{nm}"] = float(feat_actual[k])
     if obs is not None:
-        og = {v: hourly(obs["t"], obs["names"], obs["raw"][None, :], v, "median")[:, 1: ref.hours + 1] for v in ref.vars}
+        og = {v: hourly(obs["t"], obs["names"], obs["raw"][None, :], v, "median")[:, 1: ref.hours + 1]
+              for v in AB.base_vars(ref.vars)}
         out["s_obsgrid"] = float(ref.score(AB.features_grid(pre, og, ref.hours, ref.vars), strategy)[0])
     return out
 
@@ -226,7 +229,8 @@ def _auroc(score: np.ndarray, label: np.ndarray) -> float:
 
 
 def summarize_abrupt_features(rows: list[dict], min_cell: int = 10) -> pd.DataFrame:
-    """전략 × 특성별: 실제 값에 대한 생성 평균의 기울기(1이면 비례)와 순위 상관, 실제·생성 퍼짐(사례 사이 SD)."""
+    """전략 × 특성별: 실제 값에 대한 생성 평균의 기울기(slope), 반대 방향 보정 기울기(calib_slope: 실제를 생성
+    평균에 회귀, 1이면 보정), 순위 상관, 실제·생성 퍼짐(사례 사이 SD)."""
     df = pd.DataFrame(rows)
     feats = sorted({c[2:] for c in df.columns if c.startswith("a_")}) if len(df) else []
     out = []
@@ -239,6 +243,7 @@ def summarize_abrupt_features(rows: list[dict], min_cell: int = 10) -> pd.DataFr
                 out.append({"action": name, "feature": f, "cases": f"<{min_cell}"})
                 continue
             out.append({"action": name, "feature": f, "cases": int(m.sum()), "slope": round(_slope(x, y), 3),
+                        "calib_slope": round(_slope(y, x), 3),
                         "spearman": round(float(pd.Series(x[m]).rank().corr(pd.Series(y[m]).rank())), 3),
                         "sd_actual": round(float(x[m].std()), 3), "sd_gen_mean": round(float(y[m].std()), 3)})
     return pd.DataFrame(out)
@@ -247,6 +252,7 @@ def summarize_abrupt_features(rows: list[dict], min_cell: int = 10) -> pd.DataFr
 def summarize_abrupt_tail(rows: list[dict], min_cell: int = 10) -> pd.DataFrame:
     """전략별 급변 경로 비율: 실제 급변(유지 95백분위 초과) 비율 대 생성 표본의 급변 비율 평균(보정),
     실제 급변 사례와 아닌 사례의 생성 급변 비율(구분), 생성 급변 비율로 실제 급변을 가르는 AUROC,
+    보정 기울기(실제 급변 0/1을 생성 급변 비율에 회귀, 1이면 보정),
     격자 상한(실제 측정을 격자로 옮겨 잰 s와 실제 s의 순위 상관·기울기)."""
     df = pd.DataFrame(rows)
     out = []
@@ -265,6 +271,9 @@ def summarize_abrupt_tail(rows: list[dict], min_cell: int = 10) -> pd.DataFrame:
         for lab, sub in (("over", d[d.over_actual == 1]), ("not_over", d[d.over_actual == 0])):
             r[f"gen_over_rate_if_{lab}"] = round(float(sub.frac_gen_over.mean()), 3) if len(sub) >= min_cell else f"<{min_cell}"
         r["auroc_gen_over"] = round(_auroc(d.frac_gen_over.to_numpy(float), d.over_actual.to_numpy(float)), 3)
+        # 보정 기울기: 실제 급변(0/1)을 생성 급변 비율(예측 확률)에 선형 회귀. 1이면 보정, 1보다 크면 생성 비율의
+        # 사례 간 차이가 눌림(위험한 환자도 덜 위험하게 냄), 작으면 과장
+        r["calib_slope_gen_over"] = round(_slope(d.frac_gen_over.to_numpy(float), d.over_actual.to_numpy(float)), 3)
         if "s_obsgrid" in d:
             x, y = d.s_actual.to_numpy(float), d.s_obsgrid.to_numpy(float)
             m = np.isfinite(x) & np.isfinite(y)
@@ -275,7 +284,8 @@ def summarize_abrupt_tail(rows: list[dict], min_cell: int = 10) -> pd.DataFrame:
 
 
 def summarize_abrupt(rows: list[dict], min_cell: int = 10) -> pd.DataFrame:
-    """전략별: 실제 s와 생성 s 평균의 순위 상관(Spearman), 기울기(생성 평균을 실제에 회귀), 평균, 생성 내 퍼짐."""
+    """전략별: 실제 s와 생성 s 평균의 순위 상관(Spearman), 기울기(slope: 생성 평균을 실제에 회귀),
+    보정 기울기·절편(calib_slope·calib_intercept: 실제를 생성 평균에 회귀, 보정되면 1·0), 평균, 생성 내 퍼짐."""
     df = pd.DataFrame(rows)
     out = []
     for a, name in ((0, "extubation"), (1, "maintain")):
@@ -285,9 +295,11 @@ def summarize_abrupt(rows: list[dict], min_cell: int = 10) -> pd.DataFrame:
             out.append({"action": name, "cases": f"<{min_cell}"})
             continue
         slope = float(np.polyfit(d.s_actual, d.s_gen_mean, 1)[0])
+        c_slope, c_icpt = np.polyfit(d.s_gen_mean, d.s_actual, 1)
         out.append({"action": name, "cases": n,
                     "spearman": round(float(d.s_actual.rank().corr(d.s_gen_mean.rank())), 3),
                     "slope": round(slope, 3),
+                    "calib_slope": round(float(c_slope), 3), "calib_intercept": round(float(c_icpt), 3),
                     "mean_actual": round(float(d.s_actual.mean()), 3), "sd_actual": round(float(d.s_actual.std()), 3),
                     "mean_gen": round(float(d.s_gen_mean.mean()), 3), "sd_gen_mean": round(float(d.s_gen_mean.std()), 3),
                     "within_sd_gen": round(float(d.s_gen_sd.mean()), 3)})

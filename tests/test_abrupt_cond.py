@@ -43,16 +43,30 @@ def test_reference_score_properties():
 
 
 def test_features_real_and_grid_agree():
-    hist = {"hr": ([-5.0, -3.0, -1.0], [80.0, 82.0, 84.0]), "spo2": ([-2.0, -1.0], [97.0, 97.0])}
+    hist = {"hr": ([-5.0, -3.0, -1.0], [80.0, 82.0, 84.0]), "spo2": ([-2.0, -1.0], [95.0, 95.0]),
+            "fio2": ([-8.0], [0.5])}
     fut = {"hr": ([1.0, 2.0, 3.0, 4.0, 5.0, 6.0], [90.0, 100.0, 110.0, 100.0, 90.0, 100.0])}
     f = features_real(hist, fut)
     j = VARS.index("hr")
     assert f[j] == pytest.approx(np.mean([90, 100, 110, 100, 90, 100]) - 82)  # Δμ
     assert f[len(VARS) + j] == pytest.approx(np.log((np.std([90, 100, 110, 100, 90, 100], ddof=1) + 1) / (2 + 1)))
-    assert np.isnan(f[VARS.index("spo2")])  # 이후 측정 없음
+    assert np.isnan(f[VARS.index("sf")])  # 이후 측정 없음
     pre = pre_stats(hist)
+    assert pre[VARS.index("sf"), 0] == pytest.approx(190.0)  # 95 / 0.5, FiO₂는 구간 밖(−8h)이어도 6시간 안 짝
     g = features_grid(pre, {"hr": np.array([[90.0, 100.0, 110.0, 100.0, 90.0, 100.0]])})
     assert np.allclose(g[0, [j, len(VARS) + j]], f[[j, len(VARS) + j]])
+
+
+def test_sf_pairing_and_grid():
+    from ventflow.features.abrupt import add_derived, base_vars, derive_grid, sf_series
+
+    assert base_vars(VARS) == ("hr", "map", "spo2", "fio2", "rr", "temperature")
+    # 직전 FiO₂만, 6시간 안, SpO₂ > 97% 제외
+    t, x = sf_series(([1.0, 2.0, 3.0, 9.0], [92.0, 99.0, 94.0, 90.0]), ([0.5, 2.5], [0.4, 0.5]))
+    assert np.allclose(t, [1.0, 3.0]) and np.allclose(x, [230.0, 188.0])
+    assert "sf" not in add_derived({"spo2": ([1.0], [95.0])})  # FiO₂ 없으면 S/F 없음
+    g = derive_grid({"spo2": np.array([[95.0, 99.0]]), "fio2": np.array([[0.5, 0.5]])})
+    assert g["sf"][0, 0] == pytest.approx(190.0) and np.isnan(g["sf"][0, 1])
 
 
 def _cfg(**kw):

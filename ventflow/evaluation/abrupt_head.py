@@ -134,7 +134,8 @@ def main(argv=None) -> int:
     ref = PROJECT_ROOT / "outputs" / "abrupt_check" / "predictability.csv"
     if ref.exists() and args.split == "val":
         g = pd.read_csv(ref)
-        score = "A_physio" if tuple(asm.abrupt_ref.vars) == ("hr", "map", "spo2") else "A_physio_rr"
+        score = {("hr", "map", "spo2"): "A_physio", ("hr", "map", "spo2", "rr"): "A_physio_rr",
+                 ("hr", "map", "spo2", "rr", "temperature"): "A_physio_rr_t"}.get(tuple(asm.abrupt_ref.vars), "")
         g = g[g.score == score]
         if len(g):
             print(f"\n비교: 이력만 쓴 GBM 기준선({score}, 검증 분할 발관 사례, outputs/abrupt_check/predictability.csv)")

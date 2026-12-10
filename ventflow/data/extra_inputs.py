@@ -10,7 +10,12 @@
   fentanyl, morphine, hydromorphone, ketamine). available_time = storetime(없으면 starttime).
 - comorbid.parquet: 이번 입원 전 입원들의 진단 코드로 만든 동반 질환 표시(hadm_id별). 이번 입원의 진단 코드는
   퇴원 때 붙으므로 쓰지 않는다(미래 정보).
+- bp.parquet: 수축기·이완기 혈압(SBP·DBP, chartevents: 동맥관 220050·220051, ART BP 225309·225310, 비침습
+  220179·220180). 급변 점수에서 MAP 대신 SBP·DBP를 쓰는 정의를 자료로 먼저 비교하려고 뽑는다(evaluation/abrupt.py
+  --bp). MAP(variables.py)처럼 동맥관·비침습 기록을 모두 쓰고, 범위 밖 값은 버린다.
 승압제(ne_equivalent.parquet)는 observations.py가 이미 추출한다.
+
+    python -m ventflow.data.extra_inputs --only bp     # 혈압만(다른 파일과 report.json의 다른 항목은 그대로)
 
 화면에는 집계만 출력한다(2.5).
 """
@@ -43,6 +48,9 @@ SEDATION_PATTERNS = {
     "opioid": ["Fentanyl%", "Morphine%", "Hydromorphone%"],
     "ketamine": ["Ketamine%"],
 }
+# 혈압: 변수 → (itemid, 허용 범위). MAP은 variables.py(220052·220181·225312, 10–250)
+BP_ITEMS = {"sbp": ((220050, 225309, 220179), 30.0, 300.0), "dbp": ((220051, 225310, 220180), 10.0, 200.0)}
+EXTRACTS = ("comorbid", "sedation", "weaning", "bp")
 # ICD 코드 앞부분(점 없음) → 동반 질환. (버전, 앞부분 목록)
 COMORBID = {
     "copd": {9: ["490", "491", "492", "494", "496"], 10: ["J41", "J42", "J43", "J44", "J47"]},
@@ -129,6 +137,39 @@ def extract_sedation(conn, s, windows: pd.DataFrame, out: Path) -> list[dict]:
             for r in items.itertuples()]
 
 
+def extract_bp(conn, s, windows: pd.DataFrame, out: Path) -> dict:
+    """SBP·DBP → bp.parquet [stay_id, var, itemid, charttime, available_time, value](obs_chart와 같은 형식)."""
+    item_var = {i: v for v, (items, _, _) in BP_ITEMS.items() for i in items}
+    sql = f"""
+        select ce.stay_id, ce.itemid, ce.charttime, ce.storetime, ce.valuenum
+        from {s.schema_icu}.chartevents ce
+        join unnest(%(sid)s::int[], %(lo)s::timestamp[], %(hi)s::timestamp[]) as w(stay_id, lo, hi)
+          on ce.stay_id = w.stay_id
+        where ce.itemid = any(%(items)s) and ce.charttime >= w.lo and ce.charttime <= w.hi
+          and ce.valuenum is not null
+    """
+    cur = conn.execute(sql, {"sid": windows.stay_id.astype(int).tolist(),
+                             "lo": windows.lo.dt.to_pydatetime().tolist(),
+                             "hi": windows.hi.dt.to_pydatetime().tolist(),
+                             "items": list(item_var)})
+    df = pd.DataFrame(cur.fetchall(), columns=["stay_id", "itemid", "charttime", "storetime", "valuenum"])
+    for c in ("charttime", "storetime"):
+        df[c] = pd.to_datetime(df[c])
+    df["available_time"] = df.storetime.fillna(df.charttime)
+    df["var"] = df.itemid.map(item_var)
+    df["value"] = pd.to_numeric(df.valuenum, errors="coerce").astype(float)
+    rep, keep = {}, pd.Series(False, index=df.index)
+    for v, (_, lo, hi) in BP_ITEMS.items():
+        m = df["var"] == v
+        ok = m & df.value.between(lo, hi)
+        keep |= ok
+        rep[v] = {"rows": int(m.sum()), "out_of_range": int((m & ~ok).sum()),
+                  "stays": int(df.loc[ok, "stay_id"].nunique())}
+    df[keep][["stay_id", "var", "itemid", "charttime", "available_time", "value"]].to_parquet(
+        out / "bp.parquet", index=False)
+    return rep
+
+
 def extract_comorbid(conn, s, hadm_ids: list[int], out: Path) -> dict:
     """이번 입원(hadm_id)보다 먼저 시작한 같은 환자의 입원들의 진단 코드 → 동반 질환 표시."""
     sql = f"""
@@ -164,6 +205,8 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="분석 전용 추가 입력 추출(모델 입력 아님)")
     ap.add_argument("--cases", default=str(PROJECT_ROOT / "data" / "m1" / "cases.parquet"))
     ap.add_argument("--out", default=str(PROJECT_ROOT / "data" / "m2" / "extra"))
+    ap.add_argument("--only", nargs="+", choices=EXTRACTS, default=list(EXTRACTS),
+                    help="이것만 추출한다(나머지 파일과 report.json의 나머지 항목은 그대로)")
     args = ap.parse_args(argv)
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -171,20 +214,29 @@ def main(argv=None) -> int:
     windows = stay_windows(cases)
     s = load_db_settings()
     t = time.time()
-    with connect(s) as conn:
-        print("동반 질환(이전 입원 진단 코드)…", flush=True)
-        com = extract_comorbid(conn, s, cases.hadm_id.dropna().astype(int).unique().tolist(), out)
-        print("진정제·마약성 진통제(inputevents)…", flush=True)
-        sed = extract_sedation(conn, s, windows, out)
-        print("SBT·NIF·RSBI·cuff leak(chartevents, 전체를 훑어 오래 걸릴 수 있음)…", flush=True)
-        wean = extract_weaning(conn, s, windows, out)
-    report = {"stays": len(windows), "seconds": round(time.time() - t, 1),
-              "comorbid": com, "sedation_items": sed, "weaning_items": wean}
-    (out / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    rp = out / "report.json"
+    report = json.loads(rp.read_text(encoding="utf-8")) if rp.exists() else {}
     pd.set_option("display.width", 200)
-    print("\n동반 질환(입원 수):", json.dumps(com, ensure_ascii=False))
-    print("\n진정제 항목:\n" + pd.DataFrame(sed).to_string(index=False))
-    print("\n이탈 평가 항목(발관 고려 때 시행, 전략 연관):\n" + pd.DataFrame(wean).to_string(index=False))
+    with connect(s) as conn:
+        if "comorbid" in args.only:
+            print("동반 질환(이전 입원 진단 코드)…", flush=True)
+            report["comorbid"] = extract_comorbid(conn, s, cases.hadm_id.dropna().astype(int).unique().tolist(), out)
+            print("동반 질환(입원 수):", json.dumps(report["comorbid"], ensure_ascii=False))
+        if "sedation" in args.only:
+            print("진정제·마약성 진통제(inputevents)…", flush=True)
+            report["sedation_items"] = extract_sedation(conn, s, windows, out)
+            print("진정제 항목:\n" + pd.DataFrame(report["sedation_items"]).to_string(index=False))
+        if "weaning" in args.only:
+            print("SBT·NIF·RSBI·cuff leak(chartevents, 전체를 훑어 오래 걸릴 수 있음)…", flush=True)
+            report["weaning_items"] = extract_weaning(conn, s, windows, out)
+            print("이탈 평가 항목(발관 고려 때 시행, 전략 연관):\n"
+                  + pd.DataFrame(report["weaning_items"]).to_string(index=False))
+        if "bp" in args.only:
+            print("SBP·DBP(chartevents)…", flush=True)
+            report["bp"] = extract_bp(conn, s, windows, out)
+            print("혈압(행 수, 범위 밖, 입실 수):", json.dumps(report["bp"], ensure_ascii=False))
+    report.update(stays=len(windows), seconds=round(time.time() - t, 1))
+    rp.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     print(f"\n저장: {out} ({report['seconds']}s)")
     return 0
 

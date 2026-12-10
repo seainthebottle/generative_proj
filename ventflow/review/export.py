@@ -172,7 +172,7 @@ def generated_abrupt(ref, pre: np.ndarray, pp: np.ndarray, variables: Sequence[s
     """사후 처리한 격자 표본 [n, T, V]의 급변 지수(실제와 같은 함수, 이전 구간은 실제 이력)."""
     from ventflow.features import abrupt as AB
 
-    grid = {v: pp[:, :, list(variables).index(v)] for v in ref.vars if v in variables}
+    grid = {v: pp[:, :, list(variables).index(v)] for v in AB.base_vars(ref.vars) if v in variables}
     if not grid:
         return {}
     F = AB.features_grid(pre, grid, ref.hours, ref.vars)

@@ -4,7 +4,7 @@
 평탄하게 조금씩 움직인다. 이 정도를 정량화해 이력으로 예측할 수 있다면, 생성할 때 급변 가능성을 조건으로 쓴다.
 
 급변 정도 A(사례마다 연속 값):
-- 변수: RR, HR, SpO₂, MAP, FiO₂, PaO₂. 이전 구간 [t₀ − 6h, t₀](t₀까지 저장된 값), 이후 구간 (t₀, t₀ + 6h].
+- 변수: RR, HR, SpO₂, MAP, 체온, FiO₂, PaO₂. 이전 구간 [t₀ − 6h, t₀](t₀까지 저장된 값), 이후 구간 (t₀, t₀ + 6h].
 - 변수마다 두 가지: 평균 변화 Δμ = 이후 평균 − 이전 평균, 변동 변화 r = log((이후 SD + ε) / (이전 SD + ε)).
   SD는 구간 측정이 3개 이상일 때만. PaO₂는 드물어 평균 변화만 쓰는 경우가 많다.
 - 표준화: 유지 사례(평탄한 경과의 기준)의 같은 특성 분포로 z = (값 − 중앙값) / (MAD × 1.4826).
@@ -16,11 +16,12 @@
 ③ A를 이력(t₀ 이전 정보)만으로 예측할 수 있는가: 학습 분할 발관 사례로 간단한 모델(gradient boosting)을 맞추고
    검증 분할에서 순위 상관과 AUROC(상위 20%를 급변으로 볼 때)를 본다.
 변수별 결과도 함께 낸다. RR·FiO₂·PaO₂의 이전 값은 인공호흡 중 기계 기록·설정 아래 값이라, 발관 사례의 변화에
-측정 방식 전환이 섞인다. 그래서 생리 지표만(HR, MAP, SpO₂)으로 만든 A_physio와, 여기에 RR을 더한 A_physio_rr
-(모델이 쓰는 현재 정의, features/abrupt.py)도 따로 낸다. 전후 구간 길이는 --window(기본 6시간).
+측정 방식 전환이 섞인다. 그래서 생리 지표만(HR, MAP, SpO₂)으로 만든 A_physio, 여기에 RR을 더한 A_physio_rr(2026-11-25 정의),
+체온까지 더한 A_physio_rr_t, 여기서 SpO₂를 S/F로 바꾼 A_sf(현재 정의, features/abrupt.py)도 따로 낸다. 전후 구간 길이는 --window(기본 6시간).
 
     python -m ventflow.evaluation.abrupt                 # 전후 6시간
     python -m ventflow.evaluation.abrupt --window 12     # 12시간 구간(비교용)
+    python -m ventflow.evaluation.abrupt --bp            # MAP 대신 SBP·DBP를 쓴 점수도(A_physio_bp, A_physio_rr_bp)
     python -m ventflow.evaluation.abrupt --extra         # ④ 추가 입력 후보(승압제·진정제·동반 질환·SBT·유도 지표 등) 비교
 
 ③④의 예측: 발관 사례가 적어(학습 약 1.3천) 기본으로 유지 사례도 함께 학습하고(전략을 특성으로, 전략별 총 가중
@@ -43,15 +44,24 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-VARS = ("rr", "hr", "spo2", "map", "fio2", "pao2")
+from ventflow.features import abrupt as AB
+
+VARS = ("rr", "hr", "spo2", "sf", "map", "temperature", "fio2", "pao2")
 PHYSIO = ("hr", "map", "spo2")  # 발관 전후 같은 방식으로 재는 지표
-PHYSIO_RR = ("hr", "map", "spo2", "rr")  # 모델이 쓰는 현재 정의
-EPS = {"rr": 1.0, "hr": 1.0, "spo2": 0.5, "map": 1.0, "fio2": 0.01, "pao2": 5.0}
+PHYSIO_RR = ("hr", "map", "spo2", "rr")  # 2026-11-25 정의(v7, 보고서 B.2)
+PHYSIO_RR_T = ("hr", "map", "spo2", "rr", "temperature")  # +체온(SpO₂판)
+PHYSIO_SF = ("hr", "map", "sf", "rr", "temperature")  # 현재 정의(features/abrupt.py): SpO₂ → S/F
+EPS = {"rr": 1.0, "hr": 1.0, "spo2": 0.5, "map": 1.0, "temperature": 0.1, "fio2": 0.01, "pao2": 5.0,
+       "sbp": 1.0, "dbp": 1.0, "sf": 5.0}
 WIN = 6.0  # 전후 구간 길이(h). --window로 바꾼다
 MIN_SD_N = 3
 MIN_CELL = 10
 TOP_FRAC = 0.2
-SCORES = ("A", "A_physio", "A_physio_rr")
+SCORES = ("A", "A_physio", "A_physio_rr", "A_physio_rr_t", "A_sf")
+# --bp: MAP 대신 SBP·DBP(data/m2/extra/bp.parquet, 분석 전용 추출). VARS에 붙이고 아래 점수를 더한다
+BP_VARS = ("sbp", "dbp")
+BP_SCORES = {"A_physio_bp": ("hr", "sbp", "dbp", "spo2"),  # A_physio의 MAP → SBP·DBP
+             "A_physio_rr_bp": ("hr", "sbp", "dbp", "spo2", "rr")}  # 현재 정의(A_physio_rr)의 MAP → SBP·DBP
 
 
 def window_stats(times, values, lo: float, hi: float, left_closed: bool) -> tuple[float, float, int]:
@@ -179,6 +189,23 @@ def fit_predict(tr: pd.DataFrame, targets: list, feats: list, col: str, seed: in
         for i, t in enumerate(targets):
             per[i].append(m.predict(t[feats]) if kind == "reg" else m.predict_proba(t[feats])[:, 1])
     return [np.mean(q, axis=0) for q in per], per
+
+
+def extra_display(block, variables, stay_id: int, t0h: float, end_h: float,
+                  history_h: float = 48.0, horizon_h: float = 24.0) -> tuple[dict, dict]:
+    """출력 변수 밖 관측(_Block)의 이력과 실제 경과를 표시 자료(ReviewContext.display)와 같은 규칙으로.
+    이력: t₀ − history_h ~ t₀, t₀까지 저장된 값. 경과: (t₀, t₀ + horizon_h], 퇴실·사망 전. 상대 시각(h)."""
+    var, t, av, val = block.slice(stay_id)
+    hist = (t >= t0h - history_h) & (t <= t0h) & (av <= t0h)
+    fut = (t > t0h) & (t <= t0h + horizon_h) & (t < end_h)
+    h, f = {}, {}
+    for code, v in enumerate(variables):
+        for m, dst in ((hist, h), (fut, f)):
+            mm = m & (var == code)
+            if mm.any():
+                o = np.argsort(t[mm], kind="stable")
+                dst[v] = [(t[mm] - t0h)[o], val[mm][o]]
+    return h, f
 
 
 def extra_history(block, variables, stay_id: int, t0h: float, history_h: float = 48.0) -> dict:
@@ -345,8 +372,10 @@ def main(argv=None) -> int:
     ap.add_argument("--n-seeds", type=int, default=3, help="③④ 예측을 seed 몇 개로 맞춰 평균하는가")
     ap.add_argument("--maintain-per-patient", type=int, default=1,
                     help="학습 분할 유지 사례를 환자당 몇 개까지(검증 분할은 1). 예측 학습 행을 늘린다")
+    ap.add_argument("--bp", action="store_true",
+                    help="MAP 대신 SBP·DBP를 쓴 점수(A_physio_bp, A_physio_rr_bp)도 낸다(data/m2/extra/bp.parquet 필요)")
     args = ap.parse_args(argv)
-    global WIN
+    global WIN, VARS, SCORES
     WIN = float(args.window)
     print(f"전후 구간: {WIN:g}시간")
 
@@ -365,6 +394,16 @@ def main(argv=None) -> int:
 
         dcodes = {v: i for i, v in enumerate(DERIVED_VARS)}
         dblock = _Block.build(ctx.obs, dcodes)
+    bblock = None
+    if args.bp:
+        from ventflow.features.dataset import _Block
+
+        bp_path = Path(args.m2) / "extra" / "bp.parquet"
+        if not bp_path.exists():
+            ap.error(f"{bp_path}가 없습니다. 먼저 python -m ventflow.data.extra_inputs --only bp 를 실행하세요.")
+        bblock = _Block.build(pd.read_parquet(bp_path), {v: i for i, v in enumerate(BP_VARS)})
+        VARS = VARS + BP_VARS
+        SCORES = SCORES + tuple(BP_SCORES)
     rng = np.random.default_rng(args.seed)
     pos = {}
     for sp in ("train", "val"):
@@ -382,6 +421,11 @@ def main(argv=None) -> int:
         st = static_frame(cases.iloc[ps], ctx.stays)
         for k, p in enumerate(tqdm(ps, desc=f"특성 계산 ({sp})", unit="사례")):
             d = ctx.display(int(p))
+            # S/F: 이력은 이력의 FiO₂, 이후는 이후의 FiO₂와 짝짓는다(features/abrupt.py와 같은 규칙)
+            d["history"], d["actual"] = AB.add_derived(d["history"], ("sf",)), AB.add_derived(d["actual"], ("sf",))
+            if bblock is not None:
+                bh, bf = extra_display(bblock, BP_VARS, int(cases.stay_id.iat[p]), ctx.t0h[p], ctx.end_h[p])
+                d["history"], d["actual"] = {**d["history"], **bh}, {**d["actual"], **bf}
             if extra is not None:
                 d["history"] = {**d["history"], **extra_history(dblock, DERIVED_VARS, int(cases.stay_id.iat[p]), ctx.t0h[p])}
             rows.append({"split": sp, "action": int(cases.action.iat[p]), **change_features(d), **history_features(d),
@@ -396,6 +440,11 @@ def main(argv=None) -> int:
     df["A"] = composite(df, scale)
     df["A_physio"] = composite(df, scale, PHYSIO)
     df["A_physio_rr"] = composite(df, scale, PHYSIO_RR)
+    df["A_physio_rr_t"] = composite(df, scale, PHYSIO_RR_T)
+    df["A_sf"] = composite(df, scale, PHYSIO_SF)
+    if bblock is not None:
+        for col, vs in BP_SCORES.items():
+            df[col] = composite(df, scale, vs)
 
     pd.set_option("display.width", 220)
     # 변수별: 발관 대 유지의 표준화 특성(|z|) 중앙값과 90백분위
@@ -427,7 +476,9 @@ def main(argv=None) -> int:
     res = pd.DataFrame(res)
     res.to_csv(out / "distribution.csv", index=False)
     print("\n① ② 급변 정도 A 분포: 발관(ext) 대 유지(mnt) 분위수, 발관 중 유지 95백분위를 넘는 비율(유지는 정의상 5%)")
-    print("  A = 모든 지표, A_physio = HR·MAP·SpO₂, A_physio_rr = HR·MAP·SpO₂·RR(현재 정의)")
+    print("  A = 모든 지표, A_physio = HR·MAP·SpO₂, A_physio_rr = +RR, A_physio_rr_t = +RR·체온, A_sf = HR·MAP·S/F·RR·체온(현재 정의)")
+    if bblock is not None:
+        print("  A_physio_bp = HR·SBP·DBP·SpO₂, A_physio_rr_bp = HR·SBP·DBP·SpO₂·RR(MAP을 SBP·DBP로 바꾼 정의)")
     print(res.to_string(index=False))
     for col in SCORES:  # 발관 사례 분포 모양(구간별 사례 수)
         a = df.loc[(df.split == "train") & (df.action == 0), col].dropna()
@@ -484,7 +535,7 @@ def main(argv=None) -> int:
         sets = {**{f"+{g}": cs for g, cs in cols.items()}, "+all_no_leak": no_leak,
                 "+all": [c for cs in cols.values() for c in cs]}
         cmp = pd.concat([compare_feature_sets(df, base, sets, col, args.seed, args.n_boot, args.train_on, args.n_seeds)
-                         for col in ("A_physio_rr", "A_physio")], ignore_index=True)
+                         for col in ("A_sf", "A_physio_rr_t", "A_physio_rr", "A_physio")], ignore_index=True)
         cmp.to_csv(out / "extra_predictability.csv", index=False)
         print(f"\n④ 이력 특성(③) + 후보 묶음으로 급변 정도 예측(학습 행 {args.train_on}, 검증 분할 발관 사례). d_* = 기준(base) 대비 차이,")
         print(f"  [lo, hi] = 검증 사례 bootstrap({args.n_boot}회) 95% 구간. 구간이 0을 넘으면 개선이 우연보다 크다")

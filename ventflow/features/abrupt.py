@@ -1,6 +1,9 @@
-"""급변 점수: t₀ 전후 HR, MAP, SpO₂, RR의 평균과 변동(편차)이 얼마나 급격히 바뀌었는가.
+"""급변 점수: t₀ 전후 HR, MAP, S/F(SpO₂/FiO₂), RR, 체온의 평균과 변동(편차)이 얼마나 급격히 바뀌었는가.
 
-실제 경과와 생성 경과에 똑같이 적용한다. 기본 정의(2026-11-25 개정): 변수 HR·MAP·SpO₂·RR, 전후 6시간(12시간은 검증에서 구분력·예측력이 떨어져 되돌림).
+실제 경과와 생성 경과에 똑같이 적용한다. 기본 정의(2026-12-10 개정): 변수 HR·MAP·S/F·RR·체온, 전후 6시간(12시간은 검증에서 구분력·예측력이 떨어져 되돌림).
+급변 점수는 발관·유지 구분이 아니라 생리 지표의 급변을 재는 것이라 임상 조기경보(NEWS2)처럼 체온을 넣는다.
+산소화는 SpO₂ 대신 S/F를 쓴다. SpO₂는 산소 설정(FiO₂)에 따라 크게 달라지기 때문이다.
+이전 정의(2026-11-25, v7·보고서 B.2)는 HR·MAP·SpO₂·RR이었다.
 처음 정의(A_physio, v6)는 HR·MAP·SpO₂, 전후 6시간이었다. 기준(AbruptReference)이 자기 변수와 구간을 함께
 저장하므로 예전 체크포인트는 그 정의 그대로 쓴다.
 
@@ -8,7 +11,11 @@
    - 평균 변화 Δμ = 이후 평균 − 이전 평균
    - 변동 변화 r = log((이후 SD + ε) / (이전 SD + ε)). SD는 구간 측정이 3개 이상일 때만.
    RR의 이전 값은 인공호흡 중 기록(설정 호흡수 영향)이라 발관 때 측정 상황 전환이 섞이지만 연구자 판단으로 넣는다.
-   FiO₂·PaO₂는 쓰지 않는다.
+   체온은 6시간 구간 측정이 3개 미만인 경우가 많아 그때는 변동 변화 r이 NaN이고 평균 변화 Δμ만 들어간다.
+   S/F = SpO₂ / FiO₂: SpO₂ 측정마다 직전 FIO2_GAP_H시간 안 FiO₂(환산값, 기록 간격이 보통 4시간)를 붙이고,
+   SpO₂ > 97%는 뺀다(산소 해리 곡선이 평탄해 S/F가 FiO₂만 반영). 짝은 t₀ 같은 쪽 안에서만 찾는다(이력의 SpO₂는
+   이력의 FiO₂, 이후의 SpO₂는 이후의 FiO₂). 발관 때 산소 기구가 바뀌어 t₀ 전 FiO₂는 이후에 맞지 않기 때문이다.
+   생성 경과는 격자 시각마다 생성한 SpO₂ / FiO₂(같은 규칙으로 SpO₂ > 97% 제외). PaO₂는 드물어 쓰지 않는다.
 2. 각 특성을 유지 사례(평탄한 경과의 기준, 학습 분할)의 분포로 표준화한다: z = (값 − 중앙값) / (MAD × 1.4826).
 3. 급변 정도 A = √(평균 z²)(잴 수 있는 특성들). 방향은 보지 않는다(변화의 크기).
 4. 모델 조건으로 쓰는 점수 s = Φ⁻¹(A의 같은 전략 학습 분할 사례들 사이 백분위), [−3, 3]. A는 꼬리가 길어 그대로
@@ -27,9 +34,13 @@ from statistics import NormalDist
 
 import numpy as np
 
-VARS = ("hr", "map", "spo2", "rr")
+VARS = ("hr", "map", "sf", "rr", "temperature")
 LEGACY_VARS = ("hr", "map", "spo2")  # 처음 정의(v6). 변수 목록이 없는 기준은 이것
-EPS = {"hr": 1.0, "map": 1.0, "spo2": 0.5, "rr": 1.0}
+EPS = {"hr": 1.0, "map": 1.0, "spo2": 0.5, "rr": 1.0, "temperature": 0.1, "sf": 5.0}  # 체온 °C
+# 유도 변수 → 재료 출력 변수. 재료로 계산하고, 급변 점수에는 유도 변수만 들어간다
+DERIVED = {"sf": ("spo2", "fio2")}
+SF_SPO2_MAX = 97.0
+FIO2_GAP_H = 6.0  # FiO₂ 기록 간격의 약 95백분위
 WINDOW_H = 6
 MIN_SD_N = 3
 NQ = 201
@@ -38,6 +49,48 @@ MIN_N = 10
 _P = np.linspace(0.0, 100.0, NQ)
 _INV = np.vectorize(NormalDist().inv_cdf)
 N_FEAT = 2 * len(VARS)  # 기본 정의의 특성 수 [변수별 Δμ..., 변수별 r...]
+
+
+def base_vars(variables) -> tuple:
+    """급변 변수 → 관측·생성에서 가져올 출력 변수(유도 변수는 재료로 바꿈)."""
+    out = []
+    for v in variables:
+        for b in DERIVED.get(v, (v,)):
+            if b not in out:
+                out.append(b)
+    return tuple(out)
+
+
+def sf_series(spo2, fio2, gap: float = FIO2_GAP_H) -> tuple[np.ndarray, np.ndarray]:
+    """(시각, SpO₂), (시각, FiO₂) → (시각, S/F). SpO₂마다 직전(같은 시각 포함) gap시간 안 FiO₂, SpO₂ > 97%는 뺀다."""
+    ts, xs = (np.asarray(a, float) for a in spo2)
+    if fio2 is None or not len(fio2[0]) or not len(ts):
+        return np.array([]), np.array([])
+    tf, xf = (np.asarray(a, float) for a in fio2)
+    o = np.argsort(tf, kind="stable")
+    tf, xf = tf[o], xf[o]
+    i = np.searchsorted(tf, ts, side="right") - 1
+    j = np.clip(i, 0, None)
+    ok = (i >= 0) & (ts - tf[j] <= gap) & (xs <= SF_SPO2_MAX) & (xf[j] > 0)
+    return ts[ok], xs[ok] / xf[j][ok]
+
+
+def add_derived(obs: dict, variables=VARS) -> dict:
+    """{변수: (시각, 값)}에 유도 변수(S/F)를 더한다. 이미 있으면 그대로. t₀ 한쪽(이력 또는 이후)의 관측만 넘긴다."""
+    if "sf" in variables and "sf" not in obs and "spo2" in obs:
+        t, x = sf_series(obs["spo2"], obs.get("fio2"))
+        if len(t):
+            obs = {**obs, "sf": (t, x)}
+    return obs
+
+
+def derive_grid(grid: dict, variables=VARS) -> dict:
+    """격자 {변수: [n, T]}에 유도 변수를 더한다. S/F는 SpO₂ > 97%인 칸을 NaN으로."""
+    if "sf" in variables and "sf" not in grid and "spo2" in grid and "fio2" in grid:
+        sp, fi = np.asarray(grid["spo2"], float), np.asarray(grid["fio2"], float)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            grid = {**grid, "sf": np.where((sp <= SF_SPO2_MAX) & (fi > 0), sp / fi, np.nan)}
+    return grid
 
 
 def window_stats(times, values, lo: float, hi: float, left_closed: bool) -> tuple[float, float]:
@@ -51,7 +104,8 @@ def window_stats(times, values, lo: float, hi: float, left_closed: bool) -> tupl
 
 
 def pre_stats(history: dict, window: float = WINDOW_H, variables=VARS) -> np.ndarray:
-    """{변수: (시각, 값)}(t ≤ 0) → [V, 2] 이전 구간 평균·SD."""
+    """{변수: (시각, 값)}(t ≤ 0) → [V, 2] 이전 구간 평균·SD. 유도 변수는 재료로 계산한다."""
+    history = add_derived(history, variables)
     return np.array([window_stats(*history[v], -window, 0.0, True) if v in history else (np.nan, np.nan)
                      for v in variables]).reshape(len(variables), 2)
 
@@ -66,14 +120,17 @@ def _features(pre: np.ndarray, mu1: np.ndarray, sd1: np.ndarray, variables=VARS)
 
 
 def features_real(history: dict, future: dict, window: float = WINDOW_H, variables=VARS) -> np.ndarray:
-    """실제 경과 → [2V]."""
+    """실제 경과 → [2V]. history는 t₀ 이전, future는 t₀ 이후 관측만(유도 변수 짝도 각자 안에서)."""
+    future = add_derived(future, variables)
     post = np.array([window_stats(*future[v], 0.0, window, False) if v in future else (np.nan, np.nan)
                      for v in variables]).reshape(len(variables), 2)
     return _features(pre_stats(history, window, variables), post[:, 0], post[:, 1], variables)
 
 
 def features_grid(pre: np.ndarray, grid: dict, hours: int = WINDOW_H, variables=VARS) -> np.ndarray:
-    """생성 경과: 이전 구간 통계 [V, 2]와 {변수: [n, ≥hours] 1..hours시 격자 값} → [n, 2V]."""
+    """생성 경과: 이전 구간 통계 [V, 2]와 {변수: [n, ≥hours] 1..hours시 격자 값} → [n, 2V].
+    grid에는 base_vars(variables)의 출력 변수를 넣는다(유도 변수는 여기서 계산)."""
+    grid = derive_grid(grid, variables)
     n = len(next(iter(grid.values())))
     mu1 = np.full((n, len(variables)), np.nan)
     sd1 = np.full((n, len(variables)), np.nan)

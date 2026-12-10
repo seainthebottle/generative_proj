@@ -193,7 +193,7 @@ def test_abrupt_actual_and_generated():
     jump[:, :6, 0] = rng.normal(130, 15, (20, 6))
     g0, g1 = generated_abrupt(ref, pre, flat, variables, 0), generated_abrupt(ref, pre, jump, variables, 0)
     assert g1["s_mean"] > g0["s_mean"] and g1["A_med"] > g0["A_med"]
-    assert generated_abrupt(ref, pre, flat[..., 3:], ("temperature",), 0) == {}
+    assert generated_abrupt(ref, pre, flat[..., 3:], ("lactate",), 0) == {}
     cases = pd.DataFrame({"split": ["val"] * 8, "action": [0, 0, 0, 1, 1, 1, 0, 1], "subject_id": range(8)})
     p = select_cases(cases, "val", 4, np.random.default_rng(0), only=0)
     assert len(p) == 4 and (cases.action.to_numpy()[p] == 0).all()

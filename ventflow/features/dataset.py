@@ -267,9 +267,10 @@ class CaseAssembler:
         tv, tt, tav, tval = self.targ.slice(c.stay_id)
         codes = self.fs.out_codes
         hist, fut = {}, {}
-        for v in variables:
+        for v in AB.base_vars(variables):
             m = tv == codes[v]
-            h = m & (tt >= t0 - hours) & (tt <= t0) & (tav <= t0)
+            lo = t0 - hours - (AB.FIO2_GAP_H if v == "fio2" else 0.0)  # 구간 첫 SpO₂의 짝이 될 FiO₂까지
+            h = m & (tt >= lo) & (tt <= t0) & (tav <= t0)
             f = m & (tt > t0) & (tt <= t0 + hours) & (tt < end)
             if h.any():
                 hist[v] = (tt[h] - t0, tval[h])
