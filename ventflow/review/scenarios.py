@@ -12,6 +12,10 @@
 세 시나리오는 같은 seed로 뽑는다. 상태 경로는 처치보다 먼저 같은 난수로 뽑히므로 시나리오끼리 같고, 연속값의
 기저 잡음 z도 같다(공통 난수). 그래서 사례별 차이(중단 − 유지)는 처치 지정만의 효과다.
 
+급변: 시나리오마다 생성 경과의 급변 경로 비율(features/abrupt.py, HR·MAP·SpO₂·RR·체온의 t₀ 전후 6시간 변화가
+유지 사례 95백분위 초과)과 사례별 차이(중단 − 유지)를 낸다. 이전 구간은 실제 이력, 관찰 전략별로도 나눈다.
+산출: outputs/review/scenarios_abrupt_<run>_<split>.csv와 화면의 표.
+
 해석 한계: 이것은 관찰 자료로 학습한 모델이 "처치와 함께 관찰된 생리값"을 재현한 것이지 처치 효과의 인과 추정이
 아니다(처치 결정의 교란). 또 사슬 순서상 처치는 호흡 지원 상태(재삽관 등)에 영향을 주지 못한다.
 
@@ -135,6 +139,57 @@ def summarize(arr: dict[str, np.ndarray], grid: QueryGrid, kind: str) -> tuple[p
     return pd.DataFrame(rows), traj
 
 
+# ----------------------------------------------------------------------------- 급변(features/abrupt.py)
+def abrupt_setup(ctx, asm, seed: int):
+    """급변 점수 기준(모델에 없으면 학습 분할에서 맞춤)과 급변 문턱(유지 사례 A의 95백분위)."""
+    from ventflow.features import abrupt as AB
+    from ventflow.features.dataset import fit_abrupt_reference, sample_cases
+
+    ref = asm.abrupt_ref
+    if ref is None:
+        ref = fit_abrupt_reference(asm, sample_cases(ctx.cases, "train", 4, np.random.default_rng(seed + 7)))
+        print("급변 점수 기준: 모델에 없어 학습 분할에서 맞춤")
+    return ref, float(np.interp(95.0, AB._P, ref.score_q[1]))
+
+
+def abrupt_rates(x: np.ndarray, grid: QueryGrid, pres: list, ref, thr: float) -> np.ndarray:
+    """[B, n, T, V] 생성 표본 → 사례별 급변 경로 비율 [B](A > thr인 표본 비율, 사망 뒤 값은 뺌).
+    이전 구간 통계 pres[b]는 실제 이력(평가 evaluate.abrupt_compare와 같은 함수)."""
+    from ventflow.features import abrupt as AB
+
+    vi = {v: j for j, v in enumerate(grid.variables)}
+    out = np.full(len(x), np.nan)
+    for b in range(len(x)):
+        xb = x[b].copy()
+        if "death" in vi:
+            xb[xb[..., vi["death"]] >= 0.5] = np.nan
+        g = {v: xb[:, :, vi[v]] for v in AB.base_vars(ref.vars) if v in vi}
+        A = ref.magnitude(AB.features_grid(pres[b], g, ref.hours, ref.vars))
+        A = A[np.isfinite(A)]
+        if len(A):
+            out[b] = float(np.mean(A > thr))
+    return out
+
+
+def summarize_abrupt(rates: dict[str, np.ndarray], actual: np.ndarray, actions: np.ndarray, kind: str) -> pd.DataFrame:
+    """관찰 전략별(전체·발관·유지): 실제 급변 비율, 시나리오별 생성 급변 비율, 사례별 차이(중단 − 유지)와 95% CI."""
+    rows = []
+    for grp, m in (("all", np.ones(len(actions), bool)), ("extubation", actions == 0), ("maintain", actions == 1)):
+        d = rates["stop"][m] - rates["keep"][m]
+        d = d[np.isfinite(d)]
+        if len(d) < 10:
+            rows.append({"scenario": kind, "observed": grp, "cases": "<10"})
+            continue
+        mean, se = float(d.mean()), float(d.std(ddof=1) / np.sqrt(len(d)))
+        a = actual[m]
+        rows.append({"scenario": kind, "observed": grp, "cases": len(d),
+                     "actual_over_rate": round(float(np.nanmean(a)), 3) if np.isfinite(a).sum() >= 10 else np.nan,
+                     **{f"{sc}_over_rate": round(float(np.nanmean(rates[sc][m])), 3) for sc in SCENARIOS},
+                     "diff_stop_minus_keep": round(mean, 3),
+                     "ci_lo": round(mean - 1.96 * se, 3), "ci_hi": round(mean + 1.96 * se, 3)})
+    return pd.DataFrame(rows)
+
+
 # ----------------------------------------------------------------------------- 화면(SVG 작은 그림 여러 개)
 _CSS = """
 :root{--surface:#ffffff;--page:#f9f9f9;--ink:#191919;--ink2:#666666;--grid:#e6e6e6;
@@ -208,6 +263,15 @@ def render(run: str, sections: list[dict], meta: dict) -> str:
                         f'<p class="d">12–24h 중단 − 유지: {r.diff_stop_minus_keep:+.3g} '
                         f"(95% CI {r.ci_lo:+.3g} ~ {r.ci_hi:+.3g})</p>{_svg(sec['traj'][v], v)}</div>")
         body.append("</div>")
+        ab = sec.get("abrupt")
+        if ab is not None and len(ab):
+            acols = [c for c in ("observed", "cases", "actual_over_rate", "keep_over_rate", "stop_over_rate",
+                                 "natural_over_rate", "diff_stop_minus_keep", "ci_lo", "ci_hi") if c in ab]
+            body.append("<p style='margin-top:12px'>급변 경로 비율(HR·MAP·SpO₂·RR·체온의 t₀ 전후 6시간 변화가 유지 사례 "
+                        "95백분위 초과, 사례별 표본 비율의 평균). actual = 실제 경과.</p><table><tr>"
+                        + "".join(f"<th>{c}</th>" for c in acols) + "</tr>"
+                        + "".join("<tr>" + "".join(f"<td>{html.escape(str(r[c]))}</td>" for c in acols) + "</tr>"
+                                  for _, r in ab.iterrows()) + "</table>")
         cols = ["var", "band", "cases", "keep_mean", "stop_mean", "natural_mean", "diff_stop_minus_keep", "ci_lo", "ci_hi"]
         body.append("<details><summary>표로 보기</summary><table><tr>" + "".join(f"<th>{c}</th>" for c in cols) + "</tr>"
                     + "".join("<tr>" + "".join(f"<td>{html.escape(str(r[c]))}</td>" for c in cols) + "</tr>"
@@ -246,8 +310,9 @@ def main(argv=None) -> int:
     asm = ctx.assembler(f.fs)
     grid = QueryGrid.hourly(ctx.vars)
     sed0, vas0 = bits0(ctx.cases)
+    ref, thr = abrupt_setup(ctx, asm, args.seed)
     rng = np.random.default_rng(args.seed)
-    sections, tables = [], []
+    sections, tables, ab_tables = [], [], []
     for kind in KINDS:
         pos = select(ctx.cases, args.split, kind, args.max_maintain, rng)
         actions = ctx.cases.action.to_numpy()[pos].astype(int).tolist()
@@ -261,13 +326,22 @@ def main(argv=None) -> int:
             print(f"  {KINDS[kind]['label']} · {SC_LABEL[sc]}: {time.time() - t:.0f}s")
         tab, traj = summarize(arr, grid, kind)
         tables.append(tab)
+        parts = [asm.abrupt_parts(int(p), ref.hours, ref.vars) for p in pos]
+        A_act = ref.magnitude(np.stack([ft for _, ft in parts]))
+        actual = np.where(np.isfinite(A_act), (A_act > thr).astype(float), np.nan)
+        rates = {sc: abrupt_rates(arr[sc], grid, [pr for pr, _ in parts], ref, thr) for sc in SCENARIOS}
+        ab = summarize_abrupt(rates, actual, np.asarray(actions), kind)
+        ab_tables.append(ab)
         sections.append({"kind": kind, "n": len(pos), "n_ext": int(sum(a == 0 for a in actions)),
-                         "table": tab, "traj": traj})
+                         "table": tab, "traj": traj, "abrupt": ab})
         with pd.option_context("display.width", 200):
             print(tab.to_string(index=False))
+            print(f"\n급변 경로 비율({KINDS[kind]['label']}, 변수 {'·'.join(ref.vars)}):")
+            print(ab.to_string(index=False))
     out_dir = PROJECT_ROOT / "outputs" / "review"
     out_dir.mkdir(parents=True, exist_ok=True)
     pd.concat(tables).to_csv(out_dir / f"scenarios_{args.run}_{args.split}.csv", index=False)
+    pd.concat(ab_tables).to_csv(out_dir / f"scenarios_abrupt_{args.run}_{args.split}.csv", index=False)
     meta = {"split": args.split, "samples": args.samples, "seed": args.seed, "created": time.strftime("%Y-%m-%d %H:%M")}
     page = out_dir / f"scenarios_{args.run}_{args.split}.html"
     page.write_text(render(args.run, sections, meta), encoding="utf-8")
