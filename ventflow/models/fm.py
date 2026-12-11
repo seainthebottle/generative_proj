@@ -279,7 +279,7 @@ def cfm_loss(field: nn.Module, x_1: torch.Tensor, h: torch.Tensor, mask: torch.T
 @torch.no_grad()
 def integrate(field: nn.Module, x_0: torch.Tensor, h: torch.Tensor, mask: torch.Tensor, steps: int = 16,
               h_null: torch.Tensor | None = None, w: float = 1.0,
-              h_tnull: torch.Tensor | None = None, w_t: float = 1.0) -> torch.Tensor:
+              h_tnull: torch.Tensor | None = None, w_t: float = 1.0, guidance=None) -> torch.Tensor:
     """ [상목] Flow ODE d/dτ ψ_τ = u^θ_τ(ψ_τ | h)(식 3.19)를 ψ_0 = X_0(= x_0)에서 τ = 0 → 1로 적분해 X_1을 산출한다.
     여기서는 [REF 3] 교재 12p.에 짧게 소개된 the second-order midpoint method(§3.4.2, Code 1의 step·Code 2)로 적분한다.
     X_{τ+Δ} = X_τ + Δ·u^θ_{τ+Δ/2}(X_τ + (Δ/2)·u^θ_τ(X_τ)), Δ = step_size = 1/steps.
@@ -297,6 +297,8 @@ def integrate(field: nn.Module, x_0: torch.Tensor, h: torch.Tensor, mask: torch.
             u_c = u
         if h_tnull is not None and w_t != 1.0:
             u = u + (w_t - 1.0) * (u_c - field(x_t, tau_n, h_tnull, mask))  # 처치가 만드는 차이만 키운다
+        if guidance is not None:
+            u = u + guidance(x_t, tau_n)
         return u
 
     x_t = torch.where(mask, x_0, torch.zeros_like(x_0))  # τ = 0에서 X_τ = X_0
@@ -404,12 +406,13 @@ class FMGenerator(ContinuousGenerator):
     def decode(self, z: torch.Tensor, h: torch.Tensor, fmask: torch.Tensor, *, time: torch.Tensor | None = None,
                var: torch.Tensor | None = None, anchor: torch.Tensor | None = None,
                h_null: torch.Tensor | None = None, w: float = 1.0,
-               h_tnull: torch.Tensor | None = None, w_t: float = 1.0) -> torch.Tensor:
+               h_tnull: torch.Tensor | None = None, w_t: float = 1.0, guidance=None) -> torch.Tensor:
         """독립 표준 정규 ε(인자 z) [N, Q] → 원천 X_0 ~ p → flow ODE 적분(X_1 - μ 공간, 식 3.19) → μ를 더한
         X_1 [N, Q]."""
         x_0 = self.base_noise(z, time, var, fmask)  # X_0 ~ p
-        x_1 = integrate(self.field, x_0, h, fmask, self.steps, h_null, w, h_tnull, w_t)  # X_1 - μ 공간의 표본
         mu = self.prior_mean(anchor, var)
+        correction = None if guidance is None else guidance(self, time, var, fmask, mu)
+        x_1 = integrate(self.field, x_0, h, fmask, self.steps, h_null, w, h_tnull, w_t, correction)
         return x_1 if mu is None else x_1 + torch.where(fmask, mu, torch.zeros_like(mu))
 
     def residuals(self, y: torch.Tensor, h: torch.Tensor, fmask: torch.Tensor, *, var: torch.Tensor,

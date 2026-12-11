@@ -444,6 +444,10 @@ def main(argv=None) -> int:
                     help="빠른 비교: 유지 사례를 무작위 N개만(발관 사례는 모두). 파일 이름 _mm<N>")
     ap.add_argument("--constrained", action="store_true",
                     help="--run의 p(Y|H) 모델(이산 상태 사슬)을 첫 시각 상태 제약으로 전략별 조건화해 채점(파일 이름 _constrained)")
+    ap.add_argument("--physiology-comparison", action="store_true",
+                    help="FM의 첫 상태를 전략에 맞게 제한하고 공통 생리 격자로 채점")
+    ap.add_argument("--physiology-classifier", help="생성 중 분류기 실행 이름. --physiology-comparison 필요")
+    ap.add_argument("--physiology-strength", type=float, default=1.0, help="생성 중 분류기 기울기 배율")
     ap.add_argument("--proposals", type=int, default=200, help="guidance 제안 표본 수(M)")
     ap.add_argument("--w", type=float, default=1.0, help="guidance 강도. 1이 Bayes 규칙(평가 기본값)")
     ap.add_argument("--no-filter", action="store_true", help="전략 조건 모델의 정합성 필터를 끈다(버린 비율은 그대로 기록)")
@@ -477,6 +481,13 @@ def main(argv=None) -> int:
     ap.add_argument("--m2", default=str(PROJECT_ROOT / "data" / "m2"))
     args = ap.parse_args(argv)
 
+    if args.physiology_classifier and not args.physiology_comparison:
+        ap.error("--physiology-classifier requires --physiology-comparison")
+    if args.physiology_comparison and (args.classifier or args.constrained or args.cfg_w != 1 or args.treat_w != 1):
+        ap.error("--physiology-comparison requires a standalone FM comparison")
+    if not np.isfinite(args.physiology_strength) or args.physiology_strength < 0:
+        ap.error("--physiology-strength must be finite and nonnegative")
+
     seed_everything(args.seed)
     device = select_device(args.device)
     sampler = None
@@ -502,6 +513,24 @@ def main(argv=None) -> int:
             sampler = ConstrainedSampler(model, fs, device, n_out=args.samples, batch_size=args.batch_size,
                                          max_history=args.max_history)
             print(f"상태 제약 조건화: 기반 {args.run}(p(Y|H)), 첫 시각 상태를 관찰된 전략으로 제한")
+        if args.physiology_comparison:
+            from ventflow.guidance.physiology import PhysiologyClassifier, flow_signature
+            from ventflow.guidance.sampler import ConstrainedSampler
+
+            if not (model.is_fm and model.cfg.discrete_states):
+                ap.error("--physiology-comparison requires FM with discrete states")
+            physiology_classifier = None
+            if args.physiology_classifier:
+                path = PROJECT_ROOT / "outputs" / args.physiology_classifier / "physiology.pt"
+                checkpoint = torch.load(path, map_location=device, weights_only=True)
+                if checkpoint["signature"] != flow_signature(model, fs):
+                    ap.error("Classifier and FM checkpoints use different feature spaces or FM noise settings")
+                physiology_classifier = PhysiologyClassifier().to(device).eval()
+                physiology_classifier.load_state_dict(checkpoint["state_dict"])
+            sampler = ConstrainedSampler(
+                model, fs, device, n_out=args.samples, batch_size=args.batch_size,
+                max_history=args.max_history, physiology_comparison=True,
+                classifier=physiology_classifier, strength=args.physiology_strength)
     model.eval()
     if getattr(model, "is_fm", False):
         model.cfg_w = args.cfg_w
@@ -645,6 +674,9 @@ def main(argv=None) -> int:
     bar.close()
     suffix = f"_w{args.w:g}" if sampler is not None and args.w != 1.0 and not args.constrained else ""
     suffix += "_constrained" if args.constrained else ""
+    if args.physiology_comparison:
+        suffix += (f"_physiology_{args.physiology_classifier}_w{args.physiology_strength:g}"
+                   if args.physiology_classifier else "_physiology_off")
     suffix += f"_cfgw{args.cfg_w:g}" if args.cfg_w != 1.0 else ""
     suffix += f"_tw{args.treat_w:g}" if args.treat_w != 1.0 else ""
     if args.fm_steps and args.fm_steps != int(getattr(model.cfg, "fm_steps", 16)):  # 학습 설정과 다른 적분 단계 수

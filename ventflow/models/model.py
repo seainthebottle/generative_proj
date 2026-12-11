@@ -297,6 +297,7 @@ class ForecastModel(nn.Module):
         n_samples: int,
         generator: torch.Generator | None = None,
         first_allowed: torch.Tensor | None = None,
+        physiology_guidance=None,
     ) -> torch.Tensor:
         """ 미래값을 샘플링한다.
         리턴: [n_samples, B, Q] 정규화 값. 입력 질의 순서를 따르며 padding 질의는 NaN.
@@ -310,6 +311,8 @@ class ForecastModel(nn.Module):
         # 첫 상태를 제한하려면 시간별 범주 확률을 계산하는 이산 상태 사슬이 필요하다.
         if first_allowed is not None and not self.cfg.discrete_states:
             raise ValueError("첫 상태 제약에는 이산 상태 사슬(discrete_states)이 필요합니다.")
+        if physiology_guidance is not None and not (self.is_fm and self.cfg.discrete_states):
+            raise ValueError("생성 중 생리 guidance에는 FM과 이산 상태 사슬이 필요합니다.")
         c = self.condition(batch)
         B, Q, d = c["h"].shape
         h = c["h"].unsqueeze(0).expand(n_samples, B, Q, d).reshape(n_samples * B, Q, d)
@@ -324,7 +327,7 @@ class ForecastModel(nn.Module):
         # 급변 점수는 예측 분포에서 뽑거나(batch.abrupt) 실제 점수를 쓴다. 실제 점수를 쓰면 생성이 그만큼 급격해지는지 보는 점검용이다(실제 미래 정보를 쓰므로 예측 성능 평가에는 쓰지 않는다).
         if self.cfg.discrete_states:
             y_sorted = self._sample_with_states(batch, c, z, h, mask, n_samples, generator,
-                                                first_allowed, h_null).reshape(n_samples, B, Q)
+                                                first_allowed, h_null, physiology_guidance).reshape(n_samples, B, Q)
         else:
             y_sorted = self.flow.decode(z, h, mask, time=self._expand(c["time"], n_samples),
                                         var=self._expand(c["var"], n_samples),
@@ -420,7 +423,7 @@ class ForecastModel(nn.Module):
         mem, valid = self._state_memory(batch, c)
         return self.states.first_probs(mem, valid)
 
-    def _sample_with_states(self, batch, c, z, h, mask, n, generator, first_allowed=None, h_null=None) -> torch.Tensor:
+    def _sample_with_states(self, batch, c, z, h, mask, n, generator, first_allowed=None, h_null=None, physiology_guidance=None) -> torch.Tensor:
         """한 환자의 상태·처치 경로와 연속 임상 변수가 서로 맞물린 미래 표본을 만든다.
 
         상태 경로를 먼저 뽑고, 처치 모델이 있으면 그 상태 경로를 보고 처치 경로를 뽑는다.
@@ -464,6 +467,8 @@ class ForecastModel(nn.Module):
             if h_null is not None:
                 h_null = self._film(h_null, time, torch.full_like(tpath, -1), torch.full_like(t0n, -1))
         kw = {"h_tnull": h_tnull, "w_t": self.treat_w} if h_tnull is not None else {}
+        if physiology_guidance is not None:
+            kw["guidance"] = physiology_guidance
         y = self.flow.decode(z, hc, fmask, time=time, var=var, anchor=self._expand(batch.anchor, n),
                              h_null=h_null, w=self.cfg_w, **kw)
         # NF의 CFG는 이후 재표집에 쓸 log density ratio를 저장한다. FM은 decode에서 두 velocity를 결합한다.

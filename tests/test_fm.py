@@ -443,3 +443,31 @@ def test_fm_legacy_checkpoint_keys_load():
     m2.load_state_dict(old)
     for k, v in m2.state_dict().items():
         assert torch.equal(v, sd[k] + 1.0), k
+
+
+@pytest.mark.parametrize("conditioned", [False, True])
+def test_physiology_guidance_changes_only_continuous_samples(conditioned):
+    from ventflow.features.dataset import FeatureSpace
+    from ventflow.guidance.physiology import PhysiologyClassifier
+    from ventflow.guidance.sampler import ConstrainedSampler
+
+    torch.manual_seed(3)
+    cfg = replace(_cfg(fm_arch="mix"), n_strategies=2 if conditioned else 0, fm_steps=2,
+                  n_out_vars=6, fm_noise="gp", fm_noise_rho=(0.2,) * 6, fm_noise_ell=(2.0,) * 6)
+    model = ForecastModel(cfg).eval()
+    fs = FeatureSpace(hist_vars=[], out_vars=["hr", "spo2", "support_state", "death", "map", "rr"])
+    examples = [replace(ex, anchor=np.pad(ex.anchor, ((0, 2), (0, 0)))) for ex in _examples(2)]
+    args = (model, fs, torch.device("cpu"))
+    options = dict(n_out=3, physiology_comparison=True)
+    strategies = [ex.strategy for ex in examples]
+    plain, _ = ConstrainedSampler(*args, **options).sample(examples, strategies, seed=11)
+    path = model.last_path.clone()
+    guided, diagnostics = ConstrainedSampler(
+        *args, **options, classifier=PhysiologyClassifier().eval()).sample(examples, strategies, seed=11)
+    assert torch.equal(model.last_path, path)
+    for ex, y, yg, diag in zip(examples, plain, guided, diagnostics):
+        state = np.isin(ex.query_var, [2, 3])
+        np.testing.assert_array_equal(y[:, state], yg[:, state])
+        assert np.isfinite(yg).all()
+        assert not np.allclose(y[:, ~state], yg[:, ~state])
+        assert diag["generation_seconds_per_case"] > 0

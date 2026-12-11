@@ -55,6 +55,34 @@ python -m ventflow.evaluate --classifier exp2_guided --split val --grid --sample
 
 `heldout_state_brier_val_grid.csv`의 실제 발관(`extubation`) 행에서 0–1h, 0–6h, 12–24h Brier skill을 비교한다. 기준선은 검증 분할의 시간별 발관 후 관측 상태 비율이다. 현재 로컬 코호트에서 평가에 선정된 발관 사례는 311건이다. Guidance의 폐기율·ESS와 실제 채점 사례 수를 함께 기록한다.
 
+### 실험 2 추가 비교 · 생성 중 생리 변수 classifier guidance
+
+기존 FM 학습은 그대로 완료한다. `exp2_fm_base`와 `re_v21` 체크포인트가 준비되면 아래 명령으로
+생성 중간 시점의 분류기 하나를 학습하고, 각 FM에서 guidance를 끈 경우와 켠 경우를 검증 분할에서 평가한다.
+
+```powershell
+python -m ventflow.guidance.physiology --base exp2_fm_base --run exp2_physiology
+foreach ($model in @("exp2_fm_base", "re_v21")) {
+    python -m ventflow.evaluate --run $model --split val --grid --samples 100 --batch-size 8 --max-history 1536 --physiology-comparison
+    python -m ventflow.evaluate --run $model --split val --grid --samples 100 --batch-size 8 --max-history 1536 --physiology-comparison --physiology-classifier exp2_physiology
+}
+```
+
+기존 전체 실행 스크립트에서는 `--physiology-guidance`를 추가하면 이 비교까지 실행한다.
+네 조건에서 같은 검증 사례와 시작 상태 허용 규칙을 사용한다. 관찰된 발관 사례는 첫 시간에
+침습 환기 이외의 생존 상태 또는 사망을 허용한다. 유지 사례는 침습 환기 또는 사망을 허용한다.
+각 모델의 두 실행은 같은 seed로 상태와 처치 경로를 뽑는다. `exp2_fm_base`에도 첫 상태 제약은
+적용하며, 별도의 전략 입력은 `re_v21`에만 들어간다.
+
+분류기는 HR·MAP·RR·SpO₂ 격자, FM 시각, 마지막 관측값으로 만든 FM 시작 중심을 사용한다.
+관측 격자에 해당 FM의 잡음을 섞어 학습한다. 생성 중에는 로그확률의 입력 기울기가 생리 변수
+속도장을 보정한다. 발관 여부와 첫 호흡지원 상태는 분류기 입력에 포함하지 않는다.
+생성 중 분류기는 발관군에서 관찰된 생리 패턴을 강화하는 비교군이다.
+
+`heldout_forecast_val_physiology_*_grid.csv`의 `extubation` 행에서 변수별 CRPS를 비교한다.
+`guidance_diagnostics_val_physiology_*_grid.csv`의 `generation_seconds_per_case`는
+묶음 생성 시간을 사례 수로 나눈 값이다. `--physiology-strength` 기본값은 1이다.
+
 ## 실험 1 · NF와 FM의 24시간 예측 비교 (설정 확정 후 test)
 
 ```bash

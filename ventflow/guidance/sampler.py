@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from time import perf_counter
 
 import numpy as np
 import torch
@@ -22,7 +23,7 @@ from ventflow.models import ForecastModel, collate_examples
 from ventflow.models.batch import CaseExample
 
 from .classifier import StrategyClassifier
-from .grid import GRID_HOURS, ensure_queries, grid_pairs
+from .grid import CLASSIFIER_VARS, GRID_HOURS, ensure_queries, grid_pairs
 
 
 @dataclass
@@ -139,13 +140,16 @@ class ConstrainedSampler:
     """
 
     def __init__(self, base: ForecastModel, fs, device: torch.device, n_out: int = 100, batch_size: int = 4,
-                 max_history: int | None = 1024, positivity=(0.05, 0.95)):
-        if base.cfg.n_strategies:
+                 max_history: int | None = 1024, positivity=(0.05, 0.95), *,
+                 physiology_comparison: bool = False, classifier=None, strength: float = 1.0):
+        if base.cfg.n_strategies and not physiology_comparison:
             raise ValueError("상태 제약 조건화의 기반 모델은 전략 조건이 없는 p(Y|H) 모델이어야 한다.")
         if not base.cfg.discrete_states:
             raise ValueError("상태 제약 조건화에는 이산 상태 사슬 모델(--discrete-states)이 필요하다.")
         self.base, self.fs, self.device = base.eval(), fs, device
         self.n_out, self.batch_size, self.max_history, self.positivity = n_out, batch_size, max_history, positivity
+        self.grid = grid_pairs([fs.out_codes[v] for v in CLASSIFIER_VARS]) if physiology_comparison else None
+        self.classifier, self.strength = classifier, strength
 
     @torch.no_grad()
     def sample(self, examples: list[CaseExample], strategies, seed: int) -> tuple[list[np.ndarray], list[dict]]:
@@ -153,17 +157,32 @@ class ConstrainedSampler:
         outs, diags = [], []
         for s in range(0, len(examples), self.batch_size):
             chunk = examples[s : s + self.batch_size]
-            batch = collate_examples(chunk, max_queries=None, max_history=self.max_history, pad_multiple=64).to(self.device)
+            expanded = chunk
+            if self.grid is not None:
+                expanded, indices = zip(*(ensure_queries(ex, self.grid) for ex in chunk))
+            batch = collate_examples(expanded, max_queries=None, max_history=self.max_history, pad_multiple=64).to(self.device)
             a = [int(x) for x in strategies[s : s + len(chunk)]]
             allowed = torch.zeros(len(chunk), 6, dtype=torch.bool, device=self.device)
             for b, ab in enumerate(a):
                 allowed[b, list(FIRST_ALLOWED[ab])] = True
             p1 = self.base.first_state_probs(batch).cpu().numpy()  # [B, 6]
-            smp = self.base.sample(batch, self.n_out, generator=gen, first_allowed=allowed).cpu().numpy()  # [n, B, Q]
+            guidance = None
+            if self.classifier is not None and self.strength:
+                from .physiology import make_guidance
+
+                original_indices = torch.as_tensor(np.stack(indices), device=self.device)
+                sorted_indices = self.base._sort_order(batch).argsort(dim=1).gather(1, original_indices)
+                guidance = make_guidance(self.classifier, sorted_indices,
+                                         torch.tensor(a, device=self.device), self.strength)
+            start = perf_counter()
+            smp = self.base.sample(batch, self.n_out, generator=gen, first_allowed=allowed,
+                                   physiology_guidance=guidance).cpu().numpy()
+            generation_seconds = (perf_counter() - start) / len(chunk)
             for b, ex in enumerate(chunk):
                 p_ext = float(p1[b, list(FIRST_ALLOWED[0])].sum() - p1[b, 5])  # 사망 제외 발관 쪽 확률
                 outs.append(smp[:, b, : len(ex.query_time)])
                 diags.append({"strategy": a[b], "p_extubation_given_H": p_ext,
+                              **({"generation_seconds_per_case": generation_seconds} if self.grid is not None else {}),
                               "p_strategy_given_H": float(p1[b, list(FIRST_ALLOWED[a[b]])].sum()),
                               "discard_frac": 0.0, "ess": float(self.n_out), "ess_frac": 1.0, "low_ess": False,
                               "positivity_flag": not (self.positivity[0] <= p_ext <= self.positivity[1]),

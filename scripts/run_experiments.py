@@ -49,6 +49,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--device", choices=("auto", "cuda", "mps", "cpu"), default="auto")
     parser.add_argument("--through", choices=("prepare", "train", "validation", "test"), default="validation",
                         help="Last stage to run. Pass test after reviewing validation.")
+    parser.add_argument("--physiology-guidance", action="store_true",
+                        help="Also evaluate the four in-process physiology guidance comparisons on validation.")
     parser.add_argument("--dry-run", action="store_true", help="Print commands without writing files.")
     args = parser.parse_args(argv)
     device = ("--device", args.device)
@@ -126,6 +128,15 @@ def main(argv: list[str] | None = None) -> int:
         run("-m", "ventflow.evaluate", "--run", "re_v21", "--split", "val", *EVAL, *device)
         run("-m", "ventflow.evaluate", "--classifier", "exp2_guided", "--split", "val",
             "--proposals", "200", "--w", "1", *EVAL, *device)
+    if args.physiology_guidance:
+        classifier = "exp2_physiology"
+        if not (OUTPUTS / classifier / "physiology.pt").is_file():
+            run("-m", "ventflow.guidance.physiology", "--base", "exp2_fm_base", "--run", classifier, *device)
+        for base in ("exp2_fm_base", "re_v21"):
+            common = ("-m", "ventflow.evaluate", "--run", base, "--split", "val",
+                      "--physiology-comparison", *EVAL, *device)
+            run(*common)
+            run(*common, "--physiology-classifier", classifier)
     if args.through == "test":
         run("-m", "ventflow.evaluate", "--run", "exp1_nf", "--split", "test", *EVAL, *device)
         run("-m", "ventflow.evaluate", "--run", "re_v21", "--split", "test", *EVAL, *device)
