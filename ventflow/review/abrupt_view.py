@@ -11,9 +11,8 @@
 - 화면: 왼쪽 환자 목록, 오른쪽 선택한 환자의 시간축(입실 후 시간)을 두 겹으로: 위는 입실 전체를 한 폭에(개요),
   아래는 보이는 폭 48시간에 가로 스크롤(상세). 개요의 사각형이 상세가 보는 구간이고, 개요를 누르면 그리로 이동
   ① 급변 점수 A 히트맵 막대(진할수록 큼)와 문턱을 넘은 시각 표시
-  ② 변수별 기여(|z|가 큰 쪽) 히트맵
-  ③ 호흡 지원 상태(실내 공기·저유량 산소·HFNC·NIV·침습 환기, data/support.py)
-  ④ 급변 변수(HR·MAP·SpO₂·RR·체온) 실제 측정. 발관 사례의 t₀를 세로선으로.
+  ② 호흡 지원 상태(실내 공기·저유량 산소·HFNC·NIV·침습 환기, data/support.py)
+  ③ 급변 변수(HR·MAP·SpO₂·RR·체온) 실제 측정. 발관 사례의 t₀를 세로선으로.
   마우스를 올리면 그 시각의 A, 지원 상태, 바이탈을 보여 준다.
 - 예측 범위(--serve): 모델을 올린 로컬 서버(127.0.0.1)를 띄운다. 시간축을 누르면 가장 가까운 예측 가능 시점
   (침습 환기 중 코호트 t₀)에서 그 시점까지의 이력으로 발관·유지 두 조건의 24시간을 생성해(--run 모델, 표본
@@ -135,13 +134,9 @@ def stay_record(k: int, stay_id: int, ctx, stays: pd.DataFrame, vent, text, ref,
                       "t": [round(float(a), 3) for a in tt], "x": [round(float(a), 2) for a in xx]}
     # 매시간 급변 점수(앞뒤 구간이 입실 안에 들어가는 시각만)
     grid = np.arange(0.0, np.floor(los) + 1.0)
-    A, Z = hourly_abrupt(obs, grid, ref)
+    A, _ = hourly_abrupt(obs, grid, ref)
     ok = (grid >= ref.hours) & (grid <= los - ref.hours)
     A = np.where(ok, A, np.nan)
-    Z = np.where(ok[:, None], Z, np.nan)
-    V = len(ref.vars)
-    with np.errstate(invalid="ignore"):
-        zvar = np.fmax(np.abs(Z[:, :V]), np.abs(Z[:, V:]))  # 변수별 기여: 평균 변화·변동 변화 중 큰 |z|
     st = support_hourly(stay_id, intime + pd.to_timedelta(grid, unit="h"), vent, text)
     ext = cs.loc[cs.action == 0, "t0"]
     ch = ((cs.t0 - intime) / pd.Timedelta(hours=1)).to_numpy(float)
@@ -153,7 +148,6 @@ def stay_record(k: int, stay_id: int, ctx, stays: pd.DataFrame, vent, text, ref,
     return {"id": f"P{k + 1}", "los_h": round(los, 1), "died": bool(len(death) and death.iloc[0] <= outtime),
             "ext_t0": [round(float((pd.Timestamp(x) - intime) / pd.Timedelta(hours=1)), 2) for x in ext],
             "n_cases": int(len(cs)), "grid": grid.astype(int).tolist(), "A": r(A),
-            "zvar": {LABEL.get(v, (v, ""))[0]: r(zvar[:, j], 1) for j, v in enumerate(ref.vars)},
             "support": [int(x) for x in st], "vitals": vit,
             "max_A": None if not np.isfinite(A).any() else round(float(np.nanmax(A)), 2),
             "hours_over": int(np.nansum(A > thr))}, index
@@ -174,7 +168,7 @@ class Forecasting:
     10·50·90% 분위수를 낸다(사망 뒤 값 제외). 누를 때마다 새 난수로 다시 생성한다(한 번의 생성 안에서 두 조건은
     같은 난수). 생성한 급변 값은 내지 않는다."""
 
-    def __init__(self, f, ctx, asm, vars_, index: list[dict], n: int, seed: int):
+    def __init__(self, f, ctx, asm, vars_, index: list[dict], n: int, seed: int, variants=None):
         from .forecaster import QueryGrid
 
         self.f, self.asm, self.index, self.n, self.seed = f, asm, index, n, seed
@@ -183,10 +177,10 @@ class Forecasting:
         self.vi = {v: j for j, v in enumerate(self.grid.variables)}
         self.vars = [v for v in vars_ if v in self.vi]
         self.calls = 0
+        self.variants = variants or {}
 
-    def __call__(self, pi: int, h: float, fix: str | None = None) -> dict:
-        """fix: 실제 처치로 고정할 채널(all, oxygen, ventilator, fluid, drug 또는 채널 이름, 쉼표로). 실제 처치는
-        실제 결정 아래에서만 의미가 있어 고정하면 실제 결정 조건 하나만 생성한다."""
+    def __call__(self, pi: int, h: float, fix: str | None = None, variant: str | None = None) -> dict:
+        """수액·약물은 두 시나리오, 호흡 처치는 관찰된 유지 시나리오에서 고정한다."""
         import warnings
 
         from .export import postprocess_grid
@@ -199,26 +193,34 @@ class Forecasting:
         t = time.time()
         self.calls += 1
         pos = int(ix["pos"][k])
-        seed = self.seed + pos + 100003 * self.calls
+        from .forecaster import PhysiologyForecaster
+
+        f = self.variants[variant] if variant else self.f
+        comparison = isinstance(f, PhysiologyForecaster)
+        seed = self.seed + pos if comparison else self.seed + pos + 100003 * self.calls
         ex = self.asm.example(pos, rng=None)
         q = {}
         obs_a = int(ix["action"][k])
         fixed = ()
+        shared = ()
         if fix:
             from ventflow.data.therapy import channel_indices
 
-            if not self.f.fs.therapy:
+            if not f.fs.therapy:
                 return {"error": "이 모델은 처치 채널 사슬이 없어 실제 처치로 고정할 수 없습니다(train --therapy-chain)."}
             fixed = channel_indices(fix)
+            fluid_and_medication = set(channel_indices("fluid,drug"))
+            shared = tuple(channel for channel in fixed if channel in fluid_and_medication)
         conds = ((0, EXTUBATION), (1, MAINTAIN))
-        if fixed:
-            conds = tuple(c for c in conds if c[0] == obs_a)
-        model = self.f.model
+        fixed_by_scenario = {}
+        model = f.model
         for a, cond in conds:
-            model.fix_actual = fixed
+            channels = fixed if a == obs_a == 1 else shared
+            fixed_by_scenario[str(a)] = [CHANNEL_LABEL.get(n, n) for n in _names(channels)] if channels else []
+            model.fix_actual = channels
             try:
                 with torch.no_grad():
-                    x = self.f.sample_examples([ex], self.grid, cond, self.n, seed)[0]  # 두 조건 같은 난수
+                    x = f.sample_examples([ex], self.grid, cond, self.n, seed)[0]  # 두 조건 같은 난수
             finally:
                 model.fix_actual = ()
             pp = postprocess_grid(x, self.grid.times, self.grid.variables)
@@ -228,16 +230,19 @@ class Forecasting:
                                                         for row in np.nanquantile(pp[:, :, self.vi[v]], [0.1, 0.5, 0.9], axis=0)]
                              for v in self.vars}
         out = {"t0": round(float(ix["h"][k]), 2), "observed": obs_a, "early": bool(ix["early"][k]),
-               "fixed": [CHANNEL_LABEL.get(n, n) for n in _names(fixed)], "n": self.n, "q": q, "run": self.calls,
-               "times": [float(t) for t in self.grid.times]}
+               "fixed": fixed_by_scenario, "fix_requested": bool(fix), "n": self.n, "q": q, "run": self.calls,
+               "times": [float(t) for t in self.grid.times],
+               "variant": variant}
         print(f"예측 범위: P{pi + 1} 입실 후 {ix['h'][k]:.1f}h, 발관·유지 표본 {self.n}개씩, {time.time() - t:.1f}s", flush=True)
         return out
 
 
-def serve(page: str, fc: Forecasting, port: int) -> None:
+def serve(page: str, fc: Forecasting | None, port: int) -> None:
     """127.0.0.1에서만 받는다. GET / → 화면, GET /forecast?p=&h= → JSON."""
     from http.server import BaseHTTPRequestHandler, HTTPServer
     from urllib.parse import parse_qs, urlparse
+
+    from .experiment_results import PAGE_PATH, read_results
 
     body = page.encode("utf-8")
 
@@ -253,10 +258,16 @@ def serve(page: str, fc: Forecasting, port: int) -> None:
             u = urlparse(self.path)
             if u.path == "/":
                 return self._send(200, body, "text/html; charset=utf-8")
-            if u.path == "/forecast":
+            if u.path == "/experiment-results":
+                return self._send(200, PAGE_PATH.read_bytes(), "text/html; charset=utf-8")
+            if u.path == "/api/experiment-results":
+                result = json.dumps(read_results(PROJECT_ROOT / "outputs"), allow_nan=False)
+                return self._send(200, result.encode("utf-8"), "application/json")
+            if u.path == "/forecast" and fc is not None:
                 q = parse_qs(u.query)
                 try:
-                    res = fc(int(q["p"][0]), float(q["h"][0]), q.get("fix", [None])[0] or None)
+                    res = fc(int(q["p"][0]), float(q["h"][0]), q.get("fix", [None])[0] or None,
+                             q.get("variant", [None])[0] or None)
                 except (KeyError, ValueError, IndexError) as e:
                     res = {"error": f"잘못된 요청: {e}"}
                 except Exception as e:  # noqa: BLE001 — 생성 실패도 화면에 알린다
@@ -285,8 +296,9 @@ def main(argv=None) -> int:
     ap.add_argument("--split", default="val", choices=["train", "val", "test"])
     ap.add_argument("--n", type=int, default=30, help="환자 수(환자당 입실 하나)")
     ap.add_argument("--seed", type=int, default=7)
-    ap.add_argument("--run", default="re_v20", help="예측 범위를 만들 생성 모델(--serve 없으면 출력 변수 부호만 빌림)")
+    ap.add_argument("--run", default="re_v21", help="예측 범위를 만들 생성 모델(--serve 없으면 출력 변수 부호만 빌림)")
     ap.add_argument("--serve", action="store_true", help="로컬 서버를 띄워 누른 시점의 24시간 예측 범위를 생성")
+    ap.add_argument("--results-only", action="store_true", help="모델을 올리지 않고 실험 2 결과 뷰어만 연다")
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--samples", type=int, default=100, help="--serve: 조건마다 생성 표본 수")
     ap.add_argument("--device", default="auto", choices=["auto", "cuda", "mps", "cpu"])
@@ -298,6 +310,11 @@ def main(argv=None) -> int:
     ap.add_argument("--min-icu-hours", type=float, default=24.0,
                     help="--serve: 예측 시점을 ICU 입실 후 이 시간부터(뷰어 전용, 코호트는 48시간). 48이면 코호트 그대로")
     args = ap.parse_args(argv)
+    if args.results_only:
+        from .experiment_results import PAGE_PATH
+
+        serve(PAGE_PATH.read_text(encoding="utf-8"), None, args.port)
+        return 0
 
     from tqdm import tqdm
 
@@ -314,14 +331,38 @@ def main(argv=None) -> int:
         min_icu = args.min_icu_hours
         print(f"뷰어 전용 이른 예측 시점: 입실 후 {min_icu:g}–{CohortConfig().min_icu_hours:g}시간 사례 {n_early}개 추가")
     f = None
+    variants = {}
     if args.serve:
         from ventflow.config import seed_everything, select_device
 
         from .forecaster import load_forecaster
 
         seed_everything(args.seed)
-        f = load_forecaster(PROJECT_ROOT / "outputs" / args.run, select_device(args.device))
+        device = select_device(args.device)
+        outputs = PROJECT_ROOT / "outputs"
+        f = load_forecaster(outputs / args.run, device)
         f.model.treat_w = args.treat_w
+        if args.run in {"re_v21", "exp2_fm_base"} and args.treat_w == 1.0:
+            from ventflow.guidance.physiology import PhysiologyClassifier, flow_signature
+
+            from .forecaster import PhysiologyForecaster
+
+            artifact = outputs / "exp2_physiology" / "physiology.pt"
+            checkpoint = torch.load(artifact, map_location=device, weights_only=True) if artifact.is_file() else None
+            classifier = None
+            if checkpoint is not None:
+                classifier = PhysiologyClassifier().to(device).eval()
+                classifier.load_state_dict(checkpoint["state_dict"])
+            for run in (args.run, "exp2_fm_base" if args.run == "re_v21" else "re_v21"):
+                if not (outputs / run / "model.pt").is_file():
+                    continue
+                base = f if run == args.run else load_forecaster(outputs / run, device)
+                if not (base.model.is_fm and base.model.cfg.discrete_states and base.fs.to_dict() == f.fs.to_dict()):
+                    continue
+                variants[f"{run}:off"] = PhysiologyForecaster(base)
+                if checkpoint is not None and checkpoint["signature"] == flow_signature(base.model, base.fs):
+                    variants[f"{run}:on"] = PhysiologyForecaster(base, classifier)
+            f = variants.get(f"{args.run}:off", f)
     asm = ctx.assembler(f.fs if f is not None else load_feature_space(args.run))
     ref, thr = abrupt_setup(ctx, asm, args.seed)
     # 호흡 지원 상태: 발관에서 자르지 않은 원래 환기 구간과 기기 기록
@@ -341,7 +382,8 @@ def main(argv=None) -> int:
         rec["early_h"] = [round(float(h), 2) for h, e in zip(ix["h"], ix["early"]) if e]
     meta = {"split": args.split, "n": len(recs), "seed": args.seed, "thr": round(thr, 3), "hours": int(ref.hours),
             "vars": [LABEL.get(v, (v, ""))[0] for v in ref.vars], "states": STATES,
-            "forecast": None if f is None else {"run": args.run, "samples": args.samples, "therapy": bool(f.fs.therapy)},
+            "forecast": None if f is None else {"run": args.run, "samples": args.samples, "therapy": bool(f.fs.therapy),
+                    "variants": list(variants)},
             "cohort": {"min_icu_h": min_icu, "base_icu_h": CohortConfig().min_icu_hours,
                        "min_vent_h": CohortConfig().min_vent_hours}}
     out = Path(args.out) if args.out else PROJECT_ROOT / "outputs" / "review" / f"abrupt_view_{args.split}.html"
@@ -349,7 +391,7 @@ def main(argv=None) -> int:
     data = json.dumps({"meta": meta, "patients": recs}, ensure_ascii=False).replace("</", "<\\/")
     page = PAGE.replace('"__DATA__"', data)
     if f is not None:
-        serve(page, Forecasting(f, ctx, asm, ref.vars, index, args.samples, args.seed), args.port)
+        serve(page, Forecasting(f, ctx, asm, ref.vars, index, args.samples, args.seed, variants), args.port)
         return 0
     out.write_text(page, encoding="utf-8")
     print(f"저장: {out} (환자 단위 자료, 로컬에서만 열 것)")
@@ -391,10 +433,11 @@ border-radius:6px;padding:6px 9px;font-size:12px;display:none;z-index:10;box-sha
 .tl .sc{flex:1;overflow-x:auto;overflow-y:hidden;min-width:0}
 .tl .sc svg{display:block}
 </style></head><body><div class="viz-root"><div class="wrap">
-<div><h1>급변 점수</h1><p id="sub"></p><div class="list" id="list"></div></div>
+<div><h1>급변 점수</h1><p id="sub"></p><p id="experiment-link" hidden><a href="/experiment-results" style="color:var(--text-primary)">Experiment Results</a></p><div class="list" id="list"></div></div>
 <div class="panel" id="panel"></div></div><div id="tip"></div></div>
 <script>
 const DATA = "__DATA__";
+if (location.protocol !== "file:") document.getElementById("experiment-link").hidden = false;
 const M = DATA.meta, NS = "http://www.w3.org/2000/svg", tip = document.getElementById("tip");
 // 순차 램프(파랑, 연→진): 급변 점수 A, 변수별 |z|. 호흡 지원 상태는 순서형(회색 → 주황 계열 4단계)
 // 어두운 화면에서는 작은 값이 배경 쪽(어두운 색)으로 물러나도록 램프를 뒤집는다
@@ -408,7 +451,6 @@ function ramp(v,max){if(v==null)return "var(--empty)";const i=Math.min(BLUE.leng
 function hhmm(h){const d=Math.floor(h/24),r=h-24*d;return (d?`${d}일 `:"")+`${r.toFixed(r%1?1:0)}시간`}
 
 const AMAX = M.thr*2;   // 색 척도: 0 ~ 문턱의 2배(넘으면 가장 진한 색)
-const ZMAX = 4;
 
 function list(){
   document.getElementById("sub").textContent=`${M.split} 분할 무작위 ${M.n}명(seed ${M.seed}). 문턱 A > ${fmt(M.thr,2)}`;
@@ -421,6 +463,7 @@ function list(){
     d.addEventListener("click",()=>show(i));L.appendChild(d)});
 }
 
+let selectedVariant = M.forecast?.variants?.[0] || "";
 function show(i){
   document.querySelectorAll(".item").forEach(e=>e.classList.remove("on"));document.getElementById("it"+i).classList.add("on");
   const p=DATA.patients[i], P=document.getElementById("panel");P.innerHTML="";
@@ -436,14 +479,27 @@ function show(i){
     const box=document.createElement("div");box.className="fcbox";P.insertBefore(box,dt.title);
     if(!p.cohort_h.length){box.innerHTML=`<b>24시간 예측 범위</b><span class="msg">이 입실에는 예측 가능 시점(침습 환기 중 코호트 t₀)이 없다</span>`}
     else{
-      box.innerHTML=`<b>24시간 예측 범위</b><button data-c="both">두 조건</button><button data-c="0">발관</button><button data-c="1">유지</button>
+      box.innerHTML=`<b>24시간 예측 범위</b><button data-c="both">Both</button><button data-c="0">Extubation</button><button data-c="1">Maintain</button>
+        ${M.forecast.variants.length?`<label>Forecast <select class="variant"></select></label>`:""}
         <span><svg width="26" height="10"><rect width="26" height="10" rx="2" fill="var(--ext)" opacity=".3"/><line x1="0" x2="26" y1="5" y2="5" stroke="var(--ext)" stroke-width="2"/></svg> 발관</span>
         <span><svg width="26" height="10"><rect width="26" height="10" rx="2" fill="var(--mnt)" opacity=".3"/><line x1="0" x2="26" y1="5" y2="5" stroke="var(--mnt)" stroke-width="2" stroke-dasharray="5 3"/></svg> 유지</span>
-        ${M.forecast.therapy?`<label style="font-size:12px">처치 <select class="fix"><option value="">모델이 생성</option><option value="all">실제로 고정: 전부</option><option value="oxygen">실제로 고정: FiO₂·PEEP</option><option value="ventilator">실제로 고정: 환기기 설정</option><option value="fluid">실제로 고정: 수액</option><option value="drug">실제로 고정: 약물</option></select></label>`:""}
+        ${M.forecast.therapy?`<label style="font-size:12px">Treatment <select class="fix"><option value="">Model-generated</option><option value="all">Fix all to observed</option><option value="oxygen">Fix FiO₂ and PEEP</option><option value="ventilator">Fix ventilator settings</option><option value="fluid">Fix fluids</option><option value="drug">Fix medications</option></select></label>`:""}
         <span class="msg">예측 시점(회색 띠)을 누르면 그 시점에서 24시간을 생성해 10–90% 범위와 중앙값을 보인다</span>`;
-      FC={p,i,dt,ov,box,res:null,c:"both",fix:""};
+      FC={p,i,dt,ov,box,res:null,c:"both",fix:"",variant:selectedVariant,t0:null};
+      const variant=box.querySelector("select.variant");
+      if(variant){
+        for(const key of M.forecast.variants){
+          const [run,mode]=key.split(":");
+          variant.add(new Option(run+" · Guidance "+(mode==="on"?"On":"Off"),key));
+        }
+        variant.value=selectedVariant;
+        variant.addEventListener("change",()=>{
+          selectedVariant=FC.variant=variant.value;
+          if(FC.t0!==null)pick(FC.t0);
+        });
+      }
       const fx=box.querySelector("select.fix");
-      if(fx)fx.addEventListener("change",()=>{FC.fix=fx.value;if(FC.res)pick(FC.res.t0)});  // 바꾸면 같은 시점을 다시 생성
+      if(fx)fx.addEventListener("change",()=>{FC.fix=fx.value;if(FC.t0!==null)pick(FC.t0)});  // 바꾸면 같은 시점을 다시 생성
       box.querySelectorAll("button").forEach(b=>b.addEventListener("click",()=>{FC.c=b.dataset.c;markBtn();if(FC.res)drawFc()}));
       markBtn();
       dt.hit.style.cursor="crosshair";
@@ -486,11 +542,7 @@ function draw(P,p,fit){
   y+=hA+(fit?5:2); const hF=5;
   p.A.forEach((a,k)=>{if(a!=null&&a>M.thr)el("rect",{x:x(p.grid[k])-cw/2,y,width:cw+0.4,height:hF,fill:"var(--flag)"},svg)});
   rowLabel("급변",y-1,hF+2); y+=hF+8;
-  // ② 변수별 |z|
-  const hz=fit?8:11; Object.entries(p.zvar).forEach(([v,zs])=>{rowLabel(v,y,hz);
-    zs.forEach((z,k)=>el("rect",{x:x(p.grid[k])-cw/2,y,width:cw+0.4,height:hz,fill:ramp(z,ZMAX)},svg));y+=hz+2});
-  y+=6;
-  // ③ 호흡 지원 상태
+  // 호흡 지원 상태
   const hs=fit?10:14; rowLabel("호흡 지원",y,hs,true);
   p.support.forEach((s,k)=>el("rect",{x:x(p.grid[k]),y,width:cw+0.4,height:hs,fill:SUP[s]},svg));
   y+=hs+(M.forecast&&p.cohort_h.length?(fit?5:7):12);
@@ -527,9 +579,8 @@ function draw(P,p,fit){
     const why=M.forecast&&FC&&FC.p===p?noForecast(p,h,k):null;  // 예측 불가 시점: 빨간 선, 금지 커서, 툴팁에 사유
     cross.setAttribute("stroke",why?"var(--flag)":"var(--text-primary)");cross.setAttribute("stroke-width",why?2:0.8);
     hit.style.cursor=why?"not-allowed":(M.forecast&&FC&&FC.p===p?"crosshair":(fit?"pointer":""));
-    const a=p.A[k], zs=Object.entries(p.zvar).map(([v,z])=>[v,z[k]]).filter(e=>e[1]!=null).sort((u,w)=>w[1]-u[1]);
+    const a=p.A[k];
     tip.innerHTML=(why?`<b style="color:var(--flag)">예측 불가</b> · ${why}<br>`:"")+`<b>입실 후 ${hhmm(h)}</b><br><span class="k">급변 점수 A</span> ${fmt(a,2)}${a!=null&&a>M.thr?" · <b>급변</b>":""}`
-      +(zs.length?`<br><span class="k">가장 큰 변화</span> ${zs.slice(0,2).map(e=>`${e[0]} |z| ${fmt(e[1],1)}`).join(", ")}`:"")
       +`<br><span class="k">호흡 지원</span> ${M.states[p.support[k]]}`
       +vit.map(v=>{const b=near(v,h);let fs="";
         if(!fit&&FC&&FC.p===p&&FC.res){const t0=FC.res.t0,j=FC.res.times.findIndex(s=>s>=h-t0-1e-6);
@@ -561,6 +612,9 @@ function pick(h){
   if(why){  // 누른 곳 1시간 안에 예측 시점이 없으면 다른 시점으로 옮기지 않고 실패를 알린다
     msg.innerHTML=`<b style="color:var(--flag)">이동 불가</b>: 입실 후 ${hhmm(Math.max(0,h))} — ${why}. 회색 띠 위를 누른다.`;
     return}
+  FC.t0=t0;
+  FC.res=null;
+  [FC.ov,FC.dt].forEach(plot=>plot.svg.querySelector("g.fc")?.remove());
   const req=(FC.req=(FC.req||0)+1);
   const vl=dt.sc.scrollLeft,vw=dt.sc.clientWidth;
   if(dt.x(t0)<vl||dt.x(t0+24)>vl+vw)dt.sc.scrollLeft=Math.max(0,dt.x(t0-12));
@@ -569,11 +623,11 @@ function pick(h){
   el("line",{x1:dt.x(t0),x2:dt.x(t0),y1:2,y2:dt.y-14,stroke:"var(--text-primary)","stroke-width":2,"stroke-dasharray":"4 3"},g0);
   el("text",{x:dt.x(t0)+5,y:14,style:"fill:var(--text-primary);font-weight:600;font-size:12px"},g0).textContent="생성 중…";
   msg.innerHTML=`<b>입실 후 ${hhmm(t0)}</b>에서 발관·유지 24시간 생성 중…`;
-  fetch(`/forecast?p=${FC.i}&h=${t0}`+(FC.fix?`&fix=${FC.fix}`:"")).then(r=>r.json()).then(res=>{
+  fetch(`/forecast?p=${FC.i}&h=${t0}`+(FC.fix?`&fix=${encodeURIComponent(FC.fix)}`:"")+(FC.variant?`&variant=${encodeURIComponent(FC.variant)}`:"")).then(r=>r.json()).then(res=>{
     if(want!==FC||req!==FC.req)return;g0.remove();
     if(res.error){msg.textContent=res.error;return}
     FC.res=res;drawFc();
-  }).catch(e=>{if(req!==FC.req)return;g0.remove();msg.textContent="서버에 연결하지 못했다(--serve로 띄운 http://127.0.0.1 주소에서 열었는지 확인): "+e});
+  }).catch(e=>{if(want!==FC||req!==FC.req)return;g0.remove();msg.textContent="서버에 연결하지 못했다(--serve로 띄운 http://127.0.0.1 주소에서 열었는지 확인): "+e});
 }
 function drawFc(){[FC.ov,FC.dt].forEach(drawFcOn);msgFc()}  // 입실 전체와 48시간 화면 둘 다
 function drawFcOn(dt){
@@ -597,7 +651,7 @@ function drawFcOn(dt){
 }
 function msgFc(){const res=FC.res,t0=res.t0;
   FC.box.querySelector(".msg").innerHTML=`t₀ = 입실 후 <b>${hhmm(t0)}</b> · 생성 ${res.run}회째 · 실제 결정 <b>${res.observed?"유지":"발관"}</b> · 조건마다 표본 ${res.n}개, 10–90% 범위와 중앙값`
-    +(res.fixed&&res.fixed.length?`<br><b>실제 처치로 고정</b>(${res.fixed.join("·")}): 실제 결정(${res.observed?"유지":"발관"}) 조건만 생성. t₀ 이후 실제 처치를 쓰므로 예측이 아니라 처치가 같을 때의 경과 대조다`:"")
+    +(res.fix_requested?`<br><b>실제 처치로 고정</b> · 발관: ${res.fixed["0"].join("·")||"모델이 생성"} · 유지: ${res.fixed["1"].join("·")||"모델이 생성"}. 고정은 기록이 있는 시간에 적용됩니다.`:"")
     +(res.early?`<br><b>코호트 밖 시점</b>(입실 후 ${M.cohort.base_icu_h}시간 전, 뷰어 전용): 모델은 ${M.cohort.base_icu_h}시간 이후 사례로만 학습해 이력이 짧은 이 시점은 학습 분포 밖이다`:"");
 }
 list(); show(0);

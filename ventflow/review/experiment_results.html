@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VentFlow · Experiment Results</title>
+<style>
+:root{color-scheme:light dark;--line:light-dark(#d8dee6,#384350);--surface:light-dark(#fff,#1d252e);--muted:light-dark(#526274,#b3c0cc);--good:light-dark(#08705c,#7ce0c7);--bad:light-dark(#a33e2e,#ffa99a)}
+*{box-sizing:border-box} body{margin:0;background:light-dark(#f3f6f8,#131a21);font:15px/1.5 system-ui,sans-serif}
+main{max-width:1140px;margin:auto;padding:28px 20px} h1{margin:0} p{color:var(--muted);margin:6px 0 16px}
+.status{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:10px;margin:20px 0}
+.status div,.results{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:12px}
+.status span{display:block;color:var(--muted);font-size:13px} .controls{display:flex;flex-wrap:wrap;gap:14px;margin-bottom:12px}
+select,button{font:inherit;padding:4px 8px} label{display:flex;align-items:center;gap:7px}
+.scroll{overflow:auto} table{width:100%;border-collapse:collapse;white-space:nowrap;font-variant-numeric:tabular-nums}
+th,td{padding:7px 10px;border-bottom:1px solid var(--line);text-align:right}
+th:first-child{text-align:left} thead th{text-align:center} tbody tr:last-child>*{border-bottom:0}
+.good{color:var(--good)} .bad{color:var(--bad)} .note{font-size:13px}
+</style>
+</head>
+<body><main>
+<h1>Experiment 2 · Physiology Guidance</h1>
+<p>검증 분할에서 모델별로 guidance를 켰을 때 생리 변수 예측이 얼마나 달라지는지 비교합니다.</p>
+<div id="status" class="status" aria-live="polite"></div>
+<div class="results">
+<div class="controls">
+<label>Observed Strategy <select id="action"><option value="extubation">Extubation</option><option value="maintain">Maintain</option></select></label>
+<label>Time Window <select id="band"><option value="0-6h">0–6 h</option><option value="0-1h">0–1 h</option><option value="6-12h">6–12 h</option><option value="12-24h">12–24 h</option></select></label>
+<label>Metric <select id="metric"><option value="crps">CRPS</option><option value="crps_vs_lvr">CRPS / Probabilistic LOCF</option></select></label>
+<button type="button" id="refresh">Refresh</button>
+</div>
+<p class="note">낮을수록 좋습니다. Δ는 같은 모델에서 guidance를 켰을 때의 상대 변화율입니다. 결과가 저장되기 전에는 해당 셀이 비어 있습니다.</p>
+<div class="scroll"><table aria-label="Physiology guidance comparison">
+<thead><tr><th rowspan="2" scope="col">Variable</th><th colspan="3" scope="colgroup">exp2_fm_base</th><th colspan="3" scope="colgroup">re_v21</th></tr>
+<tr><th scope="col">Off</th><th scope="col">On</th><th scope="col">Δ</th><th scope="col">Off</th><th scope="col">On</th><th scope="col">Δ</th></tr></thead>
+<tbody id="rows"></tbody></table></div>
+<p class="note" id="message" role="status"></p>
+</div>
+</main><script>
+const $ = id => document.getElementById(id);
+let results = [];
+const fmt = (n, digits = 4) => n == null ? "–" : n.toFixed(digits);
+function cell(row, tag, text, cls) {
+  const node = document.createElement(tag);
+  node.textContent = text;
+  if (cls) node.className = cls;
+  row.append(node);
+  return node;
+}
+function render() {
+  const action = $("action").value, band = $("band").value, metric = $("metric").value;
+  $("status").replaceChildren(); $("rows").replaceChildren();
+  for (const entry of results) {
+    const card = document.createElement("div");
+    cell(card, "strong", entry.model + (entry.guided ? " · On" : " · Off"));
+    const p = entry.progress, seconds = entry.timings[action];
+    let detail = "Pending";
+    if (entry.metrics.length) detail = "Complete" + (seconds == null ? "" : " · " + fmt(seconds, 3) + " s/case");
+    else if (p?.error) detail = "Error in evaluation log";
+    else if (p?.total) detail = "Last logged · " + p.done.toLocaleString() + " / " + p.total.toLocaleString();
+    else if (p) detail = "Log available";
+    cell(card, "span", detail);
+    $("status").append(card);
+  }
+  const selections = results.map(entry => new Map(entry.metrics.filter(
+    m => m.action === action && m.band === band).map(m => [m.var, m])));
+  const vars = [...new Set(selections.flatMap(m => [...m.keys()]))].sort();
+  for (const name of vars) {
+    const row = $("rows").insertRow();
+    cell(row, "th", name).scope = "row";
+    for (let j = 0; j < selections.length; j += 2) {
+      const off = selections[j].get(name), on = selections[j + 1].get(name);
+      const a = off?.[metric], b = on?.[metric];
+      for (const [value, datum] of [[a, off], [b, on]]) {
+        const td = cell(row, "td", fmt(value));
+        if (datum?.patients != null) td.title = datum.patients + " patients";
+      }
+      const delta = a > 0 && b != null && off.patients === on.patients ? (b / a - 1) * 100 : null;
+      cell(row, "td", delta == null ? "–" : (delta > 0 ? "+" : "") + delta.toFixed(1) + "%",
+           delta < 0 ? "good" : delta > 0 ? "bad" : "");
+    }
+  }
+  $("message").textContent = vars.length ? "" : "선택한 조건에서 저장된 결과를 기다리는 중입니다.";
+}
+let loading = false;
+async function refresh() {
+  if (loading) return;
+  loading = true;
+  try {
+    const response = await fetch("/api/experiment-results", { cache: "no-store" });
+    if (!response.ok) throw Error(response.status);
+    results = await response.json();
+    render();
+  } catch {
+    $("message").textContent = "결과를 불러오지 못했습니다. 다음 갱신에서 다시 시도합니다.";
+  } finally { loading = false; }
+}
+for (const id of ["action", "band", "metric"]) $(id).addEventListener("change", render);
+$("refresh").addEventListener("click", refresh);
+refresh();
+setInterval(refresh, 15000);
+</script></body></html>

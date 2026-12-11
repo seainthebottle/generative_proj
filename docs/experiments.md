@@ -83,6 +83,11 @@ foreach ($model in @("exp2_fm_base", "re_v21")) {
 `guidance_diagnostics_val_physiology_*_grid.csv`의 `generation_seconds_per_case`는
 묶음 생성 시간을 사례 수로 나눈 값이다. `--physiology-strength` 기본값은 1이다.
 
+결과 뷰어는 `python -m ventflow.review.abrupt_view --results-only --port 8766`으로 실행한 뒤
+`http://127.0.0.1:8766`에서 연다. 기존 급변 뷰어를 `--serve`로 실행한 경우에는
+**Experiment Results** 링크를 누르면 된다. 저장된 집계 CSV와 진행 로그를 15초마다 읽는다.
+평가 출력을 별도 파일로 남기지 않은 실행은 결과가 저장될 때 표시된다.
+
 ## 실험 1 · NF와 FM의 24시간 예측 비교 (설정 확정 후 test)
 
 ```bash

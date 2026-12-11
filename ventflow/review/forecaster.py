@@ -214,6 +214,24 @@ class ModelForecaster:
         return np.stack(outs, axis=1)  # [n, B, Q]. 정합성 필터로 모자란 표본은 NaN
 
 
+class PhysiologyForecaster(ModelForecaster):
+    """Viewer adapter using the experiment's first-state constraint and FM guidance."""
+
+    def __init__(self, base: ModelForecaster, classifier=None):
+        super().__init__(base.name, base.model, base.fs, base.device, max_history=1536)
+        self.classifier = classifier
+
+    def _draw(self, chunk, condition, n_samples, gen, seed) -> np.ndarray:
+        from ventflow.guidance.sampler import ConstrainedSampler
+
+        sampler = ConstrainedSampler(
+            self.model, self.fs, self.device, n_out=n_samples, batch_size=self.batch_size,
+            max_history=self.max_history, physiology_comparison=True, classifier=self.classifier,
+        )
+        outs, _ = sampler.sample(chunk, [condition.strategy] * len(chunk), seed)
+        return np.stack(outs, axis=1)
+
+
 class GuidedForecaster(ModelForecaster):
     """p(Y|H) 기반 모델 + 전략 분류기 guidance(5.2의 2단계). 발관·유지를 각각 생성한다.
 
