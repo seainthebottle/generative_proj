@@ -25,7 +25,7 @@ from ventflow.models.config import ModelConfig  # noqa: E402
 from ventflow.models.training import ARCHITECTURE, is_model_checkpoint  # noqa: E402
 
 
-def compose(path_payload: dict, flow_payload: dict) -> dict:
+def compose(path_payload: dict, flow_payload: dict, *, allow_generator_change: bool = False) -> dict:
     """path_payload의 사슬 성분과 flow_payload의 흐름 성분을 합친 체크포인트 payload."""
     for p in (path_payload, flow_payload):
         if not is_model_checkpoint(p):
@@ -33,7 +33,10 @@ def compose(path_payload: dict, flow_payload: dict) -> dict:
     if path_payload["config"] != flow_payload["config"]:
         diff = sorted(k for k in set(path_payload["config"]) | set(flow_payload["config"])
                       if path_payload["config"].get(k) != flow_payload["config"].get(k))
-        raise ValueError(f"구조 설정이 다릅니다: {diff}")
+        if allow_generator_change:
+            diff = [k for k in diff if k != "generator" and not k.startswith("fm_")]
+        if diff:
+            raise ValueError(f"구조 설정이 다릅니다: {diff}")
     fs_a = json.dumps(path_payload["extra"].get("feature_space"), sort_keys=True, default=float)
     fs_b = json.dumps(flow_payload["extra"].get("feature_space"), sort_keys=True, default=float)
     if fs_a != fs_b:
@@ -42,8 +45,10 @@ def compose(path_payload: dict, flow_payload: dict) -> dict:
     if not model.separate_components:
         raise ValueError("상태 사슬과 흐름이 매개변수를 공유하는 모델은 합칠 수 없습니다(separate_components = False).")
     a, b = path_payload["state_dict"], flow_payload["state_dict"]
-    if set(a) != set(b):
-        raise ValueError("두 체크포인트의 매개변수 이름이 다릅니다.")
+    source_path_keys = {k for k in a if ForecastModel.component_of(k) == "path"}
+    target_path_keys = {k for k in b if ForecastModel.component_of(k) == "path"}
+    if source_path_keys != target_path_keys or (not allow_generator_change and set(a) != set(b)):
+        raise ValueError("두 체크포인트의 매개변수 이름이 호환되지 않습니다.")
     state = {k: (a[k] if ForecastModel.component_of(k) == "path" else b[k]).clone() for k in b}
     model.load_state_dict(state)  # 모양 점검
     return {"architecture": ARCHITECTURE, "config": flow_payload["config"], "state_dict": state,
@@ -55,6 +60,8 @@ def main(argv=None) -> int:
     ap.add_argument("--path-from", required=True, help="상태·처치 사슬을 가져올 run")
     ap.add_argument("--flow-from", required=True, help="연속 변수 generator(흐름)를 가져올 run")
     ap.add_argument("--run", required=True, help="결과 run 이름(outputs/<run>/model.pt, report.json)")
+    ap.add_argument("--allow-generator-change", action="store_true",
+                    help="동일한 사슬과 특성 공간에서 NF/FM 설정 차이를 허용")
     args = ap.parse_args(argv)
 
     out_dir = PROJECT_ROOT / "outputs" / args.run
@@ -62,11 +69,8 @@ def main(argv=None) -> int:
         raise SystemExit(f"이미 있습니다: {out_dir / 'model.pt'}")
     src = {k: PROJECT_ROOT / "outputs" / r for k, r in (("path", args.path_from), ("flow", args.flow_from))}
     pay = {k: torch.load(d / "model.pt", map_location="cpu", weights_only=False) for k, d in src.items()}
-    payload = compose(pay["path"], pay["flow"])
+    payload = compose(pay["path"], pay["flow"], allow_generator_change=args.allow_generator_change)
     payload["extra"]["composed_from"] = {"path": args.path_from, "flow": args.flow_from}
-    out_dir.mkdir(parents=True, exist_ok=True)
-    torch.save(payload, out_dir / "model.pt")
-
     rep = {k: json.loads((d / "report.json").read_text(encoding="utf-8")) for k, d in src.items()}
     report = dict(rep["flow"])
     for k in [k for k in rep["path"] if k.startswith(("best_epoch_path", "best_val_nll_path", "best_val_nll_treat",
@@ -75,6 +79,8 @@ def main(argv=None) -> int:
     report["composed_from"] = payload["extra"]["composed_from"]
     report["note"] = ("사슬 성분은 path 쪽 run, 흐름 성분은 flow 쪽 run의 선택 epoch 가중치. "
                       "best_val_nll(전체·전략별)은 flow 쪽 run의 값이며 합친 모델로 다시 잰 값이 아니다.")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    torch.save(payload, out_dir / "model.pt")
     (out_dir / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     print(f"저장: {out_dir / 'model.pt'} (사슬 {args.path_from}, 흐름 {args.flow_from})")
     return 0

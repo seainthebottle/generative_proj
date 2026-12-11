@@ -1,0 +1,139 @@
+"""Prepare and run the re_v21-based comparisons on one machine."""
+
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+import shlex
+import subprocess
+import sys
+
+
+ROOT = Path(__file__).resolve().parents[1]
+DATA = ROOT / "data"
+OUTPUTS = ROOT / "outputs"
+GP = OUTPUTS / "re_v13" / "fm_noise_cross.json"
+EXTRA_INPUTS = ("sedation", "fluids", "nmb", "urine", "body")
+LABS = ("platelets", "bilirubin", "glucose")
+TRAIN = (
+    "--discrete-states", "--derived-inputs", "all", "--history-h", "72",
+    "--therapy-chain", "--more-inputs", "labs,therapy,urine,body",
+    "--epochs", "60", "--lr-cosine", "--max-history", "1536",
+)
+DIRECT = ("--strategy", "--cfg-drop", "0.1")
+FM = ("--generator", "fm", "--fm-arch", "mix", "--fm-prior", "locf")
+EVAL = ("--grid", "--samples", "100", "--batch-size", "8", "--max-history", "1536")
+
+
+def has_labs() -> bool:
+    from pyarrow import dataset
+
+    lab = DATA / "m2" / "obs_lab.parquet"
+    if not lab.is_file():
+        return False
+    table = dataset.dataset(lab)
+    return all(table.count_rows(filter=dataset.field("var") == name) for name in LABS)
+
+
+def complete_run(name: str, artifact: str = "model.pt") -> bool:
+    directory = OUTPUTS / name
+    if not (directory / artifact).is_file():
+        return False
+    if not (directory / "report.json").is_file():
+        raise SystemExit(f"Incomplete run: {directory}. Restore its report.json or move the incomplete run aside.")
+    return True
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--device", choices=("auto", "cuda", "mps", "cpu"), default="auto")
+    parser.add_argument("--through", choices=("prepare", "train", "validation", "test"), default="validation",
+                        help="Last stage to run. Pass test after reviewing validation.")
+    parser.add_argument("--dry-run", action="store_true", help="Print commands without writing files.")
+    args = parser.parse_args(argv)
+    device = ("--device", args.device)
+
+    def run(*command: str) -> None:
+        full = [sys.executable, *command]
+        print(shlex.join(full), flush=True)
+        if not args.dry_run:
+            subprocess.run(full, cwd=ROOT, check=True)
+
+    required = (
+        "m1/cases.parquet", "m1/raw/stays.parquet", "m1/raw/ventilation.parquet",
+        "m2/hourly_states.parquet", "m2/fio2_effective.parquet", "m2/obs_text.parquet",
+    )
+    missing = [str(DATA / name) for name in required if not (DATA / name).is_file()]
+    if missing and not args.dry_run:
+        raise SystemExit("Base cohort files are missing:\n" + "\n".join(missing))
+
+    m2 = DATA / "m2"
+    refresh_obs = not all((m2 / f"{name}.parquet").is_file()
+                          for name in ("obs_chart", "ne_equivalent")) or not has_labs()
+    missing_extra = [name for name in EXTRA_INPUTS if not (m2 / "extra" / f"{name}.parquet").is_file()]
+    if refresh_obs:
+        run("-m", "ventflow.data.observations")
+    if missing_extra:
+        run("-m", "ventflow.data.extra_inputs", "--only", *missing_extra)
+    therapy_outputs = [m2 / name for name in ("therapy_case_hourly.npy", "therapy_obs.parquet")]
+    therapy_inputs = [
+        DATA / "m1/cases.parquet", m2 / "hourly_states.parquet", m2 / "fio2_effective.parquet",
+        m2 / "obs_chart.parquet", m2 / "ne_equivalent.parquet",
+        *(m2 / "extra" / f"{name}.parquet" for name in ("sedation", "fluids", "nmb")),
+    ]
+    stale_therapy = not all(path.is_file() for path in therapy_outputs) or any(
+        path.is_file() and path.stat().st_mtime_ns > min(out.stat().st_mtime_ns for out in therapy_outputs)
+        for path in therapy_inputs
+    )
+    if refresh_obs or missing_extra or stale_therapy:
+        run("-m", "ventflow.data.therapy")
+    if not args.dry_run and not has_labs():
+        raise SystemExit("The observation files still lack platelets, bilirubin or glucose.")
+    if args.through == "prepare":
+        return 0
+
+    direct_ready = complete_run("re_v21")
+    if not GP.is_file():
+        if direct_ready:
+            raise SystemExit(f"Restore {GP} from the same experiment as the existing re_v21 checkpoint.")
+        reference = "re_v13" if (OUTPUTS / "re_v13" / "model.pt").is_file() else "exp_fm_iid_reference"
+        if reference == "exp_fm_iid_reference" and not complete_run(reference):
+            run("-m", "ventflow.train", "--run", reference, *TRAIN, *DIRECT, *FM, *device)
+        if not args.dry_run:
+            GP.parent.mkdir(parents=True, exist_ok=True)
+        run("-m", "ventflow.fit_fm_noise", "--run", reference, "--cross", "--no-nugget",
+            "--max-history", "1536", "--out", str(GP), *device)
+    gp_args = ("--fm-noise", "gp", "--fm-noise-params", str(GP))
+    if not direct_ready:
+        run("-m", "ventflow.train", "--run", "re_v21", *TRAIN, *DIRECT, *FM, *gp_args, *device)
+    if not complete_run("exp1_nf_flow"):
+        run("-m", "ventflow.train", "--run", "exp1_nf_flow", *TRAIN, *DIRECT, "--generator", "nf", *device)
+    if not complete_run("exp1_nf"):
+        run("scripts/compose_checkpoint.py", "--path-from", "re_v21", "--flow-from", "exp1_nf_flow",
+            "--run", "exp1_nf", "--allow-generator-change")
+    if not complete_run("exp2_fm_base"):
+        run("-m", "ventflow.train", "--run", "exp2_fm_base", *TRAIN, *FM, *gp_args, *device)
+    if not complete_run("exp2_guided", "classifier.pt"):
+        run("-m", "ventflow.guidance.train_classifier", "--base", "exp2_fm_base", "--run", "exp2_guided",
+            "--epochs", "10", "--max-history", "1536", *device)
+    if args.through == "train":
+        return 0
+
+    validation_outputs = [
+        OUTPUTS / name / "heldout_state_brier_val_grid.csv" for name in ("re_v21", "exp2_guided")
+    ]
+    if args.through == "validation" or not all(path.is_file() for path in validation_outputs):
+        run("-m", "ventflow.evaluate", "--run", "re_v21", "--split", "val", *EVAL, *device)
+        run("-m", "ventflow.evaluate", "--classifier", "exp2_guided", "--split", "val",
+            "--proposals", "200", "--w", "1", *EVAL, *device)
+    if args.through == "test":
+        run("-m", "ventflow.evaluate", "--run", "exp1_nf", "--split", "test", *EVAL, *device)
+        run("-m", "ventflow.evaluate", "--run", "re_v21", "--split", "test", *EVAL, *device)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except subprocess.CalledProcessError as error:
+        raise SystemExit(f"Experiment stage failed (exit status {error.returncode}).") from error

@@ -1,4 +1,72 @@
-# 실행 계획 (2026-11-26, 마감 12/1 수업 전)
+# 현재 실험 계획 · re_v21 기반
+
+발표 6–7장에 맞춰 두 가지 비교를 수행한다. 이력은 현재 모델 기준 72시간(최대 1,536토큰), 생성은 이후 24시간을 1시간 격자로 사례당 100개 경로다. 이산 호흡 지원 상태, 9채널 처치 사슬, 추가 입력(labs, therapy, urine, body)은 공통이다. re_v22의 처치 FiLM·처치 가리기·처치 guidance는 기본값으로 둔다.
+
+## 다른 컴퓨터에서 실행
+
+프로젝트 루트에서 실행한다. [README의 설치 및 데이터 준비](../README.md#설치)에 따라 장치에 맞는 PyTorch와 의존성을 설치한다. `data/`, `outputs/`, `.env`는 Git에 포함되지 않는다. 기본 코호트와 시간별 호흡 지원 상태 파일이 없는 환경에서는 README의 기본 데이터 준비를 먼저 수행한다. 관측 또는 추가 입력을 추출해야 하면 해당 컴퓨터의 MIMIC-IV PostgreSQL 접속 정보가 필요하다.
+
+```powershell
+python scripts/run_experiments.py --device cuda --dry-run
+python scripts/run_experiments.py --device cuda
+# 실험 2의 검증 결과와 설정을 확인한 뒤 실행
+python scripts/run_experiments.py --device cuda --through test
+```
+
+첫 명령은 실행할 명령을 출력한다. 두 번째 명령은 누락된 검사·추가 입력을 추출하고 처치 채널을 준비한 뒤 모델 학습과 **실험 2의 validation 평가**까지 진행한다. 마지막 명령은 완료된 모델과 validation 결과를 재사용하고 **실험 1의 test 평가**를 실행한다. validation 결과가 없으면 먼저 생성한다. NVIDIA GPU 이외의 환경은 `--device auto`, `mps`, `cpu` 중 해당 값으로 바꾼다. 데이터만 준비하려면 `--through prepare`, 학습까지만 하려면 `--through train`을 사용한다.
+
+같은 코호트와 설정의 기존 `re_v21`을 재사용할 때는 `outputs/re_v21/model.pt`, `outputs/re_v21/report.json`, `outputs/re_v13/fm_noise_cross.json`을 함께 둔다. 세 파일 모두 없이 시작해도 된다. 이 경우 스크립트가 iid FM을 학습하고 **학습 분할에서** GP 모수를 추정한 뒤 본 모델을 학습한다. 기존 `re_v13/model.pt`가 있으면 GP 추정에 그 모델을 사용한다. 중간에 종료되면 같은 명령으로 다시 시작할 수 있다. 완료된 학습 산출물은 건너뛴다. validation 또는 test 평가를 다시 실행하려면 해당 단계를 지정한다. 코호트나 실험 설정을 바꿀 때는 이전 실행의 산출물을 별도 경로에 보관한다.
+
+| 확인할 결과 | 출력 경로 |
+|---|---|
+| 실험 2 · Brier skill | `outputs/{re_v21,exp2_guided}/heldout_state_brier_val_grid.csv` |
+| 실험 2 · 표본 폐기율·ESS | `outputs/exp2_guided/guidance_diagnostics_val_grid.csv` |
+| 실험 1 · 변수별 CRPS | `outputs/{exp1_nf,re_v21}/heldout_forecast_test_grid.csv` |
+| 실험 1 · LOCF 대비 기하평균 | `outputs/{exp1_nf,re_v21}/heldout_forecast_geomean_test_grid.csv` |
+
+## 데이터와 모델 준비
+
+기존 산출물이 있으면 같은 코호트와 특성 공간인지 확인해 재사용한다. 기존 관측 파일에 혈소판·빌리루빈·혈당이 없으면 현재 코드로 관측값을 먼저 다시 추출한다. 추가 입력과 처치 채널도 없는 환경에서는 아래 순서로 준비한다.
+
+```bash
+python -m ventflow.data.observations
+python -m ventflow.data.extra_inputs --only sedation fluids nmb urine body
+python -m ventflow.data.therapy
+```
+
+`outputs/re_v21/{model.pt,report.json}`과 `outputs/re_v13/fm_noise_cross.json`을 복원한다. GP 모수 파일이 없고 re_v13 체크포인트가 있으면 `python -m ventflow.fit_fm_noise --run re_v13 --cross --no-nugget --out outputs/re_v13/fm_noise_cross.json`으로 다시 추정한다. 둘 다 없으면 아래 FM 옵션에서 `--fm-noise gp --fm-noise-params …`를 뺀 iid 모델을 먼저 학습해 같은 명령으로 학습 분할에서 GP 모수를 추정할 수 있다. 이 경로는 기존 GP 모수를 복원하는 대신 현재 데이터에서 다시 맞추므로 direct FM도 새로 학습한다.
+
+아래 세 학습 명령은 공통으로 seed 7, 환자당 유지 표집 4건, 60 epoch와 cosine 학습률을 사용한다. 기존 direct FM을 복원했으면 첫 명령을 건너뛴다.
+
+```bash
+python -m ventflow.train --run re_v21 --strategy --discrete-states --derived-inputs all --history-h 72 --therapy-chain --more-inputs labs,therapy,urine,body --generator fm --fm-arch mix --fm-prior locf --fm-noise gp --fm-noise-params outputs/re_v13/fm_noise_cross.json --cfg-drop 0.1 --epochs 60 --lr-cosine --max-history 1536
+python -m ventflow.train --run exp1_nf_flow --strategy --discrete-states --derived-inputs all --history-h 72 --therapy-chain --more-inputs labs,therapy,urine,body --generator nf --cfg-drop 0.1 --epochs 60 --lr-cosine --max-history 1536
+python -m ventflow.train --run exp2_fm_base --discrete-states --derived-inputs all --history-h 72 --therapy-chain --more-inputs labs,therapy,urine,body --generator fm --fm-arch mix --fm-prior locf --fm-noise gp --fm-noise-params outputs/re_v13/fm_noise_cross.json --epochs 60 --lr-cosine --max-history 1536
+python scripts/compose_checkpoint.py --path-from re_v21 --flow-from exp1_nf_flow --run exp1_nf --allow-generator-change
+python -m ventflow.guidance.train_classifier --base exp2_fm_base --run exp2_guided --epochs 10 --max-history 1536
+```
+
+## 실험 2 · 발관 조건화 비교 (validation에서 먼저 실행)
+
+```bash
+python -m ventflow.evaluate --run re_v21 --split val --grid --samples 100 --batch-size 8 --max-history 1536
+python -m ventflow.evaluate --classifier exp2_guided --split val --grid --samples 100 --proposals 200 --w 1 --batch-size 8 --max-history 1536
+```
+
+`heldout_state_brier_val_grid.csv`의 실제 발관(`extubation`) 행에서 0–1h, 0–6h, 12–24h Brier skill을 비교한다. 기준선은 검증 분할의 시간별 발관 후 관측 상태 비율이다. 현재 로컬 코호트에서 평가에 선정된 발관 사례는 311건이다. Guidance의 폐기율·ESS와 실제 채점 사례 수를 함께 기록한다.
+
+## 실험 1 · NF와 FM의 24시간 예측 비교 (설정 확정 후 test)
+
+```bash
+python -m ventflow.evaluate --run exp1_nf --split test --grid --samples 100 --batch-size 8 --max-history 1536
+python -m ventflow.evaluate --run re_v21 --split test --grid --samples 100 --batch-size 8 --max-history 1536
+```
+
+인공호흡기 발관·유지 전체 사례에서 관측값을 해당 시간 격자 분포와 비교한다. `heldout_forecast_test_grid.csv`의 `all` 행으로 12개 연속 변수별 FM/NF CRPS 비율을 구하고 기하평균을 보고한다. LOCF·확률적 LOCF 대비 비율은 `heldout_forecast_geomean_test_grid.csv`에서 확인한다. 현재 로컬 코호트에서 평가에 선정된 사례는 발관 250건, 유지 4,313건이다. 발관·유지별 결과와 실제 채점 사례 수를 함께 남긴다.
+
+---
+
+# 이전 실행 기록 (2026-11-26)
 
 PowerShell에서 한 줄씩, **위에서부터 하나씩** 실행한다(GPU 하나). 각 단계가 끝나면 결과를 확인하고 다음으로 간다.
 모든 비교는 축소 설정(전체 자료, epoch 12)이다.
