@@ -30,18 +30,22 @@ def compose(path_payload: dict, flow_payload: dict, *, allow_generator_change: b
     for p in (path_payload, flow_payload):
         if not is_model_checkpoint(p):
             raise ValueError(f"예측 모델 체크포인트가 아닙니다: architecture = {p.get('architecture')}")
-    if path_payload["config"] != flow_payload["config"]:
-        diff = sorted(k for k in set(path_payload["config"]) | set(flow_payload["config"])
-                      if path_payload["config"].get(k) != flow_payload["config"].get(k))
-        if allow_generator_change:
-            diff = [k for k in diff if k != "generator" and not k.startswith("fm_")]
-        if diff:
-            raise ValueError(f"구조 설정이 다릅니다: {diff}")
+    path_config = ModelConfig.from_dict(path_payload["config"]).to_dict()
+    flow_model_config = ModelConfig.from_dict(flow_payload["config"])
+    flow_config = flow_model_config.to_dict()
+    diff = sorted(k for k in path_config if path_config[k] != flow_config[k])
+    # 처치 가리기를 사용하지 않으면 묶음의 구성은 모델 동작에 영향을 주지 않는다.
+    if path_config["treat_drop"] == flow_config["treat_drop"] == 0.0 and "therapy_groups" in diff:
+        diff.remove("therapy_groups")
+    if allow_generator_change:
+        diff = [k for k in diff if k != "generator" and not k.startswith("fm_")]
+    if diff:
+        raise ValueError(f"구조 설정이 다릅니다: {diff}")
     fs_a = json.dumps(path_payload["extra"].get("feature_space"), sort_keys=True, default=float)
     fs_b = json.dumps(flow_payload["extra"].get("feature_space"), sort_keys=True, default=float)
     if fs_a != fs_b:
         raise ValueError("특성 공간(feature_space)이 다릅니다.")
-    model = build_model(ModelConfig.from_dict(flow_payload["config"]))
+    model = build_model(flow_model_config)
     if not model.separate_components:
         raise ValueError("상태 사슬과 흐름이 매개변수를 공유하는 모델은 합칠 수 없습니다(separate_components = False).")
     a, b = path_payload["state_dict"], flow_payload["state_dict"]

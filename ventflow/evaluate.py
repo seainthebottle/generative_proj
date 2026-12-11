@@ -44,6 +44,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import torch
 
 from ventflow.config import seed_everything, select_device
 from ventflow.config.settings import PROJECT_ROOT
