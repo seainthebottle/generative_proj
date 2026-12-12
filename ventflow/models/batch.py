@@ -88,6 +88,10 @@ def collate_examples(
     max_history: int | None = None,
     rng: np.random.Generator | None = None,
     pad_multiple: int = 1,
+    *,
+    history_rng: np.random.Generator | None = None,
+    history_drop: float = 0.0,
+    history_min_fraction: float = 1.0,
 ) -> ForecastBatch:
     """사례 목록을 padding한 배치로 묶는다.
 
@@ -111,12 +115,20 @@ def collate_examples(
 
     h_var, h_val, h_feat = [], [], []
     for ex in examples:
-        sl = slice(None)
-        if max_history is not None and len(ex.hist_var) > max_history:
-            sl = slice(len(ex.hist_var) - max_history, None)
-        h_var.append(ex.hist_var[sl])
-        h_val.append(ex.hist_value[sl])
-        h_feat.append(ex.hist_feat[sl])
+        length = len(ex.hist_var)
+        keep = length if max_history is None else min(length, max_history)
+        selection = slice(length - keep, None)
+        if history_rng is not None and keep:
+            if history_min_fraction < 1.0:
+                keep = max(1, int(np.ceil(keep * history_rng.uniform(history_min_fraction, 1.0))))
+            selection = slice(length - keep, None)
+            if history_drop > 0.0:
+                retained = history_rng.random(keep) >= history_drop
+                retained[-1] = True
+                selection = np.flatnonzero(retained) + length - keep
+        h_var.append(ex.hist_var[selection])
+        h_val.append(ex.hist_value[selection])
+        h_feat.append(ex.hist_feat[selection])
 
     def _round(n):
         return -(-max(1, n) // pad_multiple) * pad_multiple

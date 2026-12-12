@@ -16,6 +16,7 @@ from typing import Callable
 
 import numpy as np
 import torch
+from torch.optim.swa_utils import AveragedModel, get_ema_multi_avg_fn
 from torch.utils.data import DataLoader
 
 from .batch import CaseExample, collate_examples
@@ -45,30 +46,37 @@ class TrainConfig:
     # 검증 손실 최저 epoch 대신 마지막 epoch를 쓰고 early stopping 없이 epochs를 다 돈다.
     # FM 검증 손실은 일찍 평평해져 최저 epoch가 고정 학습률의 출렁임으로 정해지기 때문이다.
     lr_cosine: bool = False
+    history_drop: float = 0.0
+    history_min_fraction: float = 1.0
+    ema_decay: float = 0.0
 
 
 class _Collator:
     """epoch마다 다른 질의 부분집합을 고르되, seed로 재현 가능하게 한다. pickle 가능(macOS spawn)."""
 
-    def __init__(self, max_queries, max_history, seed, pad_multiple=1):
-        self.max_queries = max_queries
-        self.max_history = max_history
-        self.pad_multiple = pad_multiple
+    def __init__(self, cfg: TrainConfig, seed: int, augment_history: bool):
+        self.cfg = cfg
         self.rng = np.random.default_rng(seed)
+        self.history_rng = (np.random.default_rng([seed, 1]) if augment_history and
+                            (cfg.history_drop > 0.0 or cfg.history_min_fraction < 1.0) else None)
 
     def __call__(self, examples):
-        return collate_examples(examples, self.max_queries, self.max_history, self.rng, self.pad_multiple)
+        cfg = self.cfg
+        return collate_examples(examples, cfg.max_queries, cfg.max_history, self.rng, cfg.pad_multiple,
+                                history_rng=self.history_rng, history_drop=cfg.history_drop,
+                                history_min_fraction=cfg.history_min_fraction)
 
 
 def make_loader(
-    examples: list[CaseExample], cfg: TrainConfig, shuffle: bool, seed: int, pin_memory: bool = False
+    examples: list[CaseExample], cfg: TrainConfig, shuffle: bool, seed: int, pin_memory: bool = False,
+    *, augment_history: bool = False,
 ) -> DataLoader:
     generator = torch.Generator().manual_seed(seed)
     return DataLoader(
         examples,
         batch_size=cfg.batch_size,
         shuffle=shuffle,
-        collate_fn=_Collator(cfg.max_queries, cfg.max_history, seed, cfg.pad_multiple),
+        collate_fn=_Collator(cfg, seed, augment_history),
         num_workers=cfg.num_workers,
         generator=generator,
         pin_memory=pin_memory,
@@ -161,6 +169,8 @@ def fit(
     """
     model.to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
+    ema = AveragedModel(model, multi_avg_fn=get_ema_multi_avg_fn(cfg.ema_decay)) if cfg.ema_decay else None
+    selection_model = ema.module if ema is not None else model
     pin = device.type == "cuda"
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=cfg.epochs) if cfg.lr_cosine else None
 
@@ -186,7 +196,8 @@ def fit(
         examples = train_examples(epoch) if callable(train_examples) else train_examples
         from tqdm import tqdm
 
-        loader = tqdm(make_loader(examples, cfg, shuffle=True, seed=cfg.seed + 1000 * epoch, pin_memory=pin),
+        loader = tqdm(make_loader(examples, cfg, shuffle=True, seed=cfg.seed + 1000 * epoch, pin_memory=pin,
+                                  augment_history=True),
                       desc=f"epoch {epoch + 1}/{cfg.epochs}", unit="묶음", leave=False)
         total, count = 0.0, 0
         for batch in loader:
@@ -198,6 +209,8 @@ def fit(
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
             opt.step()
+            if ema is not None:
+                ema.update_parameters(model)
             total += -logp.sum().item()
             count += int(n.sum().item())
             loader.set_postfix(nll=f"{total / max(count, 1):.4f}", refresh=False)
@@ -205,7 +218,7 @@ def fit(
         train_nll = total / max(count, 1)
         if sched is not None:
             sched.step()
-        parts = evaluate_nll_parts(model, val_examples, cfg, device)
+        parts = evaluate_nll_parts(selection_model, val_examples, cfg, device)
         val_nll = parts["weighted"]
         history["train_nll"].append(train_nll)
         history["val_nll"].append(val_nll)
@@ -221,7 +234,7 @@ def fit(
             f" (발관 {parts['extubation']:.4f}, 유지 {parts['maintain']:.4f}{extra}){_memory_note(device)}")
 
         if split:
-            sd = model.state_dict()
+            sd = selection_model.state_dict()
             for c, b in comp.items():
                 v = parts["pathall_weighted"] if c == "path" and "pathall_weighted" in parts else parts[f"{c}_weighted"]
                 if v < b["val"] or (cfg.lr_cosine and c == "flow"):
@@ -235,7 +248,7 @@ def fit(
             continue
         if val_nll < best_val or cfg.lr_cosine:
             best_val, best_epoch, stale = val_nll, epoch, 0
-            best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+            best_state = {k: v.detach().cpu().clone() for k, v in selection_model.state_dict().items()}
         else:
             stale += 1
             if stale >= cfg.patience:

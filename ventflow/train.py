@@ -176,6 +176,13 @@ def main(argv=None) -> int:
     ap.add_argument("--epochs", type=int, default=50)
     ap.add_argument("--batch-size", type=int, default=32)
     ap.add_argument("--lr", type=float, default=1e-3)
+    ap.add_argument("--dropout", type=float, default=ModelConfig.dropout, help="모델 dropout 확률")
+    ap.add_argument("--weight-decay", type=float, default=TrainConfig.weight_decay, help="AdamW weight decay")
+    ap.add_argument("--history-drop", type=float, default=0.0, help="학습 중 이력 토큰 삭제 확률")
+    ap.add_argument("--history-min-fraction", type=float, default=1.0,
+                    help="학습 중 최근 이력에서 남길 토큰 비율의 하한")
+    ap.add_argument("--ema-decay", type=float, default=0.0,
+                    help="검증과 체크포인트에 사용할 EMA 계수. 0이면 끔")
     ap.add_argument("--patience", type=int, default=5)
     ap.add_argument("--lr-cosine", action="store_true",
                     help="학습률을 epochs에 걸쳐 cosine으로 줄이고 흐름 성분은 마지막 epoch를 쓴다(early stopping 없음)")
@@ -248,6 +255,13 @@ def main(argv=None) -> int:
     ap.add_argument("--m1", default=str(PROJECT_ROOT / "data" / "m1"))
     ap.add_argument("--m2", default=str(PROJECT_ROOT / "data" / "m2"))
     args = ap.parse_args(argv)
+    for name in ("dropout", "history_drop", "ema_decay"):
+        if not 0.0 <= getattr(args, name) < 1.0:
+            ap.error(f"--{name.replace('_', '-')}는 [0, 1)이어야 한다.")
+    if not 0.0 < args.history_min_fraction <= 1.0:
+        ap.error("--history-min-fraction은 (0, 1]이어야 한다.")
+    if not np.isfinite(args.weight_decay) or args.weight_decay < 0.0:
+        ap.error("--weight-decay는 0 이상의 유한값이어야 한다.")
     if args.fm_prior != "none" and args.generator != "fm":
         ap.error("--fm-prior는 --generator fm에서만 쓴다.")
     if args.fm_noise == "gp" and (args.generator != "fm" or not args.fm_noise_params):
@@ -372,6 +386,7 @@ def main(argv=None) -> int:
         static_cat_cardinalities=fs.cat_cardinalities(),
         n_strategies=2 if args.strategy else 0,
         d_model=args.d_model,
+        dropout=args.dropout,
         n_flow_blocks=args.flow_blocks,
         query_self_attn=args.query_self_attn,
         generator=args.generator,
@@ -410,6 +425,8 @@ def main(argv=None) -> int:
         epochs=args.epochs, batch_size=args.batch_size, lr=args.lr, patience=args.patience,
         max_queries=args.max_queries, max_history=args.max_history, seed=args.seed, ext_weight=args.ext_weight,
         abrupt_weight=args.abrupt_weight, lr_cosine=args.lr_cosine,
+        weight_decay=args.weight_decay, ema_decay=args.ema_decay,
+        history_drop=args.history_drop, history_min_fraction=args.history_min_fraction,
     )
     hist = fit(model, train_examples, val_examples, cfg, device)
 

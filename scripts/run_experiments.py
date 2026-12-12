@@ -51,6 +51,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="Last stage to run. Pass test after reviewing validation.")
     parser.add_argument("--physiology-guidance", action="store_true",
                         help="Also evaluate the four in-process physiology guidance comparisons on validation.")
+    parser.add_argument("--sweep-fm-generation", action="store_true",
+                        help="Only compare CFG and integration steps on validation using the existing re_v21 model.")
     parser.add_argument("--dry-run", action="store_true", help="Print commands without writing files.")
     args = parser.parse_args(argv)
     device = ("--device", args.device)
@@ -60,6 +62,15 @@ def main(argv: list[str] | None = None) -> int:
         print(shlex.join(full), flush=True)
         if not args.dry_run:
             subprocess.run(full, cwd=ROOT, check=True)
+
+    if args.sweep_fm_generation:
+        if not args.dry_run and not complete_run("re_v21"):
+            parser.error("--sweep-fm-generation requires the re_v21 checkpoint")
+        common = ("-m", "ventflow.evaluate", "--run", "re_v21", "--split", "val",
+                  "--max-maintain", "1000", *EVAL, *device)
+        for options in ((), ("--fm-steps", "32"), ("--cfg-w", "0.75"), ("--cfg-w", "1.25")):
+            run(*common, *options)
+        return 0
 
     required = (
         "m1/cases.parquet", "m1/raw/stays.parquet", "m1/raw/ventilation.parquet",
