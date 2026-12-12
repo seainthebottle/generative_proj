@@ -131,6 +131,8 @@ python -m ventflow.evaluate --run exp1_nf --split test --grid --samples 100 --ba
 python -m ventflow.evaluate --run re_v21 --split test --grid --samples 100 --batch-size 8 --max-history 1536
 ```
 
+2026-12-13 첫 시간 필터 수정(+1h 사망 허용) 뒤 두 test 평가를 다시 돌렸다(이전 결과는 `outputs/{exp1_nf,re_v21}/test_before_filterfix/`). 전체 사례 FM/NF 0.982와 LOCF 대비 비율은 같고, 발관 사례 FM/NF는 1.010에서 1.008(0.993–1.023)로, 급변 경로 비율은 FM 0.105→0.107, NF 0.090→0.092로 바뀌었다.
+
 인공호흡기 발관·유지 전체 사례에서 관측값을 해당 시간 격자 분포와 비교한다. `heldout_forecast_test_grid.csv`의 `all` 행으로 12개 연속 변수별 FM/NF CRPS 비율을 구하고 기하평균을 보고한다. LOCF·확률적 LOCF 대비 비율은 `heldout_forecast_geomean_test_grid.csv`에서 확인한다. 현재 로컬 코호트에서 평가에 선정된 사례는 발관 250건, 유지 4,313건이다. 발관·유지별 결과와 실제 채점 사례 수를 함께 남긴다.
 
 ---
