@@ -424,6 +424,13 @@ svg text{fill:var(--text-secondary);font-size:10px}
 #tip{position:fixed;pointer-events:none;background:var(--surface-1);color:var(--text-primary);border:1px solid var(--grid);
 border-radius:6px;padding:6px 9px;font-size:12px;display:none;z-index:10;box-shadow:0 2px 10px rgba(0,0,0,.18);white-space:nowrap}
 #tip .k{color:var(--text-secondary)}
+#tip table{border-collapse:collapse;margin-top:6px;font-variant-numeric:tabular-nums}
+#tip th,#tip td{padding:3px 6px;text-align:right;border-bottom:1px solid var(--grid)}
+#tip th:first-child{text-align:left}
+#tip tbody tr:last-child>*{border-bottom:none}
+#tip .ext{color:var(--ext)} #tip .mnt{color:var(--mnt)}
+#tip .range{color:var(--text-secondary);font-size:11px}
+#tip .unit{font-weight:400;color:var(--text-secondary)}
 .fcbox{display:flex;flex-wrap:wrap;align-items:center;gap:6px 12px;margin:10px 0 0;padding:8px 10px;border-radius:6px;background:var(--empty);font-size:12px}
 .fcbox button{font:inherit;padding:2px 10px;border-radius:5px;border:1px solid var(--axis);background:var(--surface-1);color:var(--text-primary);cursor:pointer}
 .fcbox button.on{box-shadow:inset 0 0 0 1px var(--text-primary);border-color:var(--text-primary)}
@@ -517,6 +524,44 @@ function show(i){
     dt.sc.scrollLeft=Math.max(0,dt.x(h-24))});
 }
 
+function vitalTooltip(vitals, hour, response, visibleConditions) {
+  const elapsed = response ? hour - response.t0 : 0;
+  const index = elapsed > 0 ? response.times.findIndex(t => t >= elapsed - 1e-6) : -1;
+  const columns = index >= 0 ? visibleConditions : [];
+  const labels = { "0": ["발관", "ext"], "1": ["유지", "mnt"] };
+  const rows = vitals.map(vital => {
+    let observed = null, closest = 1.5;
+    vital.t.forEach((t, i) => {
+      const distance = Math.abs(t - hour);
+      if (distance < closest) { closest = distance; observed = vital.x[i]; }
+    });
+    const forecasts = columns.map(c => response.q[c]?.[vital.label]?.map(row => row[index]));
+    if (observed == null && forecasts.every(f => f?.[1] == null)) return "";
+    const predictions = forecasts.map(f => {
+      if (f?.[1] == null) return "<td>–</td>";
+      const range = f[0] == null || f[2] == null ? "" :
+        ` <span class="range">(${fmt(f[0])}–${fmt(f[2])})</span>`;
+      return `<td><b>${fmt(f[1])}</b>${range}</td>`;
+    }).join("");
+    return `<tr><th scope="row">${vital.label} <span class="unit">${vital.unit}</span></th><td>${fmt(observed)}</td>${predictions}</tr>`;
+  }).join("");
+  if (!rows) return "";
+  const headers = columns.map(c => `<th scope="col" class="${labels[c][1]}">${labels[c][0]}<br><span class="range">중앙값 (10–90%)</span></th>`).join("");
+  return `<table aria-label="Vital sign comparison"><thead><tr><th scope="col">바이탈</th><th scope="col">관측값</th>${headers}</tr></thead><tbody>${rows}</tbody></table>`;
+}
+
+function positionTooltip(event) {
+  tip.style.display = "block";
+  const margin = 8, gap = 14;
+  const { width, height } = tip.getBoundingClientRect();
+  const left = event.clientX + gap + width <= innerWidth - margin ?
+    event.clientX + gap : event.clientX - width - gap;
+  const top = event.clientY + gap + height <= innerHeight - margin ?
+    event.clientY + gap : event.clientY - height - gap;
+  tip.style.left = Math.max(margin, left) + "px";
+  tip.style.top = Math.max(margin, top) + "px";
+}
+
 function draw(P,p,fit){
   // fit: 입실 전체를 한 폭에(개요). 아니면 보이는 폭 = 48시간, 긴 입실은 가로 스크롤(상세). 행 이름은 왼쪽 고정
   const LW=78, VIEW_H=48, n=p.grid.length, T1=Math.max(1,p.los_h);
@@ -572,7 +617,6 @@ function draw(P,p,fit){
   // 십자선 + 툴팁
   const cross=el("line",{y1:2,y2:y-14,stroke:"var(--text-primary)","stroke-width":0.8,opacity:0},svg);
   const hit=el("rect",{x:0,y:0,width:W,height:y,fill:"transparent"},svg);
-  function near(v,h){let best=null,bd=1.5;v.t.forEach((t,k)=>{const dd=Math.abs(t-h);if(dd<bd){bd=dd;best=v.x[k]}});return best}
   hit.addEventListener("mousemove",ev=>{
     const r=svg.getBoundingClientRect(), h=Math.max(0,Math.min(T1,(ev.clientX-r.left-PAD/2)/pxh));
     const k=Math.max(0,Math.min(n-1,Math.round(h)));cross.setAttribute("x1",x(h));cross.setAttribute("x2",x(h));cross.setAttribute("opacity",1);
@@ -580,14 +624,12 @@ function draw(P,p,fit){
     cross.setAttribute("stroke",why?"var(--flag)":"var(--text-primary)");cross.setAttribute("stroke-width",why?2:0.8);
     hit.style.cursor=why?"not-allowed":(M.forecast&&FC&&FC.p===p?"crosshair":(fit?"pointer":""));
     const a=p.A[k];
+    const forecast=FC&&FC.p===p?FC.res:null;
     tip.innerHTML=(why?`<b style="color:var(--flag)">예측 불가</b> · ${why}<br>`:"")+`<b>입실 후 ${hhmm(h)}</b><br><span class="k">급변 점수 A</span> ${fmt(a,2)}${a!=null&&a>M.thr?" · <b>급변</b>":""}`
       +`<br><span class="k">호흡 지원</span> ${M.states[p.support[k]]}`
-      +vit.map(v=>{const b=near(v,h);let fs="";
-        if(!fit&&FC&&FC.p===p&&FC.res){const t0=FC.res.t0,j=FC.res.times.findIndex(s=>s>=h-t0-1e-6);
-          if(h>t0&&j>=0)fs=conds().map(c=>{const f=FC.res.q[c][v.label];
-            return f&&f[1][j]!=null?` <span class="k">${c==="0"?"발관":"유지"}</span> ${fmt(f[1][j],1)} (${fmt(f[0][j],1)}–${fmt(f[2][j],1)})`:""}).join("")}
-        return b==null&&!fs?"":`<br><span class="k">${v.label}</span> ${b==null?"–":fmt(b,1)} ${v.unit}${fs}`}).join("");
-    tip.style.display="block";const tx=ev.clientX+14;tip.style.left=(tx+260>innerWidth?ev.clientX-270:tx)+"px";tip.style.top=(ev.clientY+12)+"px"});
+      +vitalTooltip(vit,h,forecast,forecast?conds():[]);
+    positionTooltip(ev);
+  });
   hit.addEventListener("mouseleave",()=>{tip.style.display="none";cross.setAttribute("opacity",0)});
   return {svg,sc,hit,x,pxh,PAD,y,rows,title,fit};
 }
