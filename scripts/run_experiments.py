@@ -22,6 +22,7 @@ TRAIN = (
 )
 DIRECT = ("--strategy", "--cfg-drop", "0.1")
 FM = ("--generator", "fm", "--fm-arch", "mix", "--fm-prior", "locf")
+EXT_WEIGHT = 15.0  # Extubation is about 6% of training cases; weight 15 brings it near half.
 EVAL = ("--grid", "--samples", "100", "--batch-size", "8", "--max-history", "1536")
 
 
@@ -59,6 +60,9 @@ def main(argv: list[str] | None = None) -> int:
                         help="Run only this encoder with --compare-history-encoders.")
     parser.add_argument("--grafiti-nf-fm", action="store_true",
                         help="Train and evaluate NF and FM with the original GraFITi graph encoder.")
+    parser.add_argument("--exp2-references", action="store_true",
+                        help="Add experiment 2 references on validation: the decision-free FM without conditioning, "
+                             "state-constrained conditioning, and an extubation-weighted base for post-hoc methods.")
     parser.add_argument("--dry-run", action="store_true", help="Print commands without writing files.")
     args = parser.parse_args(argv)
     device = ("--device", args.device)
@@ -69,7 +73,7 @@ def main(argv: list[str] | None = None) -> int:
         if not args.dry_run:
             subprocess.run(full, cwd=ROOT, check=True)
 
-    if sum((args.sweep_fm_generation, args.compare_history_encoders, args.grafiti_nf_fm)) > 1:
+    if sum((args.sweep_fm_generation, args.compare_history_encoders, args.grafiti_nf_fm, args.exp2_references)) > 1:
         parser.error("Choose a single comparison mode.")
     if args.history_encoder and not args.compare_history_encoders:
         parser.error("--history-encoder requires --compare-history-encoders.")
@@ -94,6 +98,35 @@ def main(argv: list[str] | None = None) -> int:
                     "--history-encoder", encoder, *device)
             if args.through != "train":
                 run("-m", "ventflow.evaluate", "--run", name, "--split", "val", *EVAL, *device)
+        return 0
+
+    if args.exp2_references:
+        if not args.dry_run and (not complete_run("exp2_fm_base") or not GP.is_file()):
+            parser.error("--exp2-references requires exp2_fm_base and its GP noise settings")
+        gp_args = ("--fm-noise", "gp", "--fm-noise-params", str(GP))
+        weighted = f"exp2_fm_base_w{EXT_WEIGHT:g}"
+        guided = f"exp2_guided_w{EXT_WEIGHT:g}"
+        if not complete_run(weighted):
+            run("-m", "ventflow.train", "--run", weighted, *TRAIN, *FM, *gp_args,
+                "--ext-weight", f"{EXT_WEIGHT:g}", "--history-encoder", "transformer", *device)
+        if not complete_run(guided, "classifier.pt"):
+            run("-m", "ventflow.guidance.train_classifier", "--base", weighted, "--run", guided,
+                "--epochs", "10", "--max-history", "1536", *device)
+        if args.through == "train":
+            return 0
+        common = ("-m", "ventflow.evaluate", "--split", "val", *EVAL, *device)
+        # Re-run the two original arms too: the first-hour filter now accepts death at +1h, and every arm
+        # writes per-case Brier so the summary can compare methods on the same cases.
+        run(*common, "--run", "re_v21")
+        # Direct conditioning already takes the decision as input; without the first-hour filter it keeps
+        # reintubation within the first hour, which about 1.6% of actual extubations show.
+        run(*common, "--run", "re_v21", "--no-filter")
+        # The decision-free model generates without any decision: the reference for the effect of conditioning.
+        run(*common, "--run", "exp2_fm_base")
+        for base, classifier in (("exp2_fm_base", "exp2_guided"), (weighted, guided)):
+            run(*common, "--run", base, "--constrained")
+            run(*common, "--classifier", classifier, "--proposals", "200", "--w", "1")
+        run("scripts/summarize_exp2.py", "--split", "val")
         return 0
 
     required = (

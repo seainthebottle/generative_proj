@@ -55,6 +55,28 @@ python -m ventflow.evaluate --classifier exp2_guided --split val --grid --sample
 
 `heldout_state_brier_val_grid.csv`의 실제 발관(`extubation`) 행에서 0–1h, 0–6h, 12–24h Brier skill을 비교한다. 기준선은 검증 분할의 시간별 발관 후 관측 상태 비율이다. 현재 로컬 코호트에서 평가에 선정된 발관 사례는 311건이다. Guidance의 폐기율·ESS와 실제 채점 사례 수를 함께 기록한다.
 
+기준선은 관찰된 결정(발관)과 그 분할의 시간별 상태 비율을 이미 안다. 따라서 skill이 0 근처라는 것은 결정 조건화의 효과가 없다는 뜻이 아니라, 결정 이상으로 환자별 차이를 거의 구분하지 못했다는 뜻이다. 결정 조건화의 효과는 결정 없이 생성한 행과의 차이로 읽는다. 사후 재추출과 direct conditioning은 둘 다 첫 시간 상태가 결정과 모순인 표본을 버리므로(direct는 정합성 필터, 재추출은 guidance 거부) 첫 상태 규칙은 이미 같다.
+
+### 실험 2 기준 비교 · 결정 없는 생성과 발관 가중 학습
+
+```powershell
+python scripts/run_experiments.py --exp2-references
+```
+
+이 명령은 `exp2_fm_base_w15`(결정 없는 FM, 발관 손실 가중 15)와 그 분류기 `exp2_guided_w15`를 학습하고, 검증 분할에서 다음 네 조건을 평가한 뒤 `scripts/summarize_exp2.py`로 `outputs/exp2_summary_val.csv`에 모은다.
+
+| 조건 | 출력 |
+|---|---|
+| 결정 없이 생성(조건화 없음) | `outputs/exp2_fm_base/heldout_state_brier_val_grid.csv` |
+| Direct conditioning, 첫 시간 필터 없음 | `outputs/re_v21/heldout_state_brier_val_nofilter_grid.csv` |
+| 상태 제약 조건화 | `outputs/exp2_fm_base/heldout_state_brier_val_constrained_grid.csv` |
+| 상태 제약 조건화, 발관 가중 15 | `outputs/exp2_fm_base_w15/heldout_state_brier_val_constrained_grid.csv` |
+| 사후 재추출, 발관 가중 15 | `outputs/exp2_guided_w15/heldout_state_brier_val_grid.csv` |
+
+가중 모델의 분류기 guidance는 기반의 `ext_weight`로 분류기 odds를 보정한다(`guidance/sampler.py`). 사후 재추출은 표본을 모두 버린 사례가 채점에서 빠지므로 사례 수(`patients`)를 함께 확인한다.
+
+기존 두 조건(`re_v21`, `exp2_guided`)도 다시 평가한다. 첫 시간 정합성 필터가 +1h 사망 표본을 결정과 모순으로 버리던 문제를 고쳤고(사망 표본의 support_state 칸이 직전 상태 4로 채워져 발관과 모순으로 판정됐다), 모든 평가가 사례별 Brier(`heldout_state_brier_cases_*.csv`)와 환자 단위 bootstrap 구간(`skill_lo`, `skill_hi`)을 남긴다. 요약은 각 조건의 자기 사례 기준 표(`outputs/exp2_summary_val.csv`)와, 모든 조건이 채점한 공통 사례에서 direct conditioning 대비 skill 차이와 짝지은 bootstrap 구간을 낸 표(`outputs/exp2_summary_common_val.csv`)다.
+
 ### 실험 2 추가 비교 · 생성 중 생리 변수 classifier guidance
 
 기존 FM 학습은 그대로 완료한다. `exp2_fm_base`와 `re_v21` 체크포인트가 준비되면 아래 명령으로
