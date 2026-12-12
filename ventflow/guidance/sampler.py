@@ -2,7 +2,7 @@
 
 목표 분포 p(Y | H, a) ∝ p(Y | H) · p_φ(a | H, Y)^w (w = 1이 Bayes 규칙, 평가 기본값).
 1. 기반 모델 p(Y | H)에서 제안 표본 M개를 뽑는다(사례 질의 + 분류기 격자 + 첫 1시간 support_state).
-2. 정합성 필터: 첫 1시간 support_state가 전략과 모순되면(a = 0인데 침습 환기 4, a = 1인데 4가 아님) 버린다.
+2. 정합성 필터: 첫 1시간 support_state가 전략과 모순되면(a = 0인데 침습 환기 4, a = 1인데 4가 아님) 버린다. +1h 사망은 두 전략 모두와 맞다.
 3. 남은 표본의 가중치 p_φ(a | H, Y)^w로 N개를 복원 재표집한다.
 
 사례별 진단:
@@ -19,6 +19,7 @@ from time import perf_counter
 import numpy as np
 import torch
 
+from ventflow.generation import first_hour_ok, first_hour_pairs
 from ventflow.models import ForecastModel, collate_examples
 from ventflow.models.batch import CaseExample
 
@@ -69,7 +70,8 @@ class GuidedSampler:
         self.logit_shift = -float(np.log(base_ext_weight))  # 분류기 logit은 유지(1)의 log odds
         self.var_codes = [fs.out_codes[v] for v in variables]
         self.ss_code = fs.out_codes["support_state"]
-        self.pairs = grid_pairs(self.var_codes) + [(1.0, self.ss_code)]
+        self.first = first_hour_pairs(fs)  # +1h support_state(와 death): 정합성 필터
+        self.pairs = grid_pairs(self.var_codes) + self.first
         self.T, self.V = len(GRID_HOURS), len(self.var_codes)
 
     @torch.no_grad()
@@ -95,11 +97,11 @@ class GuidedSampler:
             logit = logit + self.logit_shift
             a = torch.as_tensor(np.asarray(strategies[s : s + B]), device=logit.device)
             logp = StrategyClassifier.log_prob(logit, a.unsqueeze(0).expand(M, -1)).cpu().numpy()  # [M, B]
-            ss1 = self.fs.to_raw("support_state", picked[..., -1].cpu().numpy())  # [M, B]
+            first = picked[..., self.T * self.V :].cpu().numpy()  # [M, B, 1 or 2]
             props_np = props.cpu().numpy()
             for b, ex in enumerate(chunk):
                 ab = int(a[b])
-                ok = ss1[:, b] < 4 if ab == 0 else ss1[:, b] == 4
+                ok = first_hour_ok(self.fs, first[:, b], ab)
                 p_a = np.exp(logp[:, b])
                 p_ext = float(np.mean(p_a if ab == 0 else 1.0 - p_a))
                 w = np.where(ok, np.exp(cfg.w * logp[:, b]), 0.0)
@@ -224,7 +226,6 @@ class CFGSampler:
     def sample(self, examples: list[CaseExample], strategies, seed: int) -> tuple[list[np.ndarray], list[dict]]:
         from dataclasses import replace
 
-        from ventflow.generation import consistent_first_hour
 
         from .grid import ensure_queries
 
@@ -235,7 +236,7 @@ class CFGSampler:
             for s in range(0, len(examples), self.batch_size):
                 chunk = examples[s : s + self.batch_size]
                 a = [int(x) for x in strategies[s : s + len(chunk)]]
-                prep = [ensure_queries(ex, [(1.0, self.ss_code)]) for ex in chunk]
+                prep = [ensure_queries(ex, first_hour_pairs(self.fs)) for ex in chunk]
                 exs = [replace(p[0], strategy=ab) for p, ab in zip(prep, a)]
                 batch = collate_examples(exs, max_queries=None, max_history=self.max_history,
                                          pad_multiple=64).to(self.device)
@@ -247,8 +248,7 @@ class CFGSampler:
                 lr = torch.cat(lr).double().numpy()  # [M, B]
                 M = samp.shape[0]
                 for b, ex in enumerate(chunk):
-                    ss1 = self.fs.to_raw("support_state", samp[:, b, prep[b][1][0]])
-                    ok = consistent_first_hour(ss1, a[b])
+                    ok = first_hour_ok(self.fs, samp[:, b, prep[b][1]], a[b])
                     logw = (self.w - 1.0) * lr[:, b]
                     wts = np.zeros(M)
                     if ok.any():

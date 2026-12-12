@@ -87,3 +87,16 @@ def test_summarize_bootstrap_interval_and_geomean():
     assert hr.crps_vs_lvr == 0.625
     g = geo[(geo.baseline == "crps_vs_lv") & (geo.band == "all")].iloc[0]
     assert g.geomean == 0.5 and g.vars == 2  # death는 연속 생리값 기하평균에서 빠진다
+
+
+def test_skill_bootstrap_interval_contains_point_estimate():
+    import pandas as pd
+
+    from ventflow.evaluate import skill_with_ci
+
+    rng = np.random.default_rng(0)
+    per_case = pd.DataFrame({"subject_id": np.repeat(np.arange(40), 2),
+                             "brier": rng.uniform(0.1, 0.3, 80), "brier_base": rng.uniform(0.2, 0.4, 80)})
+    skill, lo, hi = skill_with_ci(per_case, n_boot=500, seed=1)
+    assert lo < skill < hi
+    assert np.isnan(skill_with_ci(per_case, n_boot=0)[1])

@@ -361,12 +361,11 @@ def state_brier(pred: np.ndarray, obs: np.ndarray) -> np.ndarray:
     return np.where(np.isfinite(obs), b, np.nan)
 
 
-def summarize_state_brier(items: list[dict], min_cell: int = 10) -> pd.DataFrame:
-    """관찰된 전략 × 시간대별 6상태 범주 Brier(환자 평균)와 기준선.
+def state_brier_cases(items: list[dict]) -> pd.DataFrame:
+    """사례 × 시간대별 6상태 범주 Brier와 기준선(관측을 아는 시간대가 없는 사례는 뺀다).
 
-    상태 번호 사이 거리를 쓰지 않는다(CRPS는 0과 4 사이 중간값(2·3)을 내면 손해가 작아, 실제로 드문 NIV를
-    섞어 낸 예측이 점수에서 유리하다). 기준선은 같은 분할·전략·시각의 관측 상태 비율을 모든 사례에 똑같이
-    내는 예측이다(그 분할 자체에서 구하므로 기준선에 약간 유리하다). skill = 1 − brier / brier_base.
+    기준선은 같은 분할·전략·시각의 관측 상태 비율을 모든 사례에 똑같이 내는 예측이다(그 분할 자체에서
+    구하므로 기준선에 약간 유리하다). 결정을 이미 아는 기준이라 skill은 결정 이상의 환자별 구분을 잰다.
     """
     rows = []
     for a, name in ((0, "extubation"), (1, "maintain")):
@@ -376,6 +375,7 @@ def summarize_state_brier(items: list[dict], min_cell: int = 10) -> pd.DataFrame
         pred = np.stack([x["st_pred"] for x in it])  # [N, 24, 6]
         obs = np.stack([x["st_obs"] for x in it])  # [N, 24]
         subj = np.array([x["subject_id"] for x in it])
+        case = np.array([x.get("case", -1) for x in it])
         known = np.isfinite(obs)
         clim = np.stack([[(obs[known[:, h], h] == k).mean() if known[:, h].any() else np.nan
                           for k in range(N_STATES6)] for h in range(HOURS)])  # [24, 6]
@@ -386,21 +386,56 @@ def summarize_state_brier(items: list[dict], min_cell: int = 10) -> pd.DataFrame
             hm = (hours > lo) & (hours <= hi)
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore", RuntimeWarning)  # 관측을 모르는 시간대만 있는 사례(아래에서 뺀다)
-                per_case = pd.DataFrame({"subject_id": subj,
+                per_case = pd.DataFrame({"action": name, "band": band, "case": case, "subject_id": subj,
                                          "brier": np.nanmean(b_model[:, hm], axis=1),
                                          "brier_base": np.nanmean(b_base[:, hm], axis=1),
                                          "n": known[:, hm].sum(1)})
-            per_case = per_case[per_case.n > 0]
+            rows.append(per_case[per_case.n > 0])
+    cols = ["action", "band", "case", "subject_id", "brier", "brier_base", "n"]
+    return pd.concat(rows, ignore_index=True) if rows else pd.DataFrame(columns=cols)
+
+
+def skill_with_ci(per_case: pd.DataFrame, n_boot: int = 0, seed: int = 7) -> tuple[float, float, float]:
+    """환자 평균 Brier로 낸 skill = 1 − brier / brier_base와 환자 단위 bootstrap 95% 구간(n_boot = 0이면 NaN)."""
+    pm = per_case.groupby("subject_id")[["brier", "brier_base"]].mean()
+    skill = float(1 - pm.brier.mean() / pm.brier_base.mean()) if pm.brier_base.mean() > 0 else float("nan")
+    if n_boot <= 0 or len(pm) < 2:
+        return skill, float("nan"), float("nan")
+    b, base = pm.brier.to_numpy(), pm.brier_base.to_numpy()
+    idx = np.random.default_rng(seed).integers(0, len(pm), size=(n_boot, len(pm)))
+    boot = 1 - b[idx].mean(1) / base[idx].mean(1)
+    lo, hi = np.percentile(boot, [2.5, 97.5])
+    return skill, float(lo), float(hi)
+
+
+def summarize_state_brier(items: list[dict], min_cell: int = 10, n_boot: int = 0, seed: int = 7) -> pd.DataFrame:
+    """관찰된 전략 × 시간대별 6상태 범주 Brier(환자 평균)와 기준선, skill과 환자 단위 bootstrap 구간.
+
+    상태 번호 사이 거리를 쓰지 않는다(CRPS는 0과 4 사이 중간값(2·3)을 내면 손해가 작아, 실제로 드문 NIV를
+    섞어 낸 예측이 점수에서 유리하다). 기준선은 state_brier_cases를 본다.
+    """
+    cases = state_brier_cases(items)
+    rows = []
+    actions = [name for a, name in ((0, "extubation"), (1, "maintain")) if any(x["action"] == a for x in items)]
+    for name in actions:
+        for band, _, _ in STATE_BANDS:
+            per_case = cases[(cases.action == name) & (cases.band == band)]
             n_pt = per_case.subject_id.nunique()
             if n_pt < min_cell:
                 rows.append({"action": name, "band": band, "patients": f"<{min_cell}", "case_hours": None,
-                             "brier": None, "brier_base": None, "skill": None})
+                             "brier": None, "brier_base": None, "skill": None, "skill_lo": None, "skill_hi": None})
                 continue
             pm = per_case.groupby("subject_id")[["brier", "brier_base"]].mean().mean()
+            skill, lo, hi = skill_with_ci(per_case, n_boot, seed)
             rows.append({"action": name, "band": band, "patients": int(n_pt), "case_hours": int(per_case.n.sum()),
                          "brier": round(float(pm.brier), 4), "brier_base": round(float(pm.brier_base), 4),
-                         "skill": round(float(1 - pm.brier / pm.brier_base), 4) if pm.brier_base > 0 else None})
+                         "skill": _round_or_none(skill), "skill_lo": _round_or_none(lo),
+                         "skill_hi": _round_or_none(hi)})
     return pd.DataFrame(rows)
+
+
+def _round_or_none(x: float, digits: int = 4):
+    return round(x, digits) if np.isfinite(x) else None
 
 
 def summarize_hourly_states(items: list[dict], min_cell: int = 10) -> pd.DataFrame:
@@ -676,6 +711,7 @@ def main(argv=None) -> int:
                 if met_df is not None:
                     rows.append(met_df)
                 event_rows += ev_rows
+                hs["case"] = int(pos[s + b])
                 hourly_items.append(hs)
         bar.update(len(orig))  # 이 묶음의 생성·채점이 끝난 뒤
     bar.close()
@@ -763,8 +799,10 @@ def main(argv=None) -> int:
             cols = [c for c in ("action", "kind", "pair", "pairs", "obs_corr", "gen_corr", "sd_diff_ratio",
                                 "obs_joint", "gen_joint", "obs_persist", "gen_persist") if c in pr_df]
             print(pr_df[pr_df.action != "all"][cols].to_string(index=False))
-    sb_df = summarize_state_brier(hourly_items)
+    sb_df = summarize_state_brier(hourly_items, n_boot=args.n_boot, seed=args.seed)
     sb_df.to_csv(run / f"heldout_state_brier_{args.split}{suffix}.csv", index=False)
+    # 사례별 값: 방법끼리 같은 사례만 골라 짝지어 비교할 수 있게 남긴다(scripts/summarize_exp2.py)
+    state_brier_cases(hourly_items).to_csv(run / f"heldout_state_brier_cases_{args.split}{suffix}.csv", index=False)
     with pd.option_context("display.width", 200):
         print("6상태(0..4 support_state, 5 사망) 범주 Brier, 환자 평균: 낮을수록 좋음(0~2). "
               "brier_base = 관측 상태 비율 예측, skill = 1 − brier/brier_base")

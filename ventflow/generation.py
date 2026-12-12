@@ -3,6 +3,8 @@
 같은 H에 전략 a를 조건으로 넣어 생성하고, 첫 1시간 support_state가 전략과 모순되는 표본을 버린다.
 - a = 0(발관)인데 +1h support_state가 4(침습 환기)
 - a = 1(유지)인데 +1h support_state가 4가 아님
++1h에 사망한 표본은 두 전략 모두와 맞는다(상태 제약의 허용 상태 FIRST_ALLOWED와 같은 정의). 사망 표본의
+support_state 칸은 직전 상태(t₀ 직전 = 침습 환기 4)로 채워지므로 death 질의를 함께 봐야 한다.
 부족한 표본은 최대 max_rounds번까지 더 뽑아 채운다. 그래도 모자라면 남은 만큼만 돌려주고(나머지 NaN),
 하나도 없으면 실패로 표시한다. 사례별로 버린 비율(뽑은 표본 중 모순 비율)을 기록한다.
 
@@ -21,9 +23,25 @@ from ventflow.models import ForecastModel, collate_examples
 from ventflow.models.batch import CaseExample
 
 
-def consistent_first_hour(ss1_raw: np.ndarray, strategy: int) -> np.ndarray:
-    """+1h support_state(원래 단위)가 전략과 맞는지."""
-    return ss1_raw < 4 if strategy == 0 else ss1_raw == 4
+def consistent_first_hour(ss1_raw: np.ndarray, strategy: int, dead1: np.ndarray | None = None) -> np.ndarray:
+    """+1h support_state(원래 단위)가 전략과 맞는지. dead1(+1h 사망 여부)이 참이면 전략과 상관없이 맞다."""
+    ok = ss1_raw < 4 if strategy == 0 else ss1_raw == 4
+    return ok if dead1 is None else ok | np.asarray(dead1, dtype=bool)
+
+
+def first_hour_pairs(fs) -> list[tuple[float, int]]:
+    """정합성 판정에 쓰는 +1h 질의: support_state와(있으면) death."""
+    pairs = [(1.0, fs.out_codes["support_state"])]
+    if "death" in fs.out_codes:
+        pairs.append((1.0, fs.out_codes["death"]))
+    return pairs
+
+
+def first_hour_ok(fs, values: np.ndarray, strategy: int) -> np.ndarray:
+    """values [M, 1 or 2]: first_hour_pairs 순서의 +1h 정규화 값. 표본별 정합 여부 [M]."""
+    ss1 = fs.to_raw("support_state", values[:, 0])
+    dead1 = fs.to_raw("death", values[:, 1]) >= 0.5 if values.shape[1] > 1 else None
+    return consistent_first_hour(ss1, strategy, dead1)
 
 
 @dataclass
@@ -38,7 +56,7 @@ class ConditionalSampler:
     def __init__(self, model: ForecastModel, fs, device: torch.device, cfg: FilterConfig = FilterConfig()):
         self.model, self.fs, self.device, self.cfg = model.eval(), fs, device, cfg
         self.conditional = model.cfg.n_strategies > 0
-        self.ss_code = fs.out_codes["support_state"]
+        self.pairs = first_hour_pairs(fs)
 
     @torch.no_grad()
     def sample(self, examples: list[CaseExample], strategies, n: int, seed: int) -> tuple[list[np.ndarray], list[dict]]:
@@ -54,7 +72,7 @@ class ConditionalSampler:
         for s in range(0, len(examples), cfg.batch_size):
             chunk = examples[s : s + cfg.batch_size]
             strat = [None] * len(chunk) if not self.conditional else [int(a) for a in strategies[s : s + len(chunk)]]
-            prep = [ensure_queries(ex, [(1.0, self.ss_code)]) for ex in chunk]
+            prep = [ensure_queries(ex, self.pairs) for ex in chunk]
             exs = [replace(p[0], strategy=a) if a is not None else p[0] for p, a in zip(prep, strat)]
             batch = collate_examples(exs, max_queries=None, max_history=cfg.max_history, pad_multiple=64).to(self.device)
             kept = [[] for _ in chunk]
@@ -70,8 +88,7 @@ class ConditionalSampler:
                         kept[b].append(samp[:, b, :q])
                         n_ok[b] += n
                         continue
-                    ss1 = self.fs.to_raw("support_state", samp[:, b, prep[b][1][0]])
-                    ok = consistent_first_hour(ss1, strat[b])
+                    ok = first_hour_ok(self.fs, samp[:, b, prep[b][1]], strat[b])
                     n_ok[b] += int(ok.sum())
                     kept[b].append(samp[ok, b, :q] if cfg.enabled else samp[:, b, :q])
                 if all(sum(len(k) for k in kb) >= n for kb in kept):

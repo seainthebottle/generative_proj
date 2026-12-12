@@ -40,6 +40,10 @@ def test_consistent_first_hour():
     ss = np.array([0, 1, 2, 3, 4])
     assert consistent_first_hour(ss, 0).tolist() == [True, True, True, True, False]
     assert consistent_first_hour(ss, 1).tolist() == [False, False, False, False, True]
+    # +1h 사망 표본은 support_state 칸이 직전 상태(침습 환기 4)로 채워져도 두 전략 모두와 맞다
+    dead = np.array([False, False, False, False, True])
+    assert consistent_first_hour(ss, 0, dead).tolist() == [True, True, True, True, True]
+    assert consistent_first_hour(np.array([0, 4]), 1, np.array([True, False])).tolist() == [True, True]
 
 
 def test_filter_keeps_only_consistent_samples_and_reports_discard():
@@ -160,7 +164,8 @@ def test_discrete_state_model_through_filter_and_scoring(arch):
         raw_ss = fs.to_raw("support_state", smp[ok][:, x.query_var == SS])
         assert np.isin(raw_ss, [0, 1, 2, 3, 4]).all()
         first = smp[ok][:, (x.query_var == SS) & (x.query_time == 1.0)][:, 0] + 3.0
-        assert consistent_first_hour(first, e.strategy).all()
+        dead1 = smp[ok][:, (x.query_var == OUT.index("death")) & (x.query_time == 1.0)][:, 0] >= 0.5
+        assert consistent_first_hour(first, e.strategy, dead1).all()
         dq = x.query_var == OUT.index("death")
         dd = smp[ok][:, dq][:, np.argsort(x.query_time[dq])]
         assert (np.diff(dd, axis=1) >= 0).all()

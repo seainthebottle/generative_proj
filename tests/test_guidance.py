@@ -80,9 +80,10 @@ def test_fit_temperature_recovers_scale():
 
 
 # ----------------------------------------------------------------------------- 표집
-def _fs(ss_center=0.0, ss_scale=1.0):
+def _fs(ss_center=0.0, ss_scale=1.0, death_center=0.0, death_scale=1.0):
     sc = {v: TR.Scaler(0.0, 1.0, v != "death") for v in OUT}
     sc["support_state"] = TR.Scaler(ss_center, ss_scale, True)
+    sc["death"] = TR.Scaler(death_center, death_scale, death_scale != 1.0)
     return FeatureSpace(hist_vars=[f"h{i}" for i in range(6)], out_vars=OUT, out_scalers=sc)
 
 
@@ -108,7 +109,8 @@ def test_guidance_shifts_samples_and_reports_diagnostics():
     # support_state를 항상 4(침습 환기)로 만들어 유지(a=1) 표본은 필터를 모두 통과하게 한다
     from ventflow.models import collate_examples
 
-    s = _sampler(_fs(ss_center=4.0, ss_scale=1e-3), n_proposals=300, n_out=200, chunk=100)
+    # death도 항상 0(생존)으로 둔다: +1h 사망 표본은 두 전략 모두와 맞아 필터를 통과하기 때문이다
+    s = _sampler(_fs(ss_center=4.0, ss_scale=1e-3, death_scale=1e-3), n_proposals=300, n_out=200, chunk=100)
     # 분류기 격자 질의를 사례 질의에 미리 넣어, 돌려받는 표본에서 격자 hr를 직접 비교한다
     ex = [ensure_queries(e, s.pairs)[0] for e in make_examples(3, seed=5)]
     out1, d1 = s.sample(ex, [1, 1, 1], seed=0)

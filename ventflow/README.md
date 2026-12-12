@@ -34,7 +34,7 @@ outputs/<run>/ (체크포인트, 지표, 화면, 버전 관리 제외)
 | [train.py](train.py) | **학습 CLI.** `data/m1/`, `data/m2/`를 읽어 사례를 조립하고 모델을 학습한 뒤 `outputs/<run>/model.pt`와 `report.json`을 저장한다. `--strategy`(결정 $a$를 조건으로 넣는 direct conditioning), `--discrete-states`(support_state·death를 이산 상태 사슬로), `--treat-chain`(시간별 treatment 사슬), `--generator`(연속값 generator NF/FM 선택), `--fm-arch`(FM velocity 구조 attn/mix), `--fm-prior`(FM base noise 중심 none/locf), `--fm-noise`·`--fm-noise-params`(FM base noise 공분산 iid/gp), `--cfg-drop`(NF·FM의 classifier-free guidance 학습), `--treat-inputs`($t_0$ 이전 treatment를 이력 토큰으로), `--abrupt*`(급변 점수 조건), `--derived-inputs`(유도 지표 이력), `--query-self-attn`(예전 질의 self-attention 구조) 등을 받는다. |
 | [fit_fm_noise.py](fit_fm_noise.py) | **CLI.** FM 상관 base noise(`--fm-noise gp`)의 모수 추정. 학습한 FM mix 모델의 평균 head로 학습 분할의 조건부 잔차를 계산하고, 같은 사례·같은 변수 짝의 잔차 상관을 시간 차이별로 모아 변수마다 $(1-\eta_v)[\rho_v + (1-\rho_v)e^{-\Delta t/\ell_v}]$(nugget + 사례 공통 성분 + 시간 AR(1))를 맞춘다. `--cross`면 같은 시각의 변수 간 잔차 상관 행렬 $R$도 추정한다(모델은 $R^{1/2}$로 변수별 GP를 섞는다, linear model of coregionalization). `outputs/<run>/fm_noise.json`을 쓰고, train.py가 `--fm-noise-params`로 읽는다. |
 | [evaluate.py](evaluate.py) | **평가 CLI.** 학습한 모델을 검증(`--split test`이면 테스트) 분할에서 채점하고 LOCF·확률적 LOCF 기준선과 비교한다. `--grid`는 1시간 격자 생성으로 상태·event 지표를, 기본 모드는 실제 측정 시각에서 연속 지표를 낸다. `--classifier`(classifier guidance), `--constrained`(state-constrained conditioning), `--cfg-w`(CFG 세기), `--treat-w`(처치 guidance 세기), `--fix-treat`(실제 처치 고정), `--propensity`·`--positivity-min`(positivity 범위 제한), `--n-boot`(환자 단위 bootstrap) 등을 받는다. 결과는 `outputs/<run>/` 아래 CSV·JSON이다. |
-| [generation.py](generation.py) | 결정 조건 모델의 생성과 정합성 필터. 같은 $H$에 결정 $a$를 넣어 생성하고, 첫 1시간 support_state가 결정과 모순되는 표본(extubation인데 침습 환기, 유지인데 침습 환기 아님)을 버린 뒤 다시 뽑아 채운다. 사례별 버린 비율을 기록한다. `evaluate.py`와 `review/`가 쓴다. |
+| [generation.py](generation.py) | 결정 조건 모델의 생성과 정합성 필터. 같은 $H$에 결정 $a$를 넣어 생성하고, 첫 1시간 support_state가 결정과 모순되는 표본(extubation인데 침습 환기, 유지인데 침습 환기 아님, 단 +1h 사망은 두 결정 모두와 맞음)을 버린 뒤 다시 뽑아 채운다. 사례별 버린 비율을 기록한다. `evaluate.py`와 `review/`가 쓴다. |
 
 ## 3. `config/`: 설정
 
@@ -85,6 +85,7 @@ outputs/<run>/ (체크포인트, 지표, 화면, 버전 관리 제외)
 | [models/generator.py](models/generator.py) | 연속값 generator의 공통 인터페이스 `ContinuousGenerator`(`loss`·`decode`·`guidance_log_ratio`)와 등록부(`register`, `build_generator`). NF와 FM은 이 인터페이스만 달리 구현하므로 NF 대 FM 비교는 연속값 generator만 다른 비교다. |
 | [models/nf.py](models/nf.py) | NF 연속값 generator `ProFITiFlow`("nf"): ProFITi conditional triangular normalizing flow. 블록은 조건부 affine → SITA → Shiesh이고, SITA는 행 대각 우세($\sum_j \lvert A_{kj}\rvert < \rho A_{kk}$)로 긴 생성 질의에서도 inverse가 발산하지 않게 한다. 정확한 로그 밀도를 내므로 classifier-free guidance는 밀도 비 재표집(`guidance_log_ratio`)으로 한다. |
 | [models/states.py](models/states.py) | support_state·death를 합친 6상태(0–4, 5 사망)의 시간별 autoregressive 범주 사슬 $p(S_h \mid S_{<h}, H, a)$(`StateDecoder`), 시간별 treatment 사슬 $p(T_h \mid T_{<h}, S, H, a)$(`TreatDecoder`), 처치 채널 사슬(`TherapyDecoder`)과 처치를 generator에 넣는 `TherapyCondition`·`TherapyWindow`(지연·t₀ 대비 변화, FiLM용), 상태 경로를 연속 flow 조건에 넣는 `PathConditioner`, 급변 점수 조건(`AbruptEmbed`, `AbruptFiLM`). 사망은 흡수 상태다. |
+| [models/grafiti.py](models/grafiti.py) | GraFITi 그래프 encoder(Yalavarthi et al., 2024). 채널과 시각을 node로, 관측을 edge로 두고 이웃 attention 층을 쌓아 질의별 조건을 만든다. `train --history-encoder grafiti-original`의 비교용 encoder다. |
 | [models/fm.py](models/fm.py) | 조건부 Flow Matching 연속값 generator. NF와 같은 골격(인코더·조건)을 쓰고 flow 대신 velocity field $v_\theta(y_\tau, \tau; h)$를 학습한다(`cfm_loss`). 생성은 midpoint method 적분(`integrate`)이며, classifier-free guidance와 처치 guidance(처치만 모르는 조건과의 속도 차이를 키움)를 지원한다. `therapy_film`이면 `MixVelocityField`가 처치 표현으로 층마다 FiLM 조절한다. velocity 구조는 `fm_arch`로 고른다. `attn`(`VelocityField`, 예전 기본)은 질의끼리 self-attention해 측정 패턴을 볼 수 있고, `mix`(`MixVelocityField`)는 질의별 pointwise 네트워크가 중심을 정하고 잔차에 거는 유계 선형 mixing이 상관을 맡아 측정 패턴이 중심을 옮기지 못하게 한다. base noise의 공분산은 `fm_noise`로 고른다(`iid` 또는 같은 변수 질의끼리 사례 공통 + 시간 AR(1) 상관을 둔 `gp`, `correlated_noise`). base noise의 중심은 `fm_prior`로 고른다(`none` 또는 마지막 관측값 중심의 `locf`). 이것들을 묶은 `FMGenerator`("fm")가 `ProFITiFlow`와 같은 인터페이스(models/generator.py)로 `ForecastModel`에 붙는다. |
 | [models/training.py](models/training.py) | 학습 루프와 체크포인트. 질의당 평균 NLL 손실, extubation 사례 가중치(`ext_weight`), 검증 NLL early stopping, 성분별 epoch 선택, CPU 텐서 체크포인트 저장·읽기(5.3, 8장). |
 
@@ -98,6 +99,7 @@ outputs/<run>/ (체크포인트, 지표, 화면, 버전 관리 제외)
 | [guidance/grid.py](guidance/grid.py) | 분류기 입력 격자(HR·MAP·RR·SpO₂의 1시간 격자)와 생성 시 필요한 질의 추가. 결정과 직접 얽힌 support_state, FiO₂, 측정 빈도가 결정별로 다른 혈액가스는 넣지 않는다. |
 | [guidance/classifier.py](guidance/classifier.py) | 결정 분류기 $p_\phi(a \mid H, Y)$. 기반 모델의 이력 인코더를 고정하고 attention pooling과 격자 MLP만 학습한다. `n_grid_vars = 0`이면 이력만 보는 propensity 분류기 $p(a \mid H)$다(`propensity_extubation`). |
 | [guidance/train_classifier.py](guidance/train_classifier.py) | **CLI.** 분류기 학습, temperature scaling, 보정 지표(AUROC, log loss, Brier, ECE), 측정 패턴 누출 점검. `--propensity`면 positivity용 $p(a \mid H)$를 학습한다. 산출은 `outputs/<run>/classifier.pt`. |
+| [guidance/physiology.py](guidance/physiology.py) | **CLI.** FM 생성 중 생리 변수 classifier guidance. 경로 위 중간 시점 $\tau$의 생리 변수 격자와 $\tau$를 받아 결정을 예측하는 시간 의존 분류기를 학습하고, 생성 중 그 gradient를 velocity에 더한다(`evaluate --physiology-comparison --physiology-classifier`). |
 | [guidance/sampler.py](guidance/sampler.py) | 결정별 표본 추출기. `GuidedSampler`(classifier guidance: importance resampling + 정합성 필터, ESS·버린 비율 진단), `ConstrainedSampler`(state-constrained conditioning: 첫 시각 상태 분포를 잘라 재정규화), `CFGSampler`(NF의 classifier-free guidance: 정확한 밀도 비로 importance resampling). |
 
 ## 8. `evaluation/`: 지표와 진단
@@ -121,6 +123,7 @@ outputs/<run>/ (체크포인트, 지표, 화면, 버전 관리 제외)
 | [review/__init__.py](review/__init__.py) | 하위 모듈 안내(docstring만). |
 | [review/forecaster.py](review/forecaster.py) | 모델과 무관한 생성 인터페이스 `Forecaster`(이름, 조건 목록, `sample`)와 어댑터 등록(`register`, `load_forecaster`). 새 모델은 이 프로토콜을 구현해 체크포인트의 `architecture` 값에 연결하면 `export.py`를 고치지 않고 화면에 나온다. |
 | [review/context.py](review/context.py) | 검토 화면용 실제 자료 적재와 사례별 표시 자료(원래 단위, $t_0$ 기준 상대 시각). 날짜와 ID는 화면에 넣지 않는다. |
+| [review/experiment_results.py](review/experiment_results.py) | 실험 2의 생리 guidance 비교 네 조건(결정 입력 유무 × gradient 유무)의 집계 결과와 진행 상황을 읽어 화면용 자료로 만든다. |
 | [review/export.py](review/export.py) | **CLI.** 사례 선택 → 모델별·조건별 격자 생성 → event 확률·급변 지수 요약 → `review.html`. `--subjects`로 특정 환자를 고를 수 있으며, 화면에는 P1, P2 같은 번호만 넣는다. |
 | [review/abrupt_view.py](review/abrupt_view.py) | **CLI.** 임의 환자 30명의 입실 전체 급변 점수 히트맵, 호흡 지원 상태, 바이탈(입실 전체 + 48시간 상세). `--serve`면 127.0.0.1 서버가 누른 시점의 발관·유지 24시간 예측 범위를 생성한다. 예측 시점은 기본으로 ICU 입실 후 24시간부터다(`--min-icu-hours`, 코호트는 48시간). 기본 모델은 re_v21이다. 실험 2 체크포인트가 있으면 Forecast에서 모델과 생리 guidance On/Off를 바꾸어 같은 시점의 생리 경과를 비교한다. |
 | [review/early_cases.py](review/early_cases.py) | 뷰어 전용. 고른 입실에 코호트 규칙 중 ICU 입실 후 시간 조건만 줄여 이른 판단 사례를 더하고, 사례별 시간별 상태·처치 비트·처치 채널을 같은 함수로 만든다. 학습·평가 자료는 바꾸지 않는다. |
@@ -132,5 +135,6 @@ outputs/<run>/ (체크포인트, 지표, 화면, 버전 관리 제외)
 |---|---|
 | [../tests/](../tests/) | 합성 입력으로 동작하는 테스트(`synthetic.py`가 가짜 자료를 만든다). 실제 환자 자료 없이 실행된다. |
 | [../scripts/build_code_appendix.py](../scripts/build_code_appendix.py) | 보고서 부록 C(핵심 코드와 각주)를 만드는 스크립트. |
+| [../scripts/summarize_exp2.py](../scripts/summarize_exp2.py) | 실험 2(발관 조건화) 비교군의 발관 사례 state skill·폐기율·ESS를 한 표(`outputs/exp2_summary_<split>.csv`)로 모은다. 기준선은 발관을 이미 아는 관측 상태 비율이다. |
 | [../scripts/compose_checkpoint.py](../scripts/compose_checkpoint.py) | 두 run의 체크포인트에서 상태·처치 사슬과 흐름 성분을 골라 하나의 모델로 합친다(다시 학습하지 않음). 두 성분이 매개변수를 공유하지 않는 모델(`separate_components`)에서만 쓴다. |
 | [../docs/](../docs/) | 보고서(이론 부록 포함), 핵심 코드 부록, 실험 기록. |
