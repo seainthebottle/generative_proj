@@ -156,6 +156,8 @@ def fit(
     cfg: TrainConfig,
     device: torch.device,
     log: Callable[[str], None] = print,
+    *,
+    freeze_path: bool = False,
 ) -> dict:
     """학습하고 검증 NLL이 가장 낮은 epoch의 가중치를 model에 되돌려 놓는다.
 
@@ -168,7 +170,16 @@ def fit(
     (2.3의 epoch별 유지 사례 표집과 dequantization 잡음을 새로 뽑기 위해).
     """
     model.to(device)
-    opt = torch.optim.AdamW(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
+    frozen_modules = ()
+    if freeze_path:
+        if not model.separate_components:
+            raise ValueError("상태·처치 사슬 고정에는 전용 상태 인코더가 필요합니다.")
+        frozen_modules = tuple(module for name, module in model.named_children()
+                               if model.component_of(name + ".") == "path")
+        for module in frozen_modules:
+            module.requires_grad_(False)
+    opt = torch.optim.AdamW((p for p in model.parameters() if p.requires_grad),
+                            lr=cfg.lr, weight_decay=cfg.weight_decay)
     ema = AveragedModel(model, multi_avg_fn=get_ema_multi_avg_fn(cfg.ema_decay)) if cfg.ema_decay else None
     selection_model = ema.module if ema is not None else model
     pin = device.type == "cuda"
@@ -193,6 +204,8 @@ def fit(
     for epoch in range(cfg.epochs):
         t0 = time.time()
         model.train()
+        for module in frozen_modules:
+            module.eval()
         examples = train_examples(epoch) if callable(train_examples) else train_examples
         from tqdm import tqdm
 

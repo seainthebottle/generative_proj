@@ -65,7 +65,7 @@ class ForecastModel(nn.Module):
                 raise ValueError(f"path_arch: {cfg.path_arch}")
             self.states = StateDecoder(cfg) if cfg.path_arch == "decoder" else StatePathModel(cfg)
             self.path_cond = PathConditioner(cfg)
-            self.state_encoder = ConditionEncoder(cfg) if cfg.state_encoder else None
+            self.state_encoder = ConditionEncoder(replace(cfg, history_encoder="transformer")) if cfg.state_encoder else None
             if cfg.abrupt_cond and cfg.path_arch != "decoder":
                 raise ValueError("abrupt_cond에는 path_arch='decoder'가 필요합니다.")
             if getattr(cfg, "abrupt_film", False) and not cfg.abrupt_cond:

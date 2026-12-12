@@ -31,6 +31,7 @@ class ModelConfig:
     horizon_hours: float = 24.0
     # 질의 decoder의 질의 간 self-attention. 키가 없는 예전 체크포인트는 True(위 모듈 설명).
     query_self_attn: bool = True
+    history_encoder: str = "transformer"
     # 이산 상태 사슬(models/states.py). True이면 support_state·death를 흐름에서 빼고 시간별 범주 사슬로 낸다.
     # 흐름은 그 경로를 조건으로 연속 변수를 낸다. 생성값을 정규화 단위로 돌려주려고 support_state의 중심/척도를 둔다.
     discrete_states: bool = False

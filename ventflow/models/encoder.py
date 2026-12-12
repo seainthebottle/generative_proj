@@ -72,6 +72,33 @@ class QueryCrossLayer(nn.Module):
         return x + self.drop(self.ff(self.n2(x)))
 
 
+class HistoryGraphLayer(nn.Module):
+    """Aggregate measurement edges at their time and variable nodes, then update edges."""
+
+    def __init__(self, cfg: ModelConfig):
+        super().__init__()
+        d = cfg.d_model
+        self.norm = nn.LayerNorm(d)
+        self.gates = nn.Linear(d, 2)
+        self.update = nn.Sequential(nn.Linear(3 * d, cfg.dim_ff), nn.GELU(),
+                                    nn.Dropout(cfg.dropout), nn.Linear(cfg.dim_ff, d))
+
+    @staticmethod
+    def aggregate(edges, weights, ids, size):
+        index = ids.unsqueeze(-1).expand_as(edges)
+        total = edges.new_zeros(edges.shape[0], size, edges.shape[-1])
+        total.scatter_add_(1, index, edges * weights.unsqueeze(-1))
+        mass = weights.new_zeros(weights.shape[0], size).scatter_add_(1, ids, weights)
+        return (total / mass.clamp_min(1e-6).unsqueeze(-1)).gather(1, index)
+
+    def forward(self, edges, time_ids, variables, valid, n_variables):
+        h = self.norm(edges).masked_fill(~valid.unsqueeze(-1), 0)
+        time_weight, var_weight = (self.gates(h).sigmoid() * valid.unsqueeze(-1)).unbind(dim=-1)
+        temporal = self.aggregate(h, time_weight, time_ids, h.shape[1])
+        channel = self.aggregate(h, var_weight, variables, n_variables)
+        return edges + self.update(torch.cat([h, temporal, channel], dim=-1))
+
+
 class ConditionEncoder(nn.Module):
     TYPE_STATIC, TYPE_ANCHOR, TYPE_HIST = 0, 1, 2
 
@@ -96,12 +123,17 @@ class ConditionEncoder(nn.Module):
         self.anchor_proj = nn.Linear(3, d)
         self.type_emb = nn.Embedding(3, d)
 
-        enc_layer = nn.TransformerEncoderLayer(
-            d, cfg.n_heads, cfg.dim_ff, cfg.dropout, batch_first=True, norm_first=True
-        )
-        self.encoder = nn.TransformerEncoder(
-            enc_layer, cfg.n_enc_layers, enable_nested_tensor=False
-        )
+        if cfg.history_encoder == "transformer":
+            enc_layer = nn.TransformerEncoderLayer(
+                d, cfg.n_heads, cfg.dim_ff, cfg.dropout, batch_first=True, norm_first=True
+            )
+            self.encoder = nn.TransformerEncoder(enc_layer, cfg.n_enc_layers, enable_nested_tensor=False)
+        elif cfg.history_encoder == "grafiti":
+            if cfg.n_hist_feats < 1 or cfg.query_self_attn:
+                raise ValueError("GraFITi 이력에는 측정 시각 특성과 독립 미래 질의가 필요합니다.")
+            self.encoder = nn.ModuleList(HistoryGraphLayer(cfg) for _ in range(cfg.n_enc_layers))
+        else:
+            raise ValueError(f"history_encoder: {cfg.history_encoder}")
         self.memory_norm = nn.LayerNorm(d)
 
         self.query_var_emb = nn.Embedding(cfg.n_out_vars, d)
@@ -154,6 +186,15 @@ class ConditionEncoder(nn.Module):
         if self.hist_feat is not None:
             hist = hist + self.hist_feat(batch.hist_feat)
         hist = hist + self.type_emb.weight[self.TYPE_HIST]
+        if self.cfg.history_encoder == "grafiti":
+            # 측정 시각이 같은 이력만 같은 시간 노드를 공유한다. 미래 질의는 그래프에 넣지 않는다.
+            elapsed = batch.hist_feat[..., 0].masked_fill(~batch.hist_mask, float("inf"))
+            ordered, order = elapsed.sort(dim=1)
+            groups = torch.cat([torch.zeros_like(order[:, :1]),
+                                (ordered[:, 1:] != ordered[:, :-1]).long()], dim=1).cumsum(dim=1)
+            time_ids = torch.empty_like(order).scatter_(1, order, groups)
+            for layer in self.encoder:
+                hist = layer(hist, time_ids, batch.hist_var, batch.hist_mask, self.cfg.n_hist_vars + 1)
 
         # 환자마다 환자 특성 1개, 변수별 마지막 관측, 개별 과거 측정 순으로 토큰을 이어 붙여 Transformer의 입력을 만든다.
         tokens = torch.cat([static, anchor, hist], dim=1)
@@ -167,7 +208,7 @@ class ConditionEncoder(nn.Module):
             dim=1,
         )
         # Transformer는 ~valid가 True인 빈 칸을 참조 대상에서 빼고, 실제 토큰끼리 정보를 주고받아 각 토큰의 벡터를 갱신한다.
-        memory = self.encoder(tokens, src_key_padding_mask=~valid)
+        memory = self.encoder(tokens, src_key_padding_mask=~valid) if self.cfg.history_encoder == "transformer" else tokens
         # 이후 예측 질의가 필요한 기록을 골라 읽을 수 있도록 정규화한 토큰 벡터와 유효 표시를 함께 넘긴다.
         return self.memory_norm(memory), valid
 

@@ -53,6 +53,10 @@ def main(argv: list[str] | None = None) -> int:
                         help="Also evaluate the four in-process physiology guidance comparisons on validation.")
     parser.add_argument("--sweep-fm-generation", action="store_true",
                         help="Only compare CFG and integration steps on validation using the existing re_v21 model.")
+    parser.add_argument("--compare-history-encoders", action="store_true",
+                        help="Compare Transformer and GraFITi-style FM histories with the re_v21 path frozen.")
+    parser.add_argument("--history-encoder", choices=("transformer", "grafiti"),
+                        help="Run only this encoder with --compare-history-encoders.")
     parser.add_argument("--dry-run", action="store_true", help="Print commands without writing files.")
     args = parser.parse_args(argv)
     device = ("--device", args.device)
@@ -63,6 +67,10 @@ def main(argv: list[str] | None = None) -> int:
         if not args.dry_run:
             subprocess.run(full, cwd=ROOT, check=True)
 
+    if args.sweep_fm_generation and args.compare_history_encoders:
+        parser.error("Choose a single comparison mode.")
+    if args.history_encoder and not args.compare_history_encoders:
+        parser.error("--history-encoder requires --compare-history-encoders.")
     if args.sweep_fm_generation:
         if not args.dry_run and not complete_run("re_v21"):
             parser.error("--sweep-fm-generation requires the re_v21 checkpoint")
@@ -70,6 +78,20 @@ def main(argv: list[str] | None = None) -> int:
                   "--max-maintain", "1000", *EVAL, *device)
         for options in ((), ("--fm-steps", "32"), ("--cfg-w", "0.75"), ("--cfg-w", "1.25")):
             run(*common, *options)
+        return 0
+
+    if args.compare_history_encoders:
+        if not args.dry_run and (not complete_run("re_v21") or not GP.is_file()):
+            parser.error("--compare-history-encoders requires re_v21 and its GP noise settings")
+        encoders = (args.history_encoder,) if args.history_encoder else ("transformer", "grafiti")
+        for encoder in encoders:
+            name = f"exp_fm_history_{encoder}"
+            if not complete_run(name):
+                run("-m", "ventflow.train", "--run", name, *TRAIN, *DIRECT, *FM,
+                    "--fm-noise", "gp", "--fm-noise-params", str(GP), "--freeze-path-from", "re_v21",
+                    "--history-encoder", encoder, *device)
+            if args.through != "train":
+                run("-m", "ventflow.evaluate", "--run", name, "--split", "val", *EVAL, *device)
         return 0
 
     required = (

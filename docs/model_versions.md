@@ -229,3 +229,15 @@ v5부터 질의 수 구성이 같아 전체 NLL 비교가 가능하다(v3·v4와
   - 이력 증강: `--history-drop 0.1 --history-min-fraction 0.8`
   - EMA: `--ema-decay 0.995`. 학습은 원래 가중치로 진행하고 검증과 체크포인트 선택에는 평균 가중치를 쓴다.
   - 정규화: `--dropout 0.15 --weight-decay 0.0003`
+
+### Transformer와 GraFITi 방식 이력 인코더 비교
+
+`python scripts/run_experiments.py --device cuda --compare-history-encoders`로 두 변형을 각각 학습하고
+같은 검증 분할에서 평가한다. `--through train`을 추가하면 학습까지만 진행한다. 두 모델은 `re_v21`의 상태 인코더와
+상태·처치 사슬을 복사해 고정하며, FM mix 속도장과 GP 잡음의 설정은 동일하게 유지한다.
+GraFITi만 먼저 학습·평가하려면 `--history-encoder grafiti`를 추가한다.
+
+GraFITi 변형은 측정 시각과 관측 변수를 연결하는 이분 그래프를 구성하고, 관측이 있는 연결만 집계한다.
+집계로 갱신한 과거 관측 표현을 기존 질의 cross-attention에 넘긴다. 미래 질의는 그래프 집계에 참여하지 않는다.
+두 `outputs/exp_fm_history_*` 실행에서 발관 0–6시간 및 전체 12–24시간 CRPS와 학습 시간을 비교한다.
+사례당 생성 시간은 `generation_diagnostics_val_grid.csv`의 `generation_seconds_per_case`에 기록한다.

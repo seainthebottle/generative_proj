@@ -31,7 +31,7 @@ from ventflow.features.dataset import (
     sample_cases,
 )
 from ventflow.models import ModelConfig, build_model
-from ventflow.models.training import TrainConfig, fit, save_checkpoint, write_report
+from ventflow.models.training import TrainConfig, fit, load_checkpoint, save_checkpoint, write_report
 
 NS = "datetime64[ns]"
 
@@ -191,6 +191,9 @@ def main(argv=None) -> int:
     ap.add_argument("--max-history", type=int, default=1024)
     ap.add_argument("--d-model", type=int, default=64)
     ap.add_argument("--flow-blocks", type=int, default=3)
+    ap.add_argument("--history-encoder", choices=("transformer", "grafiti"), default="transformer",
+                    help="연속 생성기의 이력 인코더. 전용 상태 인코더는 Transformer를 쓴다.")
+    ap.add_argument("--freeze-path-from", help="이 실행의 상태·처치 사슬을 복사해 고정한다")
     ap.add_argument("--limit-patients", type=int, default=None)
     ap.add_argument("--seed", type=int, default=7)
     ap.add_argument("--ext-weight", type=float, default=1.0,
@@ -255,6 +258,13 @@ def main(argv=None) -> int:
     ap.add_argument("--m1", default=str(PROJECT_ROOT / "data" / "m1"))
     ap.add_argument("--m2", default=str(PROJECT_ROOT / "data" / "m2"))
     args = ap.parse_args(argv)
+    if args.history_encoder == "grafiti" and args.query_self_attn:
+        ap.error("--history-encoder grafiti에는 독립 미래 질의가 필요하다.")
+    if args.freeze_path_from:
+        if not args.discrete_states or args.shared_state_encoder:
+            ap.error("--freeze-path-from에는 전용 상태 인코더를 쓰는 이산 상태 사슬이 필요하다.")
+        if (PROJECT_ROOT / "outputs" / args.freeze_path_from).resolve() == (PROJECT_ROOT / "outputs" / args.run).resolve():
+            ap.error("--freeze-path-from과 --run에는 서로 다른 실행 이름을 사용한다.")
     for name in ("dropout", "history_drop", "ema_decay"):
         if not 0.0 <= getattr(args, name) < 1.0:
             ap.error(f"--{name.replace('_', '-')}는 [0, 1)이어야 한다.")
@@ -389,6 +399,7 @@ def main(argv=None) -> int:
         dropout=args.dropout,
         n_flow_blocks=args.flow_blocks,
         query_self_attn=args.query_self_attn,
+        history_encoder=args.history_encoder,
         generator=args.generator,
         fm_layers=args.fm_layers,
         fm_arch=args.fm_arch,
@@ -421,6 +432,21 @@ def main(argv=None) -> int:
     elif args.treat_drop or args.therapy_film:
         ap.error("--treat-drop·--therapy-film에는 --therapy-chain이 필요하다.")
     model = build_model(cfg_model)
+    if args.freeze_path_from:
+        source, source_extra = load_checkpoint(PROJECT_ROOT / "outputs" / args.freeze_path_from / "model.pt")
+        source_cfg = source.cfg.to_dict()
+        target_cfg = cfg_model.to_dict()
+        diff = sorted(key for key in source_cfg if key != "history_encoder" and source_cfg[key] != target_cfg[key])
+        if source_cfg["treat_drop"] == target_cfg["treat_drop"] == 0.0 and "therapy_groups" in diff:
+            diff.remove("therapy_groups")
+        if diff:
+            ap.error(f"고정할 체크포인트와 구조 설정이 다릅니다: {diff}")
+        if FeatureSpace.from_dict(source_extra["feature_space"]).to_dict() != fs.to_dict():
+            ap.error("고정할 체크포인트와 특성 공간이 다릅니다.")
+        state = model.state_dict()
+        state.update({key: value for key, value in source.state_dict().items() if model.component_of(key) == "path"})
+        model.load_state_dict(state)
+        del source
     cfg = TrainConfig(
         epochs=args.epochs, batch_size=args.batch_size, lr=args.lr, patience=args.patience,
         max_queries=args.max_queries, max_history=args.max_history, seed=args.seed, ext_weight=args.ext_weight,
@@ -428,7 +454,7 @@ def main(argv=None) -> int:
         weight_decay=args.weight_decay, ema_decay=args.ema_decay,
         history_drop=args.history_drop, history_min_fraction=args.history_min_fraction,
     )
-    hist = fit(model, train_examples, val_examples, cfg, device)
+    hist = fit(model, train_examples, val_examples, cfg, device, freeze_path=bool(args.freeze_path_from))
 
     q_counts = [len(e.query_time) for e in val_examples]
     h_counts = [len(e.hist_var) for e in val_examples]
@@ -450,6 +476,8 @@ def main(argv=None) -> int:
         "more_inputs": list(more),
         "history_h": args.history_h,
         "generator": args.generator,
+        "history_encoder": args.history_encoder,
+        "frozen_path_from": args.freeze_path_from,
         "fm_arch": args.fm_arch if args.generator == "fm" else None,
         "fm_prior": args.fm_prior if args.generator == "fm" else None,
         "fm_noise": ({"kind": args.fm_noise, "params": args.fm_noise_params,

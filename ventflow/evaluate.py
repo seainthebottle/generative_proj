@@ -41,6 +41,7 @@ import json
 import warnings
 from dataclasses import replace
 from pathlib import Path
+from time import perf_counter
 
 import numpy as np
 import pandas as pd
@@ -646,11 +647,16 @@ def main(argv=None) -> int:
             chunk = [grid_example(ex, len(fs.out_vars)) for ex in orig]
         else:
             chunk = [ensure_queries(ex, evt_pairs)[0] for ex in orig]
+        generation_start = perf_counter() if extra.get("frozen_path_from") else None
         if sampler is not None:  # 관찰된 전략으로 guidance 생성(7장: 실제 관측된 전략에서 채점)
             per_ex, d = sampler.sample(chunk, [ex.strategy for ex in chunk], seed=args.seed + s)
         else:  # 전략 조건 모델은 관찰된 전략으로 생성 + 정합성 필터. p(Y|H)는 그대로
             strategies = [ex.strategy for ex in chunk] if cond.conditional else None
             per_ex, d = cond.sample(chunk, strategies, args.samples, seed=args.seed + s)
+        if generation_start is not None:
+            seconds_per_case = (perf_counter() - generation_start) / len(chunk)
+            for diag in d:
+                diag["generation_seconds_per_case"] = seconds_per_case
         # p(발관|H): positivity 분류기(--propensity)가 있으면 그 값, 없으면 표집기가 낸 값(guidance·상태 제약)
         diags += [dict(x, case=int(pos[s + b]), observed=int(ex.strategy),
                        p_extubation_given_H=float(p_ext[s + b]) if np.isfinite(p_ext[s + b])

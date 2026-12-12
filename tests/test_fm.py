@@ -471,3 +471,28 @@ def test_physiology_guidance_changes_only_continuous_samples(conditioned):
         assert np.isfinite(yg).all()
         assert not np.allclose(y[:, ~state], yg[:, ~state])
         assert diag["generation_seconds_per_case"] > 0
+
+
+def test_graph_history_reads_queries_independently_and_keeps_path_frozen():
+    torch.manual_seed(7)
+    cfg = _cfg(fm_arch="mix", query_self_attn=False, n_hist_feats=2)
+    source = ForecastModel(cfg).eval()
+    model = ForecastModel(replace(cfg, history_encoder="grafiti")).eval()
+    path_state = {k: value.clone() for k, value in source.state_dict().items()
+                  if source.component_of(k) == "path"}
+    model.load_state_dict({**model.state_dict(), **path_state})
+    train = _examples(8, seed=1, with_state_queries=False)
+    batch = collate_examples(train)
+    memory, valid = model.encoder.encode_history(batch)
+    encoder = model.encoder
+    query = (batch.query_time, batch.query_var, batch.query_mask)
+    full = encoder.condition_queries(memory, valid, *query)
+    subset = encoder.condition_queries(memory, valid, *(tensor[:, :2] for tensor in query))
+    torch.testing.assert_close(full[:, :2], subset, atol=1e-6, rtol=1e-5)
+    torch.testing.assert_close(model.first_state_probs(batch), source.first_state_probs(batch))
+
+    report = fit(model, train, train[:4], TrainConfig(epochs=1, batch_size=4),
+                 torch.device("cpu"), log=lambda _: None, freeze_path=True)
+    assert np.isfinite(report["best_val_nll"])
+    for key, value in path_state.items():
+        torch.testing.assert_close(model.state_dict()[key], value, atol=0.0, rtol=0.0)
