@@ -25,6 +25,7 @@ from torch import nn
 from .batch import ForecastBatch
 from .config import ModelConfig
 from .encoder import ConditionEncoder
+from .grafiti import GraFITiEncoder
 from .generator import ContinuousGenerator, build_generator
 from .states import (DEAD, N_HOURS, N_TX, TX_UNKNOWN, PathConditioner, StateDecoder, StatePathModel, TherapyCondition,
                      TherapyDecoder, TherapyWindow, TreatDecoder, carry_alive, hour_index)
@@ -44,7 +45,8 @@ class ForecastModel(nn.Module):
     def __init__(self, cfg: ModelConfig, generator: ContinuousGenerator | None = None):
         super().__init__()
         self.cfg = cfg
-        self.encoder = ConditionEncoder(cfg)
+        encoder_type = GraFITiEncoder if cfg.history_encoder == "grafiti-original" else ConditionEncoder
+        self.encoder = encoder_type(cfg)
         # 연속값 generator(generator.py의 인터페이스 loss·decode·guidance_log_ratio만 부른다). generator 전용 설정
         # (NF의 n_flow_blocks·sita_*, FM의 fm_*)의 검증과 상태는 generator 안에 있다.
         # 속성 이름은 generator와 무관하게 flow로 두어 성분 구분·체크포인트 키 규칙을 같게 한다
@@ -65,7 +67,8 @@ class ForecastModel(nn.Module):
                 raise ValueError(f"path_arch: {cfg.path_arch}")
             self.states = StateDecoder(cfg) if cfg.path_arch == "decoder" else StatePathModel(cfg)
             self.path_cond = PathConditioner(cfg)
-            self.state_encoder = ConditionEncoder(replace(cfg, history_encoder="transformer")) if cfg.state_encoder else None
+            path_cfg = replace(cfg, history_encoder="transformer") if cfg.history_encoder == "grafiti" else cfg
+            self.state_encoder = encoder_type(path_cfg) if cfg.state_encoder else None
             if cfg.abrupt_cond and cfg.path_arch != "decoder":
                 raise ValueError("abrupt_cond에는 path_arch='decoder'가 필요합니다.")
             if getattr(cfg, "abrupt_film", False) and not cfg.abrupt_cond:
@@ -172,8 +175,13 @@ class ForecastModel(nn.Module):
         time = torch.gather(batch.query_time, 1, perm)
         var = torch.gather(batch.query_var, 1, perm)
         mask = torch.gather(batch.query_mask, 1, perm)
-        memory, memory_valid = self.encoder.encode_history(batch)
-        h = self.encoder.condition_queries(memory, memory_valid, time, var, mask)
+        if isinstance(self.encoder, GraFITiEncoder):
+            h, memory, memory_valid = self.encoder.encode_condition(batch, time, var, mask)
+            if self.cfg.discrete_states and self.state_encoder is None:
+                memory, memory_valid = self.encoder.encode_history(batch)
+        else:
+            memory, memory_valid = self.encoder.encode_history(batch)
+            h = self.encoder.condition_queries(memory, memory_valid, time, var, mask)
         return {"perm": perm, "time": time, "var": var, "mask": mask, "h": h,
                 "memory": memory, "memory_valid": memory_valid}
 

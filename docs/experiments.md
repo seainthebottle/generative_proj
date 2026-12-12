@@ -39,9 +39,9 @@ python -m ventflow.data.therapy
 아래 세 학습 명령은 공통으로 seed 7, 환자당 유지 표집 4건, 60 epoch와 cosine 학습률을 사용한다. 기존 direct FM을 복원했으면 첫 명령을 건너뛴다.
 
 ```bash
-python -m ventflow.train --run re_v21 --strategy --discrete-states --derived-inputs all --history-h 72 --therapy-chain --more-inputs labs,therapy,urine,body --generator fm --fm-arch mix --fm-prior locf --fm-noise gp --fm-noise-params outputs/re_v13/fm_noise_cross.json --cfg-drop 0.1 --epochs 60 --lr-cosine --max-history 1536
-python -m ventflow.train --run exp1_nf_flow --strategy --discrete-states --derived-inputs all --history-h 72 --therapy-chain --more-inputs labs,therapy,urine,body --generator nf --cfg-drop 0.1 --epochs 60 --lr-cosine --max-history 1536
-python -m ventflow.train --run exp2_fm_base --discrete-states --derived-inputs all --history-h 72 --therapy-chain --more-inputs labs,therapy,urine,body --generator fm --fm-arch mix --fm-prior locf --fm-noise gp --fm-noise-params outputs/re_v13/fm_noise_cross.json --epochs 60 --lr-cosine --max-history 1536
+python -m ventflow.train --run re_v21 --history-encoder transformer --strategy --discrete-states --derived-inputs all --history-h 72 --therapy-chain --more-inputs labs,therapy,urine,body --generator fm --fm-arch mix --fm-prior locf --fm-noise gp --fm-noise-params outputs/re_v13/fm_noise_cross.json --cfg-drop 0.1 --epochs 60 --lr-cosine --max-history 1536
+python -m ventflow.train --run exp1_nf_flow --history-encoder transformer --strategy --discrete-states --derived-inputs all --history-h 72 --therapy-chain --more-inputs labs,therapy,urine,body --generator nf --cfg-drop 0.1 --epochs 60 --lr-cosine --max-history 1536
+python -m ventflow.train --run exp2_fm_base --history-encoder transformer --discrete-states --derived-inputs all --history-h 72 --therapy-chain --more-inputs labs,therapy,urine,body --generator fm --fm-arch mix --fm-prior locf --fm-noise gp --fm-noise-params outputs/re_v13/fm_noise_cross.json --epochs 60 --lr-cosine --max-history 1536
 python scripts/compose_checkpoint.py --path-from re_v21 --flow-from exp1_nf_flow --run exp1_nf --allow-generator-change
 python -m ventflow.guidance.train_classifier --base exp2_fm_base --run exp2_guided --epochs 10 --max-history 1536
 ```
@@ -342,3 +342,39 @@ python -m ventflow.review.export --runs strategy_v10 strategy_v9
 - 환자 수 제한 없이 CUDA에서 학습했다. 최대 80 epoch 설정에서 44 epoch까지 실행됐고, 학습 보고서의 최고 체크포인트는 39 epoch였다.
 - 검증 분할의 발관 사례를 환자별 화면에서 살펴봤을 때 급변 경과에서 뚜렷한 개선이 보이지 않았다. 정성적 검토 결과이며, 동일 설정의 가중치 1·20과 정량 비교는 수행하지 않았다.
 - 로컬 산출물은 실험 worktree의 `outputs/abrupt_weight_40/{model.pt,report.json}` 및 `outputs/review/abrupt_weight_40_val.html`에 있다.
+
+## 원본 GraFITi 인코더 · NF와 FM
+
+```powershell
+python scripts/run_experiments.py --device cuda --grafiti-nf-fm
+```
+
+새 학습의 기본 인코더는 Transformer다. 이 비교에서는 `grafiti-original`을 명시해 `grafiti_fm`과 `grafiti_nf`를 각각 처음부터
+학습하고 검증한다. `--through train`이면 학습까지만 진행한다. 모형을 선택한 다음 `--through test`로 두
+체크포인트를 테스트 분할에서 평가한다. 기존 Transformer 체크포인트와 기존 `re_v21` 실험 명령은 호환된다.
+
+[GraFITi 논문](https://arxiv.org/html/2305.12932#S5)의 시간·변수 이분 그래프, 관측·질의 엣지,
+이웃 multi-head attention과 엣지 갱신을 구현한다. 원 논문의 스칼라 출력 위치에는 NF 또는 FM이 읽는 질의
+엣지 임베딩을 사용한다. 환자 공변량·전략·마지막 측정값·기록 지연은 기존 입력에서 유지한다.
+학습·생성에서 미래 관측값은 인코더에 전달하지 않지만 미래 질의의 시각과 변수는 그래프에 포함된다.
+따라서 관측 시각 질의와 고정 격자 질의에 따른 성능 차이는 평가에서 함께 확인한다.
+
+### 2026-12-12 검증 결과
+
+세 모델을 같은 검증 사례 4,603건(발관 302건, 유지 4,301건)에서 1시간 격자로 평가했다.
+점수는 생리 변수의 확률적 LOCF 대비 CRPS 비율의 기하평균이다. 낮을수록 좋다.
+시간은 각 60 epoch 학습 보고서의 `epoch_seconds` 중앙값이며 검증 시간을 포함한다.
+
+| 모델 | 전체 24시간 | 발관 0–6시간 | 전체 12–24시간 | epoch 시간 중앙값 |
+|---|---:|---:|---:|---:|
+| Transformer FM `re_v21` | 0.846 | 0.782 | 0.841 | 123.8초 |
+| GraFITi FM `grafiti_fm` | 0.864 | 0.813 | 0.856 | 70.2초 |
+| GraFITi NF `grafiti_nf` | 0.911 | 0.829 | 0.929 | 56.8초 |
+
+환자 단위로 짝지은 CRPS의 전체 비율은 GraFITi FM/Transformer FM **1.022**(95% bootstrap 구간 1.017–1.027),
+GraFITi FM/GraFITi NF **0.949**(0.942–0.956)였다. 발관 0–6시간의 GraFITi FM/Transformer FM 비율은
+**1.040**(1.019–1.060)이었다. GraFITi FM의 epoch 시간은 Transformer FM보다 약 43% 짧았다.
+
+예측 정확도를 기준으로 `re_v21`을 주력으로 유지하고 새 학습의 기본 인코더는 Transformer로 정했다.
+세 모델의 상태·처치 사슬도 각자 학습했으므로 관찰된 차이는 모델 전체의 차이다. GraFITi 변형의 테스트 평가는 수행하지 않았다.
+원본 집계와 시간은 각 `outputs/{re_v21,grafiti_fm,grafiti_nf}`의 `heldout_forecast_geomean_val_grid.csv`와 `report.json`에 있다.

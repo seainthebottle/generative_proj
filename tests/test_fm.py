@@ -496,3 +496,32 @@ def test_graph_history_reads_queries_independently_and_keeps_path_frozen():
     assert np.isfinite(report["best_val_nll"])
     for key, value in path_state.items():
         torch.testing.assert_close(model.state_dict()[key], value, atol=0.0, rtol=0.0)
+
+
+@pytest.mark.parametrize("generator", ["fm", "nf"])
+def test_original_grafiti_conditions_both_generators_without_target_values(generator, tmp_path):
+    from ventflow.models.training import load_checkpoint, save_checkpoint
+
+    cfg = replace(_cfg(fm_arch="mix", query_self_attn=False, n_hist_feats=2),
+                  generator=generator, history_encoder="grafiti-original",
+                  grafiti_query_channels=(1, 2, 3, 4))
+    model = ForecastModel(cfg).eval()
+    examples = _examples(3, seed=4)
+    batch = collate_examples(examples, pad_multiple=64)
+    condition = model.condition(batch)
+    changed = replace(batch, query_value=batch.query_value + 500)
+    torch.testing.assert_close(model.condition(changed)["h"], condition["h"])
+    assert type(model.state_encoder) is type(model.encoder)
+    assert torch.isfinite(condition["h"]).all()
+    nll, counts = model.log_prob(batch)
+    (-nll.sum() / counts.sum()).backward()
+    assert model.encoder.layers[0].channel_attention.query.weight.grad is not None
+
+    path = tmp_path / "model.pt"
+    save_checkpoint(path, model)
+    restored, _ = load_checkpoint(path)
+    restored.eval()
+    gen = torch.Generator().manual_seed(9)
+    first = model.sample(batch, 2, generator=gen)
+    second = restored.sample(batch, 2, generator=gen.manual_seed(9))
+    torch.testing.assert_close(first, second, equal_nan=True)

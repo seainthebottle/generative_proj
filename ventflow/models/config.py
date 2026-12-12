@@ -32,6 +32,7 @@ class ModelConfig:
     # 질의 decoder의 질의 간 self-attention. 키가 없는 예전 체크포인트는 True(위 모듈 설명).
     query_self_attn: bool = True
     history_encoder: str = "transformer"
+    grafiti_query_channels: tuple[int, ...] = ()
     # 이산 상태 사슬(models/states.py). True이면 support_state·death를 흐름에서 빼고 시간별 범주 사슬로 낸다.
     # 흐름은 그 경로를 조건으로 연속 변수를 낸다. 생성값을 정규화 단위로 돌려주려고 support_state의 중심/척도를 둔다.
     discrete_states: bool = False
@@ -107,4 +108,5 @@ class ModelConfig:
         for k in ("fm_noise_rho", "fm_noise_ell", "fm_noise_nugget", "fm_noise_cross", "therapy_sizes"):
             d[k] = tuple(d.get(k, ()))
         d["therapy_groups"] = tuple(tuple(g) for g in d.get("therapy_groups", ()))
+        d["grafiti_query_channels"] = tuple(d.get("grafiti_query_channels", ()))
         return cls(**d)

@@ -57,6 +57,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="Compare Transformer and GraFITi-style FM histories with the re_v21 path frozen.")
     parser.add_argument("--history-encoder", choices=("transformer", "grafiti"),
                         help="Run only this encoder with --compare-history-encoders.")
+    parser.add_argument("--grafiti-nf-fm", action="store_true",
+                        help="Train and evaluate NF and FM with the original GraFITi graph encoder.")
     parser.add_argument("--dry-run", action="store_true", help="Print commands without writing files.")
     args = parser.parse_args(argv)
     device = ("--device", args.device)
@@ -67,7 +69,7 @@ def main(argv: list[str] | None = None) -> int:
         if not args.dry_run:
             subprocess.run(full, cwd=ROOT, check=True)
 
-    if args.sweep_fm_generation and args.compare_history_encoders:
+    if sum((args.sweep_fm_generation, args.compare_history_encoders, args.grafiti_nf_fm)) > 1:
         parser.error("Choose a single comparison mode.")
     if args.history_encoder and not args.compare_history_encoders:
         parser.error("--history-encoder requires --compare-history-encoders.")
@@ -127,27 +129,47 @@ def main(argv: list[str] | None = None) -> int:
     if args.through == "prepare":
         return 0
 
+    if args.grafiti_nf_fm:
+        if not args.dry_run and not GP.is_file():
+            parser.error("--grafiti-nf-fm requires the existing GP noise settings")
+        generators = {
+            "grafiti_fm": (*FM, "--fm-noise", "gp", "--fm-noise-params", str(GP)),
+            "grafiti_nf": ("--generator", "nf"),
+        }
+        for name, options in generators.items():
+            if not complete_run(name):
+                run("-m", "ventflow.train", "--run", name, *TRAIN, *DIRECT, *options,
+                    "--history-encoder", "grafiti-original", *device)
+        if args.through != "train":
+            split = "test" if args.through == "test" else "val"
+            for name in generators:
+                run("-m", "ventflow.evaluate", "--run", name, "--split", split, *EVAL, *device)
+        return 0
+
     direct_ready = complete_run("re_v21")
     if not GP.is_file():
         if direct_ready:
             raise SystemExit(f"Restore {GP} from the same experiment as the existing re_v21 checkpoint.")
         reference = "re_v13" if (OUTPUTS / "re_v13" / "model.pt").is_file() else "exp_fm_iid_reference"
         if reference == "exp_fm_iid_reference" and not complete_run(reference):
-            run("-m", "ventflow.train", "--run", reference, *TRAIN, *DIRECT, *FM, *device)
+            run("-m", "ventflow.train", "--run", reference, *TRAIN, *DIRECT, *FM, "--history-encoder", "transformer", *device)
         if not args.dry_run:
             GP.parent.mkdir(parents=True, exist_ok=True)
         run("-m", "ventflow.fit_fm_noise", "--run", reference, "--cross", "--no-nugget",
             "--max-history", "1536", "--out", str(GP), *device)
     gp_args = ("--fm-noise", "gp", "--fm-noise-params", str(GP))
     if not direct_ready:
-        run("-m", "ventflow.train", "--run", "re_v21", *TRAIN, *DIRECT, *FM, *gp_args, *device)
+        run("-m", "ventflow.train", "--run", "re_v21", *TRAIN, *DIRECT, *FM, *gp_args,
+            "--history-encoder", "transformer", *device)
     if not complete_run("exp1_nf_flow"):
-        run("-m", "ventflow.train", "--run", "exp1_nf_flow", *TRAIN, *DIRECT, "--generator", "nf", *device)
+        run("-m", "ventflow.train", "--run", "exp1_nf_flow", *TRAIN, *DIRECT, "--generator", "nf",
+            "--history-encoder", "transformer", *device)
     if not complete_run("exp1_nf"):
         run("scripts/compose_checkpoint.py", "--path-from", "re_v21", "--flow-from", "exp1_nf_flow",
             "--run", "exp1_nf", "--allow-generator-change")
     if not complete_run("exp2_fm_base"):
-        run("-m", "ventflow.train", "--run", "exp2_fm_base", *TRAIN, *FM, *gp_args, *device)
+        run("-m", "ventflow.train", "--run", "exp2_fm_base", *TRAIN, *FM, *gp_args,
+            "--history-encoder", "transformer", *device)
     if not complete_run("exp2_guided", "classifier.pt"):
         run("-m", "ventflow.guidance.train_classifier", "--base", "exp2_fm_base", "--run", "exp2_guided",
             "--epochs", "10", "--max-history", "1536", *device)
