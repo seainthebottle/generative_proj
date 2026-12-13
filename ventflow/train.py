@@ -191,6 +191,8 @@ def main(argv=None) -> int:
     ap.add_argument("--max-history", type=int, default=1024)
     ap.add_argument("--d-model", type=int, default=64)
     ap.add_argument("--flow-blocks", type=int, default=3)
+    ap.add_argument("--enc-layers", type=int, default=ModelConfig.n_enc_layers,
+                    help="이력 인코더 층 수(GraFITi는 그래프 층 수)")
     ap.add_argument("--history-encoder", choices=("transformer", "grafiti-original", "grafiti"),
                     default=ModelConfig.history_encoder,
                     help="조건 인코더(기본: Transformer). grafiti는 이전 실험의 이력 전용 그래프 버전이다.")
@@ -399,6 +401,7 @@ def main(argv=None) -> int:
         static_cat_cardinalities=fs.cat_cardinalities(),
         n_strategies=2 if args.strategy else 0,
         d_model=args.d_model,
+        n_enc_layers=args.enc_layers,
         dropout=args.dropout,
         n_flow_blocks=args.flow_blocks,
         query_self_attn=args.query_self_attn,
