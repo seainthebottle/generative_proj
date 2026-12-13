@@ -159,6 +159,8 @@ def fit(
     log: Callable[[str], None] = print,
     *,
     freeze_path: bool = False,
+    checkpoint: str | Path | None = None,
+    resume: bool = False,
 ) -> dict:
     """학습하고 검증 NLL이 가장 낮은 epoch의 가중치를 model에 되돌려 놓는다.
 
@@ -169,6 +171,10 @@ def fit(
 
     train_examples가 함수이면 epoch마다 train_examples(epoch)로 새 사례 목록을 받는다
     (2.3의 epoch별 유지 사례 표집과 dequantization 잡음을 새로 뽑기 위해).
+
+    checkpoint를 주면 epoch마다 이어 학습에 필요한 상태(가중치, optimizer, scheduler, EMA, 선택 상태,
+    history, RNG)를 그 경로에 저장한다. resume이면 그 파일에서 상태를 읽고 다음 epoch부터 잇는다.
+    train_examples(epoch)는 epoch로 seed를 정하므로 이어 학습한 사례 순서는 끊기지 않은 학습과 같다.
     """
     model.to(device)
     frozen_modules = ()
@@ -201,8 +207,53 @@ def fit(
     best_val, best_epoch, best_state, stale = float("inf"), -1, None, 0
     split = bool(getattr(model, "separate_components", False))
     comp = {c: {"val": float("inf"), "epoch": -1, "state": None, "stale": 0} for c in ("path", "flow")} if split else {}
+    start, stopped = 0, False
+    if resume:
+        if checkpoint is None or not Path(checkpoint).exists():
+            raise FileNotFoundError(f"이어 학습할 체크포인트가 없습니다: {checkpoint}")
+        st = torch.load(checkpoint, map_location="cpu", weights_only=False)
+        if st["model_config"] != model.cfg.to_dict():
+            raise ValueError("이어 학습할 체크포인트와 모델 구조 설정이 다릅니다.")
+        if st["train_config"] != asdict(cfg):
+            raise ValueError("이어 학습할 체크포인트와 학습 설정이 다릅니다.")
+        model.load_state_dict(st["model"])
+        opt.load_state_dict(st["optimizer"])
+        if sched is not None:
+            sched.load_state_dict(st["scheduler"])
+        if ema is not None:
+            ema.load_state_dict(st["ema"])
+        history = st["history"]
+        best_val, best_epoch, best_state, stale = st["best_val"], st["best_epoch"], st["best_state"], st["stale"]
+        comp = st["comp"]
+        start, stopped = st["epoch"] + 1, st["stopped"]
+        torch.set_rng_state(st["rng_torch"])
+        if device.type == "cuda" and st["rng_cuda"] is not None:
+            torch.cuda.set_rng_state(st["rng_cuda"], device)
+        log(f"이어 학습: epoch {start + 1}부터 ({checkpoint})" if not stopped else
+            f"이어 학습: 체크포인트가 이미 early stopping으로 끝났습니다 ({checkpoint})")
 
-    for epoch in range(cfg.epochs):
+    def save_state(epoch: int, stopped: bool) -> None:
+        if checkpoint is None:
+            return
+        path = Path(checkpoint)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "epoch": epoch, "stopped": stopped,
+            "model_config": model.cfg.to_dict(), "train_config": asdict(cfg),
+            "model": {k: v.detach().cpu() for k, v in model.state_dict().items()},
+            "optimizer": opt.state_dict(),
+            "scheduler": sched.state_dict() if sched is not None else None,
+            "ema": ema.state_dict() if ema is not None else None,
+            "history": history, "best_val": best_val, "best_epoch": best_epoch, "best_state": best_state,
+            "stale": stale, "comp": comp,
+            "rng_torch": torch.get_rng_state(),
+            "rng_cuda": torch.cuda.get_rng_state(device) if device.type == "cuda" else None,
+        }
+        tmp = path.with_name(path.name + ".tmp")
+        torch.save(payload, tmp)
+        tmp.replace(path)  # 저장 도중 끊겨도 이전 체크포인트가 남는다
+
+    for epoch in range(start, cfg.epochs if not stopped else start):
         t0 = time.time()
         model.train()
         for module in frozen_modules:
@@ -257,7 +308,9 @@ def fit(
                              state={k: t.detach().cpu().clone() for k, t in sd.items() if model.component_of(k) == c})
                 else:
                     b["stale"] += 1
-            if all(b["stale"] >= cfg.patience for b in comp.values()):
+            stop = all(b["stale"] >= cfg.patience for b in comp.values())
+            save_state(epoch, stop)
+            if stop:
                 log(f"early stopping: 상태 사슬·흐름 모두 {cfg.patience} epoch 동안 검증 NLL 개선 없음")
                 break
             continue
@@ -266,9 +319,10 @@ def fit(
             best_state = {k: v.detach().cpu().clone() for k, v in selection_model.state_dict().items()}
         else:
             stale += 1
-            if stale >= cfg.patience:
-                log(f"early stopping: {cfg.patience} epoch 동안 검증 NLL 개선 없음")
-                break
+        save_state(epoch, stale >= cfg.patience)
+        if stale >= cfg.patience:
+            log(f"early stopping: {cfg.patience} epoch 동안 검증 NLL 개선 없음")
+            break
 
     if split:
         merged = model.state_dict()

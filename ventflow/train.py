@@ -174,6 +174,8 @@ def main(argv=None) -> int:
     ap.add_argument("--device", default="auto", choices=["auto", "cuda", "mps", "cpu"])
     ap.add_argument("--strategy", action="store_true", help="전략 조건 기준선 p(Y|H,a)")
     ap.add_argument("--epochs", type=int, default=50)
+    ap.add_argument("--resume", action="store_true",
+                    help="outputs/<run>/checkpoint.pt에서 이어 학습한다(같은 인자로 다시 실행).")
     ap.add_argument("--batch-size", type=int, default=32)
     ap.add_argument("--lr", type=float, default=1e-3)
     ap.add_argument("--dropout", type=float, default=ModelConfig.dropout, help="모델 dropout 확률")
@@ -316,6 +318,11 @@ def main(argv=None) -> int:
     device = select_device(args.device)
     out = PROJECT_ROOT / "outputs" / args.run
     out.mkdir(parents=True, exist_ok=True)
+    ckpt = out / "checkpoint.pt"  # epoch마다 덮어쓰고, model.pt를 쓴 뒤 지운다
+    if ckpt.exists() and not args.resume:
+        ap.error(f"이어 학습용 체크포인트가 남아 있습니다: {ckpt}. 이어 하려면 --resume, 새로 하려면 파일을 지우세요.")
+    if args.resume and not ckpt.exists():
+        ap.error(f"이어 학습할 체크포인트가 없습니다: {ckpt}")
     print(f"장치: {device}")
 
     t = time.time()
@@ -471,7 +478,8 @@ def main(argv=None) -> int:
         weight_decay=args.weight_decay, ema_decay=args.ema_decay,
         history_drop=args.history_drop, history_min_fraction=args.history_min_fraction,
     )
-    hist = fit(model, train_examples, val_examples, cfg, device, freeze_path=bool(args.freeze_path_from))
+    hist = fit(model, train_examples, val_examples, cfg, device, freeze_path=bool(args.freeze_path_from),
+               checkpoint=ckpt, resume=args.resume)
 
     q_counts = [len(e.query_time) for e in val_examples]
     h_counts = [len(e.hist_var) for e in val_examples]
@@ -514,6 +522,7 @@ def main(argv=None) -> int:
         "limit_patients": args.limit_patients,
     }
     save_checkpoint(out / "model.pt", model, extra=extra)
+    ckpt.unlink(missing_ok=True)
     write_report(out / "report.json", hist, cfg, device, extra={k: v for k, v in extra.items() if k != "feature_space"})
     print(json.dumps({k: hist[k] for k in ("best_epoch", "best_val_nll", "best_val_nll_unweighted",
                                           "best_val_nll_extubation", "best_val_nll_maintain",

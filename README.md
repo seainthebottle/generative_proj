@@ -120,6 +120,7 @@ python -m ventflow.evaluate --run profiti_strategy --propensity propensity --pos
 | 파일 | 내용 |
 |---|---|
 | `model.pt` | 가중치, 구조 설정, 변수 목록, 정규화 중심/척도 |
+| `checkpoint.pt` | 학습 중에만 있는 이어 학습 상태(가중치, optimizer, scheduler, EMA, 최선 epoch 상태, RNG). `--resume`으로 잇고, `model.pt`를 쓰면 지운다 |
 | `report.json` | 학습 곡선, 선택 epoch, 사례 수, epoch별 발관:유지 비율, 사용 장치 |
 | `heldout_forecast_val.csv` | 검증 분할의 변수 × 시간대 환자 평균 지표(관찰된 전략별), 마지막 값 유지 기준선 비교 |
 | `heldout_events_val.csv` | 24시간 event(death, reintubation, rescue_ventilation, respiratory_failure, respiratory_failure_2plus)의 예측 확률, 관측 발생률, Brier(발생률 기준선과 함께), censoring 비율. 관찰된 전략별 환자 평균 |

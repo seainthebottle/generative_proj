@@ -591,3 +591,43 @@ def test_original_grafiti_conditions_both_generators_without_target_values(gener
     first = model.sample(batch, 2, generator=gen)
     second = restored.sample(batch, 2, generator=gen.manual_seed(9))
     torch.testing.assert_close(first, second, equal_nan=True)
+
+
+@pytest.mark.parametrize("ema", [0.0, 0.9])
+def test_resume_matches_uninterrupted_training(tmp_path, ema):
+    """epoch 3 도중 끊긴 학습을 checkpoint에서 이으면 끊기지 않은 학습과 같은 가중치와 history가 나온다."""
+    train = _shift(_examples(64, seed=1, with_state_queries=False))
+    val = _shift(_examples(16, seed=2, with_state_queries=False))
+    cfg = TrainConfig(epochs=4, batch_size=32, lr=3e-3, patience=10, max_queries=32, lr_cosine=True, ema_decay=ema)
+    dev = select_device("cpu")
+
+    seed_everything(0)
+    ref = ForecastModel(_cfg(fm_arch="mix", query_self_attn=False))
+    ref_hist = fit(ref, train, val, cfg, dev, log=lambda s: None)
+
+    class Stop(Exception):
+        pass
+
+    def stop_at_third(line):
+        if line.startswith("epoch   3"):
+            raise Stop
+
+    ckpt = tmp_path / "checkpoint.pt"
+    seed_everything(0)
+    m = ForecastModel(_cfg(fm_arch="mix", query_self_attn=False))
+    with pytest.raises(Stop):
+        fit(m, train, val, cfg, dev, log=stop_at_third, checkpoint=ckpt)
+    assert torch.load(ckpt, weights_only=False)["epoch"] == 1  # 두 epoch까지 저장됨
+
+    seed_everything(123)  # 새 프로세스처럼 RNG와 가중치를 바꾼 뒤 잇는다
+    m = ForecastModel(_cfg(fm_arch="mix", query_self_attn=False))
+    hist = fit(m, train, val, cfg, dev, log=lambda s: None, checkpoint=ckpt, resume=True)
+    assert hist["val_nll"] == pytest.approx(ref_hist["val_nll"], rel=1e-5)
+    assert hist["best_epoch_flow"] == ref_hist["best_epoch_flow"]
+    for k, v in ref.state_dict().items():
+        torch.testing.assert_close(m.state_dict()[k], v)
+
+    other = replace(cfg, lr=1e-3)
+    with pytest.raises(ValueError, match="학습 설정"):
+        fit(ForecastModel(_cfg(fm_arch="mix", query_self_attn=False)), train, val, other, dev,
+            log=lambda s: None, checkpoint=ckpt, resume=True)
