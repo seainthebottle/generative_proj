@@ -351,7 +351,8 @@ def _memory_note(device: torch.device) -> str:
         torch.mps.empty_cache()
         return f"  (MPS {torch.mps.current_allocated_memory() / 2**30:.1f} GiB, driver {torch.mps.driver_allocated_memory() / 2**30:.1f} GiB)"
     if device.type == "cuda":
-        return f"  (CUDA max {torch.cuda.max_memory_allocated(device) / 2**30:.1f} GiB)"
+        return (f"  (CUDA max {torch.cuda.max_memory_allocated(device) / 2**30:.1f} GiB,"
+                f" reserved max {torch.cuda.max_memory_reserved(device) / 2**30:.1f} GiB)")
     return ""
 
 
