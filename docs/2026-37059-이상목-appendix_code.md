@@ -85,7 +85,7 @@ def log_prob_parts(self, batch: ForecastBatch) -> dict[str, torch.Tensor]:
 파일: `ventflow/models/model.py`
 
 ```python
-def _sample_with_states(self, batch, c, z, h, mask, n, generator, first_allowed=None, h_null=None) -> torch.Tensor:
+def _sample_with_states(self, batch, c, z, h, mask, n, generator, first_allowed=None, h_null=None, physiology_guidance=None) -> torch.Tensor:
     """한 환자의 상태·처치 경로와 연속 임상 변수가 서로 맞물린 미래 표본을 만든다.
 
     상태 경로를 먼저 뽑고, 처치 모델이 있으면 그 상태 경로를 보고 처치 경로를 뽑는다.
@@ -94,7 +94,11 @@ def _sample_with_states(self, batch, c, z, h, mask, n, generator, first_allowed=
     # 급변 조건을 켠 모델은 급변 점수를 먼저 정해 이후 상태와 연속값 생성에 같은 점수를 쓴다.
     s = self.draw_abrupt(batch, n, generator, cond=c) if self.cfg.abrupt_cond else None
     # 예측 1시간 뒤부터 상태를 이어 뽑는다. 발관·유지에 맞는 첫 상태를 지정했다면 첫 시간에 적용한다.
-    path = self.sample_paths(batch, n, generator, cond=c, s=s, first_allowed=first_allowed)
+    # 공통 경로 비교(실험 2)에서는 다른 모델이 뽑은 상태·처치 경로를 그대로 받아 연속값만 생성한다(C.4.2).
+    if self.fixed_paths is not None:
+        path, fixed_tpath = self.fixed_paths
+    else:
+        path, fixed_tpath = self.sample_paths(batch, n, generator, cond=c, s=s, first_allowed=first_allowed), None
 
     # 환자마다 n개 표본을 뽑으므로 각 표본에 같은 질의 시각과 변수 목록을 붙인다.
     time, var = self._expand(c["time"], n), self._expand(c["var"], n)
@@ -105,7 +109,7 @@ def _sample_with_states(self, batch, c, z, h, mask, n, generator, first_allowed=
     self.last_path = path.reshape(n, B, N_HOURS)
     if self.treats is not None:
         # 이미 뽑은 상태에 맞춰 처치를 생성하고, 각 연속값 질의에는 해당 시각의 처치를 알려준다.
-        tpath = self.sample_treats(batch, path, n, generator, cond=c)
+        tpath = fixed_tpath if fixed_tpath is not None else self.sample_treats(batch, path, n, generator, cond=c)
         self.last_treat = tpath.reshape(n, B, N_HOURS)
         h = self._with_treat(h, time, tpath)
         if h_null is not None:
@@ -117,8 +121,10 @@ def _sample_with_states(self, batch, c, z, h, mask, n, generator, first_allowed=
         h_null = self.path_cond(h_null, time, torch.full_like(path, -1), s)
     # 실제로 뽑은 상태 경로를 조건에 반영한 뒤, 표본마다 시작 잡음 z에서 연속값을 생성한다.
     hc = self.path_cond(h, time, path, s)
+    # 실험 2의 classifier guidance는 분류기 gradient를 velocity에 더하는 보정 함수로 들어온다(C.4.3).
+    kw = {"guidance": physiology_guidance} if physiology_guidance is not None else {}
     y = self.flow.decode(z, hc, fmask, time=time, var=var, anchor=self._expand(batch.anchor, n),
-                         h_null=h_null, w=self.cfg_w)
+                         h_null=h_null, w=self.cfg_w, **kw)
     # NF의 CFG는 이후 재표집에 쓸 log density ratio를 저장한다. FM은 decode에서 두 velocity를 결합한다.
     if h_null is not None:
         r = self.flow.guidance_log_ratio(y, hc, h_null, fmask)
@@ -611,7 +617,7 @@ def coregionalization_mix(R: torch.Tensor) -> torch.Tensor:
 
 ## C.4 결정 conditioning과 g-computation
 
-【주 C.4】 보고서 2장, 부록 A.5–A.7, B.3–B.4. 실험 2의 classifier guidance는 결정이 첫 state로 정의되어 분류기가 indicator로 정확히 주어지므로, 첫 state 제약으로 구현한다. Treatment model의 지정(ventflow/models/states.py의 TreatDecoder.sample)과 시나리오 요약(ventflow/review/scenarios.py의 summarize)도 같은 파일에 있다.
+【주 C.4】 보고서 2장, 부록 A.5–A.7, B.2–B.4. 결정이 첫 state로 정의되므로 state 경로에 거는 classifier guidance는 첫 state 제약(C.4.1)과 같아져 direct conditioning과 같은 분포를 겨냥한다. 그래서 실험 2는 direct conditioning 모델이 첫 state를 제약해 뽑은 같은 state·treatment 경로 위에서(C.4.2), 결정 없이 학습한 모델에 생리 분류기의 gradient를 더해(C.4.3) direct conditioning과 비교한다. Treatment model의 지정(ventflow/models/states.py의 TreatDecoder.sample)과 시나리오 요약(ventflow/review/scenarios.py의 summarize)도 같은 파일에 있다.
 
 ### C.4.1 첫 state 제약
 
@@ -644,40 +650,81 @@ def sample(self, memory, memory_valid, u: torch.Tensor, s: torch.Tensor | None =
     return path
 ```
 
-### C.4.2 Classifier guidance(첫 state 제약)
+### C.4.2 공통 state·treatment 경로
 
-【주 C.4.2】 이산 state 경로의 classifier guidance는 매 시각 다음 state 분포에 분류기의 비를 곱한다. 결정이 첫 state로 정의되어 분류기가 indicator 1[S₁ ∈ S_a]로 정확히 주어지므로, 분류기를 학습하지 않고 첫 state 제약만으로 정확히 conditioning한다(보고서 A.5).
+【주 C.4.2】 보고서 2장 실험 2와 부록 B.2. 경로는 direct conditioning 모델(path_model)이 첫 state를 결정에 맞게 제한해 뽑고(C.4.1), 비교할 모델은 그 경로를 그대로 받아 연속 임상 변수만 생성한다. 경로와 연속값의 시작 noise를 서로 다른 난수 생성기에서 같은 seed로 뽑아, 두 방법이 사례마다 같은 경로와 같은 noise를 쓴다(짝지은 비교). 그래서 reintubation과 death는 두 방법에서 같다.
 
 파일: `ventflow/guidance/sampler.py`
 
 ```python
 @torch.no_grad()
 def sample(self, examples: list[CaseExample], strategies, seed: int) -> tuple[list[np.ndarray], list[dict]]:
-    gen = torch.Generator().manual_seed(seed)
+    path_gen = torch.Generator().manual_seed(seed)
+    flow_gen = torch.Generator().manual_seed(seed + 1_000_003)
     outs, diags = [], []
+    n = self.n_out
     for s in range(0, len(examples), self.batch_size):
         chunk = examples[s : s + self.batch_size]
-        batch = collate_examples(chunk, max_queries=None, max_history=self.max_history, pad_multiple=64).to(self.device)
+        expanded, indices = zip(*(ensure_queries(ex, self.grid) for ex in chunk))
+        batch = collate_examples(expanded, max_queries=None, max_history=self.max_history, pad_multiple=64).to(self.device)
         a = [int(x) for x in strategies[s : s + len(chunk)]]
         allowed = torch.zeros(len(chunk), 6, dtype=torch.bool, device=self.device)
         for b, ab in enumerate(a):
             allowed[b, list(FIRST_ALLOWED[ab])] = True
-        p1 = self.base.first_state_probs(batch).cpu().numpy()  # [B, 6]
-        smp = self.base.sample(batch, self.n_out, generator=gen, first_allowed=allowed).cpu().numpy()  # [n, B, Q]
+        c = self.path_model.condition(batch)
+        path = self.path_model.sample_paths(batch, n, path_gen, cond=c, first_allowed=allowed)
+        tpath = (self.path_model.sample_treats(batch, path, n, path_gen, cond=c)
+                 if self.path_model.treats is not None else None)
+        guidance = None
+        if self.classifier is not None and self.strength:
+            from .physiology import make_guidance
+
+            original_indices = torch.as_tensor(np.stack(indices), device=self.device)
+            sorted_indices = self.model._sort_order(batch).argsort(dim=1).gather(1, original_indices)
+            guidance = make_guidance(self.classifier, sorted_indices,
+                                     torch.tensor(a, device=self.device), self.strength)
+        self.model.fixed_paths = (path, tpath)
+        try:
+            smp = self.model.sample(batch, n, generator=flow_gen, physiology_guidance=guidance).cpu().numpy()
+        finally:
+            self.model.fixed_paths = None
         for b, ex in enumerate(chunk):
-            p_ext = float(p1[b, list(FIRST_ALLOWED[0])].sum() - p1[b, 5])  # 사망 제외 발관 쪽 확률
             outs.append(smp[:, b, : len(ex.query_time)])
-            diags.append({"strategy": a[b], "p_extubation_given_H": p_ext,
-                          "p_strategy_given_H": float(p1[b, list(FIRST_ALLOWED[a[b]])].sum()),
-                          "discard_frac": 0.0, "ess": float(self.n_out), "ess_frac": 1.0, "low_ess": False,
-                          "positivity_flag": not (self.positivity[0] <= p_ext <= self.positivity[1]),
-                          "failed": False})
+            diags.append({"strategy": a[b], "discard_frac": 0.0, "failed": False})
     return outs, diags
 ```
 
-### C.4.3 Treatment를 지정한 생성(시나리오)
+### C.4.3 Classifier guidance: 분류기 gradient
 
-【주 C.4.3】 같은 seed로 treatment만 바꿔 생성해 시나리오끼리 state 경로와 base noise를 공유하게 한다(common random numbers). 사례별 '중단 − 유지' 차이는 이 표본들로 계산한다(부록 B.4.1).
+【주 C.4.3】 보고서 부록 A.5. 분류기 p_φ(a | H, X_τ)는 FM 경로 위 중간 시점 τ의 HR·MAP·RR·SpO₂ grid 값과 τ를 받아 결정을 예측한다. 생성의 매 단계에서 ∇ log p_φ(a | ·)를 velocity로 바꿔 더한다. logit에 τ를 곱해 두어, 선형 Gaussian 경로에서 score를 velocity로 바꿀 때의 1/τ가 상쇄된다. GP 원천 분포를 쓰면 gradient를 같은 공분산으로 다른 query에도 퍼뜨린다.
+
+파일: `ventflow/guidance/physiology.py`
+
+```python
+def velocity_score(self, x, center, tau, target):
+    # The factor tau in the logit cancels the 1/tau in the linear Gaussian
+    # path's score-to-velocity conversion, including the limit at tau=0.
+    with torch.enable_grad():
+        x = x.detach().requires_grad_(True)
+        baseline, evidence = self.parts(x, center, tau)
+        residual = target - (baseline + tau * evidence).detach().sigmoid()
+        return torch.autograd.grad(evidence, x, residual)[0]
+
+
+def correction(x, tau):  # make_guidance가 만드는 velocity 보정
+    grid = x.gather(1, indices) + center
+    score = classifier.velocity_score(grid, center, tau, target)
+    if cross_covariance is None:
+        direction = torch.zeros_like(x).scatter(1, indices, score)
+    else:
+        direction = torch.einsum("bqk,nbk->nbq", cross_covariance,
+                                 score.reshape(n, case_count, grid_size)).reshape_as(x)
+    return strength * (1 - tau[:, None]) * direction * mask
+```
+
+### C.4.4 Treatment를 지정한 생성(시나리오)
+
+【주 C.4.4】 같은 seed로 treatment만 바꿔 생성해 시나리오끼리 state 경로와 base noise를 공유하게 한다(common random numbers). 사례별 '중단 − 유지' 차이는 이 표본들로 계산한다(부록 B.4.1).
 
 파일: `ventflow/review/scenarios.py`
 
