@@ -78,11 +78,18 @@ def main(argv: list[str] | None = None) -> int:
                              "decision-free FM whose continuous generator does not see the state and treatment paths "
                              "(chains frozen from exp2_fm_base), then compare it with and without the physiology "
                              "classifier against direct conditioning on validation.")
+    parser.add_argument("--resume", action="store_true",
+                        help="Continue every interrupted training run from outputs/<run>/checkpoint.pt "
+                             "(runs without a checkpoint start from scratch).")
     parser.add_argument("--dry-run", action="store_true", help="Print commands without writing files.")
     args = parser.parse_args(argv)
     device = ("--device", args.device)
 
     def run(*command: str) -> None:
+        if args.resume and command[:2] == ("-m", "ventflow.train"):
+            name = command[command.index("--run") + 1]
+            if (OUTPUTS / name / "checkpoint.pt").is_file():
+                command = (*command, "--resume")
         full = [sys.executable, *command]
         print(shlex.join(full), flush=True)
         if not args.dry_run:
