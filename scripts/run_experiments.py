@@ -65,7 +65,7 @@ def main(argv: list[str] | None = None) -> int:
                              "Runs get an _lN suffix, train for 40 epochs, and the existing two-layer runs stay untouched.")
     parser.add_argument("--exp2-layers", type=int, metavar="N",
                         help="Retrain experiment 2 (direct FM, decision-free FM bases with and without extubation "
-                             "weight, their classifiers) with N encoder layers and evaluate every arm on validation. "
+                             "weight) with N encoder layers and evaluate every arm on validation. "
                              "Runs get an _lN suffix; the direct FM is shared with --exp1-layers N.")
     parser.add_argument("--exp2-references", action="store_true",
                         help="Add experiment 2 references on validation: the decision-free FM without conditioning, "
@@ -113,27 +113,22 @@ def main(argv: list[str] | None = None) -> int:
             parser.error("--exp2-references requires exp2_fm_base and its GP noise settings")
         gp_args = ("--fm-noise", "gp", "--fm-noise-params", str(GP))
         weighted = f"exp2_fm_base_w{EXT_WEIGHT:g}"
-        guided = f"exp2_guided_w{EXT_WEIGHT:g}"
         if not complete_run(weighted):
             run("-m", "ventflow.train", "--run", weighted, *TRAIN, *FM, *gp_args,
                 "--ext-weight", f"{EXT_WEIGHT:g}", "--history-encoder", "transformer", *device)
-        if not complete_run(guided, "classifier.pt"):
-            run("-m", "ventflow.guidance.train_classifier", "--base", weighted, "--run", guided,
-                "--epochs", "10", "--max-history", "1536", *device)
         if args.through == "train":
             return 0
         common = ("-m", "ventflow.evaluate", "--split", "val", *EVAL, *device)
-        # Re-run the two original arms too: the first-hour filter now accepts death at +1h, and every arm
-        # writes per-case Brier so the summary can compare methods on the same cases.
+        # Re-run direct conditioning too: the first-hour filter now accepts death at +1h, and every arm writes
+        # per-case event probabilities so the summary can compare methods on the same cases.
         run(*common, "--run", "re_v21")
         # Direct conditioning already takes the decision as input; without the first-hour filter it keeps
         # reintubation within the first hour, which about 1.6% of actual extubations show.
         run(*common, "--run", "re_v21", "--no-filter")
-        # The decision-free model generates without any decision: the reference for the effect of conditioning.
-        run(*common, "--run", "exp2_fm_base")
-        for base, classifier in (("exp2_fm_base", "exp2_guided"), (weighted, guided)):
+        # Classifier guidance on the decision-free state chain: the decision is the first support state, so the
+        # classifier is the indicator of that state and guidance constrains the first step (A.5).
+        for base in ("exp2_fm_base", weighted):
             run(*common, "--run", base, "--constrained")
-            run(*common, "--classifier", classifier, "--proposals", "200", "--w", "1")
         run("scripts/summarize_exp2.py", "--split", "val")
         return 0
 
@@ -182,8 +177,7 @@ def main(argv: list[str] | None = None) -> int:
         suffix = f"_l{args.exp2_layers}"
         layers = ("--enc-layers", str(args.exp2_layers), "--history-encoder", "transformer")
         direct = f"re_v21{suffix}"
-        base, guided = f"exp2_fm_base{suffix}", f"exp2_guided{suffix}"
-        weighted, guided_w = (f"exp2_fm_base_w{EXT_WEIGHT:g}{suffix}", f"exp2_guided_w{EXT_WEIGHT:g}{suffix}")
+        base, weighted = f"exp2_fm_base{suffix}", f"exp2_fm_base_w{EXT_WEIGHT:g}{suffix}"
         if not complete_run(direct):
             run("-m", "ventflow.train", "--run", direct, *train40, *DIRECT, *FM, *gp_noise, *layers, *device)
         if not complete_run(base):
@@ -191,19 +185,13 @@ def main(argv: list[str] | None = None) -> int:
         if not complete_run(weighted):
             run("-m", "ventflow.train", "--run", weighted, *train40, *FM, *gp_noise,
                 "--ext-weight", f"{EXT_WEIGHT:g}", *layers, *device)
-        for model, classifier in ((base, guided), (weighted, guided_w)):
-            if not complete_run(classifier, "classifier.pt"):
-                run("-m", "ventflow.guidance.train_classifier", "--base", model, "--run", classifier,
-                    "--epochs", "10", "--max-history", "1536", *device)
         if args.through in ("prepare", "train"):
             return 0
         common = ("-m", "ventflow.evaluate", "--split", "val", *EVAL, *device)
         run(*common, "--run", direct)
         run(*common, "--run", direct, "--no-filter")
-        run(*common, "--run", base)
-        for model, classifier in ((base, guided), (weighted, guided_w)):
+        for model in (base, weighted):
             run(*common, "--run", model, "--constrained")
-            run(*common, "--classifier", classifier, "--proposals", "200", "--w", "1")
         run("scripts/summarize_exp2.py", "--split", "val", "--run-suffix", suffix)
         return 0
 
@@ -275,19 +263,14 @@ def main(argv: list[str] | None = None) -> int:
     if not complete_run("exp2_fm_base"):
         run("-m", "ventflow.train", "--run", "exp2_fm_base", *TRAIN, *FM, *gp_args,
             "--history-encoder", "transformer", *device)
-    if not complete_run("exp2_guided", "classifier.pt"):
-        run("-m", "ventflow.guidance.train_classifier", "--base", "exp2_fm_base", "--run", "exp2_guided",
-            "--epochs", "10", "--max-history", "1536", *device)
     if args.through == "train":
         return 0
 
-    validation_outputs = [
-        OUTPUTS / name / "heldout_state_brier_val_grid.csv" for name in ("re_v21", "exp2_guided")
-    ]
+    validation_outputs = [OUTPUTS / "re_v21" / "heldout_state_brier_val_grid.csv",
+                          OUTPUTS / "exp2_fm_base" / "heldout_state_brier_val_constrained_grid.csv"]
     if args.through == "validation" or not all(path.is_file() for path in validation_outputs):
         run("-m", "ventflow.evaluate", "--run", "re_v21", "--split", "val", *EVAL, *device)
-        run("-m", "ventflow.evaluate", "--classifier", "exp2_guided", "--split", "val",
-            "--proposals", "200", "--w", "1", *EVAL, *device)
+        run("-m", "ventflow.evaluate", "--run", "exp2_fm_base", "--constrained", "--split", "val", *EVAL, *device)
     if args.physiology_guidance:
         classifier = "exp2_physiology"
         if not (OUTPUTS / classifier / "physiology.pt").is_file():

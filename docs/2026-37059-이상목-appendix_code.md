@@ -611,7 +611,7 @@ def coregionalization_mix(R: torch.Tensor) -> torch.Tensor:
 
 ## C.4 결정 conditioning과 g-computation
 
-【주 C.4】 보고서 2장, 부록 A.5–A.7, B.3–B.4. 네 conditioning 방법 중 classifier guidance(ventflow/guidance/sampler.py의 GuidedSampler)는 같은 분포를 겨냥하므로 여기서는 state-constrained conditioning만 싣는다. Treatment model의 지정(ventflow/models/states.py의 TreatDecoder.sample)과 시나리오 요약(ventflow/review/scenarios.py의 summarize)도 같은 파일에 있다.
+【주 C.4】 보고서 2장, 부록 A.5–A.7, B.3–B.4. 실험 2의 classifier guidance는 결정이 첫 state로 정의되어 분류기가 indicator로 정확히 주어지므로, 첫 state 제약으로 구현한다. Treatment model의 지정(ventflow/models/states.py의 TreatDecoder.sample)과 시나리오 요약(ventflow/review/scenarios.py의 summarize)도 같은 파일에 있다.
 
 ### C.4.1 첫 state 제약
 
@@ -644,9 +644,9 @@ def sample(self, memory, memory_valid, u: torch.Tensor, s: torch.Tensor | None =
     return path
 ```
 
-### C.4.2 State-constrained conditioning
+### C.4.2 Classifier guidance(첫 state 제약)
 
-【주 C.4.2】 Classifier 없이 첫 state 제약만으로 정확히 conditioning한다. 이론적으로 올바른 classifier는 indicator 1[S₁ ∈ S_a]이므로 classifier guidance와 같은 분포를 겨냥한다.
+【주 C.4.2】 이산 state 경로의 classifier guidance는 매 시각 다음 state 분포에 분류기의 비를 곱한다. 결정이 첫 state로 정의되어 분류기가 indicator 1[S₁ ∈ S_a]로 정확히 주어지므로, 분류기를 학습하지 않고 첫 state 제약만으로 정확히 conditioning한다(보고서 A.5).
 
 파일: `ventflow/guidance/sampler.py`
 
