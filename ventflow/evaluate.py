@@ -710,7 +710,7 @@ def main(argv=None) -> int:
             if hs is not None:  # 표본이 하나도 없으면 실패 사례(진단에 기록)
                 if met_df is not None:
                     rows.append(met_df)
-                event_rows += ev_rows
+                event_rows += [{**r, "case": int(pos[s + b])} for r in ev_rows]
                 hs["case"] = int(pos[s + b])
                 hourly_items.append(hs)
         bar.update(len(orig))  # 이 묶음의 생성·채점이 끝난 뒤
@@ -808,6 +808,9 @@ def main(argv=None) -> int:
               "brier_base = 관측 상태 비율 예측, skill = 1 − brier/brier_base")
         print(sb_df.to_string(index=False))
     ev_df = pd.DataFrame(event_rows)
+    # 사례별 event 확률: 환자별 구분(AUROC)과 방법끼리 같은 사례 비교에 쓴다(scripts/summarize_exp2.py)
+    ev_df.assign(action=ev_df.action.map({0: "extubation", 1: "maintain"})).to_csv(
+        run / f"heldout_events_cases_{args.split}{suffix}.csv", index=False)
     ev_sum, ev_cal = summarize_events(ev_df.assign(action=ev_df.action.map({0: "extubation", 1: "maintain"})))
     ev_sum.to_csv(run / f"heldout_events_{args.split}{suffix}.csv", index=False)
     ev_cal.to_csv(run / f"heldout_events_calibration_{args.split}{suffix}.csv", index=False)

@@ -63,6 +63,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--exp1-layers", type=int, metavar="N",
                         help="Retrain experiment 1 (Transformer FM and NF, GraFITi NF) with N encoder layers. "
                              "Runs get an _lN suffix, train for 40 epochs, and the existing two-layer runs stay untouched.")
+    parser.add_argument("--exp2-layers", type=int, metavar="N",
+                        help="Retrain experiment 2 (direct FM, decision-free FM bases with and without extubation "
+                             "weight, their classifiers) with N encoder layers and evaluate every arm on validation. "
+                             "Runs get an _lN suffix; the direct FM is shared with --exp1-layers N.")
     parser.add_argument("--exp2-references", action="store_true",
                         help="Add experiment 2 references on validation: the decision-free FM without conditioning, "
                              "state-constrained conditioning, and an extubation-weighted base for post-hoc methods.")
@@ -77,7 +81,7 @@ def main(argv: list[str] | None = None) -> int:
             subprocess.run(full, cwd=ROOT, check=True)
 
     if sum((args.sweep_fm_generation, args.compare_history_encoders, args.grafiti_nf_fm, args.exp2_references,
-            args.exp1_layers is not None)) > 1:
+            args.exp1_layers is not None, args.exp2_layers is not None)) > 1:
         parser.error("Choose a single comparison mode.")
     if args.history_encoder and not args.compare_history_encoders:
         parser.error("--history-encoder requires --compare-history-encoders.")
@@ -166,6 +170,43 @@ def main(argv: list[str] | None = None) -> int:
     if args.through == "prepare":
         return 0
 
+    # FM 검증 손실은 40 epoch 안에 평평해지고 NF는 30 epoch 뒤 과적합하므로 층 수 재학습은 40 epoch로 한다.
+    train40 = tuple("40" if previous == "--epochs" else value for previous, value in zip(("",) + TRAIN, TRAIN))
+    gp_noise = ("--fm-noise", "gp", "--fm-noise-params", str(GP))
+
+    if args.exp2_layers is not None:
+        if args.exp2_layers < 1:
+            parser.error("--exp2-layers must be positive")
+        if not args.dry_run and not GP.is_file():
+            parser.error("--exp2-layers requires the existing GP noise settings")
+        suffix = f"_l{args.exp2_layers}"
+        layers = ("--enc-layers", str(args.exp2_layers), "--history-encoder", "transformer")
+        direct = f"re_v21{suffix}"
+        base, guided = f"exp2_fm_base{suffix}", f"exp2_guided{suffix}"
+        weighted, guided_w = (f"exp2_fm_base_w{EXT_WEIGHT:g}{suffix}", f"exp2_guided_w{EXT_WEIGHT:g}{suffix}")
+        if not complete_run(direct):
+            run("-m", "ventflow.train", "--run", direct, *train40, *DIRECT, *FM, *gp_noise, *layers, *device)
+        if not complete_run(base):
+            run("-m", "ventflow.train", "--run", base, *train40, *FM, *gp_noise, *layers, *device)
+        if not complete_run(weighted):
+            run("-m", "ventflow.train", "--run", weighted, *train40, *FM, *gp_noise,
+                "--ext-weight", f"{EXT_WEIGHT:g}", *layers, *device)
+        for model, classifier in ((base, guided), (weighted, guided_w)):
+            if not complete_run(classifier, "classifier.pt"):
+                run("-m", "ventflow.guidance.train_classifier", "--base", model, "--run", classifier,
+                    "--epochs", "10", "--max-history", "1536", *device)
+        if args.through in ("prepare", "train"):
+            return 0
+        common = ("-m", "ventflow.evaluate", "--split", "val", *EVAL, *device)
+        run(*common, "--run", direct)
+        run(*common, "--run", direct, "--no-filter")
+        run(*common, "--run", base)
+        for model, classifier in ((base, guided), (weighted, guided_w)):
+            run(*common, "--run", model, "--constrained")
+            run(*common, "--classifier", classifier, "--proposals", "200", "--w", "1")
+        run("scripts/summarize_exp2.py", "--split", "val", "--run-suffix", suffix)
+        return 0
+
     if args.exp1_layers is not None:
         if args.exp1_layers < 1:
             parser.error("--exp1-layers must be positive")
@@ -173,9 +214,7 @@ def main(argv: list[str] | None = None) -> int:
             parser.error("--exp1-layers requires the existing GP noise settings")
         suffix = f"_l{args.exp1_layers}"
         layers = ("--enc-layers", str(args.exp1_layers))
-        # FM 검증 손실은 40 epoch 안에 평평해지고 NF는 30 epoch 뒤 과적합하므로 40 epoch로 줄인다.
-        train = tuple("40" if previous == "--epochs" else value
-                      for previous, value in zip(("",) + TRAIN, TRAIN))
+        train = train40
         fm, nf_flow, nf, grafiti = (f"{name}{suffix}" for name in ("re_v21", "exp1_nf_flow", "exp1_nf", "grafiti_nf"))
         if not complete_run(fm):
             run("-m", "ventflow.train", "--run", fm, *train, *DIRECT, *FM, "--fm-noise", "gp",

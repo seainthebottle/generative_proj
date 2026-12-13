@@ -173,6 +173,19 @@ def follow_up_hours(times, names) -> dict[str, float]:
             "respiratory_failure": ss_f, "respiratory_failure_2plus": ss_f, **{c: ss_f for c in RF_CRITERIA}}
 
 
+def event_auroc(p: np.ndarray, observed: np.ndarray) -> float:
+    """사례별 생성 확률로 실제 event를 가려내는 AUROC(동점은 절반). 한쪽 범주뿐이면 NaN.
+
+    모든 사례에 같은 확률을 내는 관측 비율 기준선은 0.5이므로, 기준선이 결정을 아는지와 상관없이 환자별 구분만 잰다.
+    """
+    pos, neg = p[observed == 1], p[observed == 0]
+    if not len(pos) or not len(neg):
+        return float("nan")
+    greater = (pos[:, None] > neg[None, :]).mean()
+    ties = (pos[:, None] == neg[None, :]).mean()
+    return round(float(greater + 0.5 * ties), 4)
+
+
 def summarize_events(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
     """사례별 표 [subject_id, action, event, p, observed] → (요약, 보정 구간표).
 
@@ -196,7 +209,8 @@ def summarize_events(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
         pm = elig.assign(brier=(elig.p - elig.observed) ** 2).groupby("subject_id")[["p", "observed", "brier"]].mean().mean()
         row.update(patients=int(n_pt), predicted=round(float(pm.p), 4), observed_rate=round(float(pm.observed), 4),
                    brier=round(float(pm.brier), 4),
-                   brier_base=round(float(pm.observed * (1 - pm.observed)), 4))  # 발생률만 맞히는 기준선
+                   brier_base=round(float(pm.observed * (1 - pm.observed)), 4),  # 발생률만 맞히는 기준선
+                   auroc=event_auroc(elig.p.to_numpy(), elig.observed.to_numpy()))
         rows.append(row)
         b = pd.cut(elig.p, bins, right=False, labels=[f"{bins[i]}-{min(bins[i + 1], 1):g}" for i in range(len(bins) - 1)])
         for lab, gb in elig.groupby(b, observed=True):
