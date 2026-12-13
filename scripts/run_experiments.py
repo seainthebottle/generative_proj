@@ -73,6 +73,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--exp2-shared-path", action="store_true",
                         help="Experiment 2 main comparison on validation: direct conditioning and classifier guidance "
                              "generate the continuous variables on the same state and treatment paths drawn by re_v21.")
+    parser.add_argument("--exp2-path-free", action="store_true",
+                        help="Experiment 2 with the decision entering guidance only through the classifier: train a "
+                             "decision-free FM whose continuous generator does not see the state and treatment paths "
+                             "(chains frozen from exp2_fm_base), then compare it with and without the physiology "
+                             "classifier against direct conditioning on validation.")
     parser.add_argument("--dry-run", action="store_true", help="Print commands without writing files.")
     args = parser.parse_args(argv)
     device = ("--device", args.device)
@@ -84,7 +89,7 @@ def main(argv: list[str] | None = None) -> int:
             subprocess.run(full, cwd=ROOT, check=True)
 
     if sum((args.sweep_fm_generation, args.compare_history_encoders, args.grafiti_nf_fm, args.exp2_references,
-            args.exp2_shared_path,
+            args.exp2_shared_path, args.exp2_path_free,
             args.exp1_layers is not None, args.exp2_layers is not None)) > 1:
         parser.error("Choose a single comparison mode.")
     if args.history_encoder and not args.compare_history_encoders:
@@ -127,6 +132,33 @@ def main(argv: list[str] | None = None) -> int:
         if not (OUTPUTS / "baseline_locf_extubation_val.csv.gz").is_file():
             run("scripts/extubation_locf.py", "--split", "val")
         run("scripts/summarize_exp2.py", "--split", "val")
+        return 0
+
+    if args.exp2_path_free:
+        # The shared paths fix the first state to the decision, so a generator conditioned on them already knows the
+        # decision. This base sees no future path, and the decision reaches its continuous variables only through
+        # the classifier gradient. Reintubation and death still come from the shared re_v21 paths for every arm.
+        if not args.dry_run and not (complete_run("re_v21") and complete_run("exp2_fm_base") and GP.is_file()):
+            parser.error("--exp2-path-free requires re_v21, exp2_fm_base and the GP noise settings")
+        base = "exp2_fm_pathfree"
+        if not complete_run(base):
+            run("-m", "ventflow.train", "--run", base, *TRAIN, *FM, "--fm-noise", "gp", "--fm-noise-params", str(GP),
+                "--flow-path-free",
+                "--freeze-path-from", "exp2_fm_base", "--history-encoder", "transformer", *device)
+        if args.through == "train":
+            return 0
+        classifier = "exp2_physiology"  # depends only on the GP noise and features, shared with exp2_fm_base
+        if not (OUTPUTS / classifier / "physiology.pt").is_file():
+            run("-m", "ventflow.guidance.physiology", "--base", "exp2_fm_base", "--run", classifier, *device)
+        common = ("-m", "ventflow.evaluate", "--split", "val", "--shared-path-from", "re_v21",
+                  "--max-maintain", "50", *EVAL, *device)
+        if not (OUTPUTS / "re_v21" / "heldout_queries_val_sharedpath_re_v21_mm50_grid.csv.gz").is_file():
+            run(*common, "--run", "re_v21")  # direct conditioning, the same run as --exp2-shared-path
+        run(*common, "--run", base, "--physiology-classifier", classifier)
+        run(*common, "--run", base)
+        if not (OUTPUTS / "baseline_locf_extubation_val.csv.gz").is_file():
+            run("scripts/extubation_locf.py", "--split", "val")
+        run("scripts/summarize_exp2.py", "--split", "val", "--design", "pathfree")
         return 0
 
     if args.exp2_references:

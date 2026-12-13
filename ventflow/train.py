@@ -197,6 +197,9 @@ def main(argv=None) -> int:
                     default=ModelConfig.history_encoder,
                     help="조건 인코더(기본: Transformer). grafiti는 이전 실험의 이력 전용 그래프 버전이다.")
     ap.add_argument("--freeze-path-from", help="이 실행의 상태·처치 사슬을 복사해 고정한다")
+    ap.add_argument("--flow-path-free", action="store_true",
+                    help="연속값 generator가 t₀ 이후 상태·처치 경로를 조건으로 받지 않는다(학습과 생성 모두 '모름'). "
+                         "결정은 첫 상태로 정해지므로, 실험 2 classifier guidance에서 결정이 분류기로만 들어가게 한다")
     ap.add_argument("--limit-patients", type=int, default=None)
     ap.add_argument("--seed", type=int, default=7)
     ap.add_argument("--ext-weight", type=float, default=1.0,
@@ -283,6 +286,8 @@ def main(argv=None) -> int:
         ap.error("--fm-noise gp에는 --generator fm과 --fm-noise-params가 필요하다.")
     if args.cfg_drop > 0 and (not args.strategy or not args.discrete_states):
         ap.error("--cfg-drop은 --strategy --discrete-states에서만 쓴다.")
+    if args.flow_path_free and (not args.discrete_states or args.strategy):
+        ap.error("--flow-path-free는 결정 없이(--strategy 없이) 학습하는 --discrete-states 모델에서만 쓴다.")
     if args.therapy_chain:
         args.treat_chain = True
     if args.treat_chain:
@@ -417,6 +422,7 @@ def main(argv=None) -> int:
         **(load_fm_noise(args.fm_noise_params, fs.out_vars) if args.fm_noise == "gp" else {}),
         fm_steps=args.fm_steps,
         cfg_drop=args.cfg_drop,
+        flow_path_free=args.flow_path_free,
     )
     if args.discrete_states:
         ss = fs.out_scalers["support_state"]
@@ -445,7 +451,9 @@ def main(argv=None) -> int:
         source, source_extra = load_checkpoint(PROJECT_ROOT / "outputs" / args.freeze_path_from / "model.pt")
         source_cfg = source.cfg.to_dict()
         target_cfg = cfg_model.to_dict()
-        diff = sorted(key for key in source_cfg if key != "history_encoder" and source_cfg[key] != target_cfg[key])
+        # 사슬과 무관한 generator 조건 설정은 달라도 된다.
+        diff = sorted(key for key in source_cfg if key not in ("history_encoder", "flow_path_free")
+                      and source_cfg[key] != target_cfg[key])
         if source_cfg["treat_drop"] == target_cfg["treat_drop"] == 0.0 and "therapy_groups" in diff:
             diff.remove("therapy_groups")
         if diff:
@@ -496,6 +504,7 @@ def main(argv=None) -> int:
                       "cross": bool(cfg_model.fm_noise_cross)}
                      if args.fm_noise == "gp" else None),
         "cfg_drop": args.cfg_drop,
+        "flow_path_free": args.flow_path_free,
         "ext_weight": args.ext_weight,
         "cases": {sp: int((cases.split == sp).sum()) for sp in ("train", "val", "test")},
         "val_sample": {"cases": len(val_examples), "extubation": int((cases.action.to_numpy()[val_pos] == 0).sum())},

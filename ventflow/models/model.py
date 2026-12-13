@@ -214,6 +214,8 @@ class ForecastModel(nn.Module):
         # 같은 사례에서 generator에 전달할 상태·처치 경로의 24개 시각을 모두 -1로 가린다.
         unk = lambda x: x if drop is None else torch.where(  # noqa: E731
             drop.reshape(-1, *([1] * (x.dim() - 1))), torch.full_like(x, -1), x)
+        # flow_path_free면 t₀ 이후 상태·처치 경로를 generator 조건에 항상 '모름'으로 준다(사슬 학습에는 그대로 쓴다).
+        future = (lambda x: torch.full_like(x, -1)) if self.cfg.flow_path_free else unk  # noqa: E731
 
         # Generator가 실제 관측값을 평가할 수 있도록 각 질의의 조건과 관측값을 같은 순서로 맞춘다.
         # Generator가 맡은 관측값만 점수에 반영하도록 패딩과 상태 사슬이 담당하는 질의는 제외한다.
@@ -250,10 +252,10 @@ class ForecastModel(nn.Module):
                 # 마지막 관측 처치(treat0)와 관측 상태 경로를 바탕으로 처치 경로를 평가한다.
                 out["treat"], out["treat_n"] = self.treats.log_prob(mem, valid, tp, batch.treat0, path)
                 # 질의 시각에 해당하는 처치 정보를 generator 조건 h에 더한다(treat_drop이면 일부 사례는 가린다).
-                tpc, t0c = self._drop_treat(unk(tp), unk(batch.treat0))
+                tpc, t0c = self._drop_treat(future(tp), unk(batch.treat0))
                 h = self._with_treat(h, c["time"], tpc)
             # 같은 방식으로 상태 정보를 더한다. 급변 점수 s는 cfg_drop 적용 시에도 전달한다.
-            h = self.path_cond(h, c["time"], unk(path), s)
+            h = self.path_cond(h, c["time"], future(path), s)
             if self.treats is not None:
                 h = self._film(h, c["time"], tpc, t0c)
 
@@ -276,11 +278,15 @@ class ForecastModel(nn.Module):
         h = c["h"]
         if self.cfg.discrete_states:
             s = batch.abrupt if self.cfg.abrupt_cond else None
+            path, tpath = batch.state_path, batch.treat_path
+            if self.cfg.flow_path_free:
+                path = torch.full_like(path, -1)
+                tpath = None if tpath is None else torch.full_like(tpath, -1)
             if self.treats is not None:
-                h = self._with_treat(h, c["time"], batch.treat_path)
-            h = self.path_cond(h, c["time"], batch.state_path, s)
+                h = self._with_treat(h, c["time"], tpath)
+            h = self.path_cond(h, c["time"], path, s)
             if self.treats is not None:
-                h = self._film(h, c["time"], batch.treat_path, batch.treat0)
+                h = self._film(h, c["time"], tpath, batch.treat0)
         return {"y": torch.gather(batch.query_value, 1, c["perm"]), "h": h,
                 "fmask": self.flow_mask(c["var"], c["mask"]), "time": c["time"], "var": c["var"]}
 
@@ -455,18 +461,21 @@ class ForecastModel(nn.Module):
         B = batch.batch_size
         # 생성한 상태 경로를 나중에 표본별·환자별로 확인할 수 있도록 저장한다.
         self.last_path = path.reshape(n, B, N_HOURS)
+        # flow_path_free면 generator 조건에는 경로를 '모름'으로 준다. 상태·사망 출력은 그대로 뽑은 경로에서 채운다.
+        cpath = torch.full_like(path, -1) if self.cfg.flow_path_free else path
         h_tnull = None
         if self.treats is not None:
             # 이미 뽑은 상태에 맞춰 처치를 생성하고, 각 연속값 질의에는 해당 시각의 처치를 알려준다.
             tpath = fixed_tpath if fixed_tpath is not None else self.sample_treats(batch, path, n, generator, cond=c)
             self.last_treat = tpath.reshape(n, B, *tpath.shape[1:])
             t0n = self._expand(batch.treat0, n)
+            ctpath = torch.full_like(tpath, -1) if self.cfg.flow_path_free else tpath
             if self.treat_w != 1.0:  # 처치 guidance의 비교 조건: 처치만 '모름'
                 if not self.is_fm:
                     raise ValueError("처치 guidance(treat_w)는 FM generator에서만 쓴다.")
-                h_tnull = self._film(self.path_cond(self._with_treat(h, time, torch.full_like(tpath, -1)), time, path, s),
+                h_tnull = self._film(self.path_cond(self._with_treat(h, time, torch.full_like(tpath, -1)), time, cpath, s),
                                      time, torch.full_like(tpath, -1), torch.full_like(t0n, -1))
-            h = self._with_treat(h, time, tpath)
+            h = self._with_treat(h, time, ctpath)
             if h_null is not None:
                 # CFG의 비교용 조건에는 학습 때처럼 처치를 모른다는 표시를 넣는다.
                 h_null = self._with_treat(h_null, time, torch.full_like(tpath, -1))
@@ -475,9 +484,9 @@ class ForecastModel(nn.Module):
         if h_null is not None:
             h_null = self.path_cond(h_null, time, torch.full_like(path, -1), s)
         # 실제로 뽑은 상태 경로를 조건에 반영한 뒤, 표본마다 시작 잡음 z에서 연속값을 생성한다.
-        hc = self.path_cond(h, time, path, s)
+        hc = self.path_cond(h, time, cpath, s)
         if self.treats is not None:
-            hc = self._film(hc, time, tpath, t0n)
+            hc = self._film(hc, time, ctpath, t0n)
             if h_null is not None:
                 h_null = self._film(h_null, time, torch.full_like(tpath, -1), torch.full_like(t0n, -1))
         kw = {"h_tnull": h_tnull, "w_t": self.treat_w} if h_tnull is not None else {}

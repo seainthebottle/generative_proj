@@ -508,6 +508,37 @@ def test_shared_path_sampler_keeps_paths_and_changes_only_continuous_samples():
         SharedPathSampler(direct, direct, fs, cpu, classifier=PhysiologyClassifier().eval())
 
 
+@pytest.mark.parametrize("path_free", [False, True])
+def test_flow_path_free_ignores_future_paths(path_free):
+    """flow_path_free면 연속값 generator는 t₀ 이후 상태 경로를 보지 않는다. 상태 출력은 그대로 경로에서 채운다."""
+    torch.manual_seed(3)
+    model = ForecastModel(replace(_cfg(), n_strategies=0, flow_path_free=path_free))
+    with torch.no_grad():  # 0으로 시작하는 velocity 출력층도 경로에 반응하도록 흔든다
+        for p in model.parameters():
+            p.add_(0.1 * torch.randn_like(p))
+    model.eval()
+    examples = _examples(3)
+    batch = collate_examples(examples, max_queries=None)
+    other = replace(batch, state_path=torch.where(batch.state_path == 1, 4, 1))
+    with torch.no_grad():
+        flow, flow_other = (model.log_prob_parts(b)["flow"] for b in (batch, other))
+        path = torch.where(model.sample_paths(batch, 2, torch.Generator().manual_seed(0)) == 1, 1, 4)
+        samples = []
+        for p in (path, 5 - path):  # 저유량 산소(1)와 침습 환기(4)를 맞바꾼 경로
+            model.fixed_paths = (p, None)
+            samples.append(model.sample(batch, 2, generator=torch.Generator().manual_seed(1)).numpy())
+        model.fixed_paths = None
+    # 반환은 배치의 질의 순서 [n, B, Q]다. 상태·사망 질의(변수 2, 3)와 연속값 질의를 나눠 비교한다.
+    state = np.broadcast_to((batch.query_var >= 2).numpy(), samples[0].shape)
+    if path_free:
+        torch.testing.assert_close(flow, flow_other)
+        np.testing.assert_allclose(samples[0][~state], samples[1][~state], atol=1e-6)
+    else:
+        assert not torch.allclose(flow, flow_other)
+        assert not np.allclose(samples[0][~state], samples[1][~state])
+    assert not np.array_equal(samples[0][state], samples[1][state])  # 상태 출력은 경로를 따른다
+
+
 def test_graph_history_reads_queries_independently_and_keeps_path_frozen():
     torch.manual_seed(7)
     cfg = _cfg(fm_arch="mix", query_self_attn=False, n_hist_feats=2)

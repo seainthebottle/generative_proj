@@ -18,7 +18,9 @@ actually showed in the next 24 hours, on three aspects:
 The per-variable CRPS (patient mean, in the variable's unit), 80% coverage and median bias are written separately.
 By default (--design shared) both methods generate the continuous variables on the same support-state and treatment
 paths drawn by the direct-conditioning model, so reintubation and death are the same for both and only the continuous
-variables differ; --design constrained summarizes the earlier first-state-constraint runs.
+variables differ; --design pathfree does the same with a decision-free FM that does not see those paths, so the
+decision reaches its continuous variables only through the classifier; --design constrained summarizes the earlier
+first-state-constraint runs.
 When per-case event probabilities are saved, the event Brier difference against direct conditioning gets a paired
 patient-level bootstrap 95% interval.
 """
@@ -49,6 +51,14 @@ DESIGNS = {
         ("Classifier guidance", "exp2_fm_base", SHARED + "_physiology_exp2_physiology_w1" + MAINTAIN),
         # Same decision-free FM on the same paths without the gradient: what the guidance itself adds.
         ("Decision-free FM, no gradient", "exp2_fm_base", SHARED + MAINTAIN),
+    ),
+    # Same paths, but the decision-free FM's continuous generator does not see them (trained with the paths unknown),
+    # so the decision reaches its continuous variables only through the classifier. Under "shared" the first state
+    # already carries the decision to the decision-free FM, and the gradient adds it a second time.
+    "pathfree": (
+        ("Direct conditioning", "re_v21", SHARED + MAINTAIN),
+        ("Classifier guidance", "exp2_fm_pathfree", SHARED + "_physiology_exp2_physiology_w1" + MAINTAIN),
+        ("Decision-free FM, no gradient", "exp2_fm_pathfree", SHARED + MAINTAIN),
     ),
     # Earlier design: classifier guidance on the decision-free state chain, i.e. the first-state constraint.
     "constrained": (
@@ -143,8 +153,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--n-boot", type=int, default=2000)
     parser.add_argument("--seed", type=int, default=7)
     parser.add_argument("--design", choices=tuple(DESIGNS), default="shared",
-                        help="shared: both methods on the same state and treatment paths (main); constrained: the "
-                             "earlier first-state constraint on the decision-free state chain.")
+                        help="shared: both methods on the same state and treatment paths (main); pathfree: the same paths, "
+                             "but the decision-free FM does not see them; constrained: the earlier first-state "
+                             "constraint on the decision-free state chain.")
     parser.add_argument("--run-suffix", default="",
                         help="Suffix of every arm's run directory and of the summary files, e.g. _l3.")
     args = parser.parse_args(argv)

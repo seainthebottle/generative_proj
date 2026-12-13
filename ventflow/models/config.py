@@ -92,6 +92,9 @@ class ModelConfig:
     fm_steps: int = 16  # 생성 때 중점법 적분 단계 수(평가에서 바꿀 수 있다)
     # classifier-free guidance: 학습 때 흐름 쪽 전략 조건을 이 확률로 "모름"(학습되는 null 임베딩)으로 바꾼다.
     cfg_drop: float = 0.0
+    # 연속값 generator가 t₀ 이후 상태·처치 경로를 조건으로 받지 않는다(학습과 생성 모두 "모름"). 결정은 첫 상태로 정해지므로
+    # 경로를 받으면 결정 없이 학습한 모델도 결정을 아는 셈이 된다. 실험 2 classifier guidance에서 결정이 분류기로만 들어가게 한다.
+    flow_path_free: bool = False
 
     def to_dict(self) -> dict:
         d = asdict(self)
