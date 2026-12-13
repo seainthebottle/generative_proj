@@ -192,6 +192,79 @@ class ConstrainedSampler:
         return outs, diags
 
 
+class SharedPathSampler:
+    """공통 경로 비교: 상태·처치 경로는 결정을 입력으로 받는 모델(path_model)이 뽑고, 연속 임상 변수만 비교할 모델이 생성한다.
+
+    결정은 첫 1시간 상태로 정해지므로, 상태 사슬에서 결정을 반영하는 정확한 classifier guidance는 첫 상태 제약과 같아져
+    direct conditioning과 같은 분포를 겨냥한다(보고서 A.5). 그래서 두 방법을 같은 상태·처치 경로 위에 올려,
+    결정을 연속 임상 변수 생성에 반영하는 방식만 비교한다.
+    - direct conditioning: path_model 자신이 결정과 공통 경로를 조건으로 연속값을 생성한다(classifier 없음).
+    - classifier guidance: 결정 없이 학습한 모델이 같은 경로를 조건으로 생성하고, 따로 학습한 생리 분류기의
+      gradient를 velocity에 더한다(classifier를 주면).
+    경로는 path_model의 첫 상태를 결정에 맞게 제한해 뽑는다(정합성 필터의 거부 표집과 같은 분포, 버리는 표본 없음).
+    경로와 연속값의 시작 잡음은 서로 다른 난수 생성기에서 같은 seed로 뽑으므로, 모델이 달라도 사례마다 같은 경로와
+    같은 잡음을 쓴다(짝지은 비교).
+    """
+
+    def __init__(self, path_model: ForecastModel, model: ForecastModel, fs, device: torch.device, n_out: int = 100,
+                 batch_size: int = 4, max_history: int | None = 1024, classifier=None, strength: float = 1.0):
+        for m in (path_model, model):
+            if not (m.is_fm and m.cfg.discrete_states):
+                raise ValueError("공통 경로 비교에는 이산 상태 사슬이 있는 FM이 필요하다.")
+            if m.cfg.abrupt_cond:
+                raise ValueError("공통 경로 비교는 급변 조건 모델을 지원하지 않는다.")
+        if not path_model.cfg.n_strategies:
+            raise ValueError("경로 모델은 결정을 입력으로 받는 모델(direct conditioning)이어야 한다.")
+        if (path_model.treats is None) != (model.treats is None):
+            raise ValueError("두 모델의 처치 사슬 유무가 같아야 한다.")
+        if classifier is not None and model.cfg.n_strategies:
+            raise ValueError("classifier guidance는 결정 없이 학습한 모델에 적용한다.")
+        self.path_model, self.model, self.fs, self.device = path_model.eval(), model.eval(), fs, device
+        self.n_out, self.batch_size, self.max_history = n_out, batch_size, max_history
+        self.classifier, self.strength = classifier, strength
+        self.grid = grid_pairs([fs.out_codes[v] for v in CLASSIFIER_VARS])
+
+    @torch.no_grad()
+    def sample(self, examples: list[CaseExample], strategies, seed: int) -> tuple[list[np.ndarray], list[dict]]:
+        path_gen = torch.Generator().manual_seed(seed)
+        flow_gen = torch.Generator().manual_seed(seed + 1_000_003)
+        outs, diags = [], []
+        n = self.n_out
+        for s in range(0, len(examples), self.batch_size):
+            chunk = examples[s : s + self.batch_size]
+            expanded, indices = zip(*(ensure_queries(ex, self.grid) for ex in chunk))
+            batch = collate_examples(expanded, max_queries=None, max_history=self.max_history, pad_multiple=64).to(self.device)
+            a = [int(x) for x in strategies[s : s + len(chunk)]]
+            allowed = torch.zeros(len(chunk), 6, dtype=torch.bool, device=self.device)
+            for b, ab in enumerate(a):
+                allowed[b, list(FIRST_ALLOWED[ab])] = True
+            c = self.path_model.condition(batch)
+            path = self.path_model.sample_paths(batch, n, path_gen, cond=c, first_allowed=allowed)
+            tpath = (self.path_model.sample_treats(batch, path, n, path_gen, cond=c)
+                     if self.path_model.treats is not None else None)
+            guidance = None
+            if self.classifier is not None and self.strength:
+                from .physiology import make_guidance
+
+                original_indices = torch.as_tensor(np.stack(indices), device=self.device)
+                sorted_indices = self.model._sort_order(batch).argsort(dim=1).gather(1, original_indices)
+                guidance = make_guidance(self.classifier, sorted_indices,
+                                         torch.tensor(a, device=self.device), self.strength)
+            start = perf_counter()
+            self.model.fixed_paths = (path, tpath)
+            try:
+                smp = self.model.sample(batch, n, generator=flow_gen, physiology_guidance=guidance).cpu().numpy()
+            finally:
+                self.model.fixed_paths = None
+            seconds = (perf_counter() - start) / len(chunk)
+            for b, ex in enumerate(chunk):
+                outs.append(smp[:, b, : len(ex.query_time)])
+                diags.append({"strategy": a[b], "p_extubation_given_H": float("nan"),
+                              "generation_seconds_per_case": seconds, "discard_frac": 0.0, "ess": float(n),
+                              "ess_frac": 1.0, "low_ess": False, "positivity_flag": False, "failed": False})
+        return outs, diags
+
+
 class CFGSampler:
     """정규화 흐름(NF)의 classifier-free guidance: 정확한 밀도 비로 importance resampling.
 

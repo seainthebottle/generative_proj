@@ -70,6 +70,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--exp2-references", action="store_true",
                         help="Add experiment 2 references on validation: the decision-free FM without conditioning, "
                              "state-constrained conditioning, and an extubation-weighted base for post-hoc methods.")
+    parser.add_argument("--exp2-shared-path", action="store_true",
+                        help="Experiment 2 main comparison on validation: direct conditioning and classifier guidance "
+                             "generate the continuous variables on the same state and treatment paths drawn by re_v21.")
     parser.add_argument("--dry-run", action="store_true", help="Print commands without writing files.")
     args = parser.parse_args(argv)
     device = ("--device", args.device)
@@ -81,6 +84,7 @@ def main(argv: list[str] | None = None) -> int:
             subprocess.run(full, cwd=ROOT, check=True)
 
     if sum((args.sweep_fm_generation, args.compare_history_encoders, args.grafiti_nf_fm, args.exp2_references,
+            args.exp2_shared_path,
             args.exp1_layers is not None, args.exp2_layers is not None)) > 1:
         parser.error("Choose a single comparison mode.")
     if args.history_encoder and not args.compare_history_encoders:
@@ -108,6 +112,23 @@ def main(argv: list[str] | None = None) -> int:
                 run("-m", "ventflow.evaluate", "--run", name, "--split", "val", *EVAL, *device)
         return 0
 
+    if args.exp2_shared_path:
+        if not args.dry_run and not (complete_run("re_v21") and complete_run("exp2_fm_base")):
+            parser.error("--exp2-shared-path requires re_v21 and exp2_fm_base")
+        classifier = "exp2_physiology"
+        if not (OUTPUTS / classifier / "physiology.pt").is_file():
+            run("-m", "ventflow.guidance.physiology", "--base", "exp2_fm_base", "--run", classifier, *device)
+        # Only extubations are scored, so keep 50 maintain cases (summarize_exp2.MAINTAIN).
+        common = ("-m", "ventflow.evaluate", "--split", "val", "--shared-path-from", "re_v21",
+                  "--max-maintain", "50", *EVAL, *device)
+        run(*common, "--run", "re_v21")  # direct conditioning on its own paths
+        run(*common, "--run", "exp2_fm_base", "--physiology-classifier", classifier)  # classifier guidance
+        run(*common, "--run", "exp2_fm_base")  # the same decision-free FM without the gradient
+        if not (OUTPUTS / "baseline_locf_extubation_val.csv.gz").is_file():
+            run("scripts/extubation_locf.py", "--split", "val")
+        run("scripts/summarize_exp2.py", "--split", "val")
+        return 0
+
     if args.exp2_references:
         if not args.dry_run and (not complete_run("exp2_fm_base") or not GP.is_file()):
             parser.error("--exp2-references requires exp2_fm_base and its GP noise settings")
@@ -129,7 +150,9 @@ def main(argv: list[str] | None = None) -> int:
         # classifier is the indicator of that state and guidance constrains the first step (A.5).
         for base in ("exp2_fm_base", weighted):
             run(*common, "--run", base, "--constrained")
-        run("scripts/summarize_exp2.py", "--split", "val")
+        if not (OUTPUTS / "baseline_locf_extubation_val.csv.gz").is_file():
+            run("scripts/extubation_locf.py", "--split", "val")  # decision-matched probabilistic LOCF
+        run("scripts/summarize_exp2.py", "--split", "val", "--design", "constrained")
         return 0
 
     required = (
@@ -192,7 +215,9 @@ def main(argv: list[str] | None = None) -> int:
         run(*common, "--run", direct, "--no-filter")
         for model in (base, weighted):
             run(*common, "--run", model, "--constrained")
-        run("scripts/summarize_exp2.py", "--split", "val", "--run-suffix", suffix)
+        if not (OUTPUTS / "baseline_locf_extubation_val.csv.gz").is_file():
+            run("scripts/extubation_locf.py", "--split", "val")  # decision-matched probabilistic LOCF
+        run("scripts/summarize_exp2.py", "--split", "val", "--design", "constrained", "--run-suffix", suffix)
         return 0
 
     if args.exp1_layers is not None:

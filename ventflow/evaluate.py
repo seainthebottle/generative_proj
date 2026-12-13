@@ -483,7 +483,10 @@ def main(argv=None) -> int:
                     help="--run의 p(Y|H) 모델(이산 상태 사슬)을 첫 시각 상태 제약으로 전략별 조건화해 채점(파일 이름 _constrained)")
     ap.add_argument("--physiology-comparison", action="store_true",
                     help="FM의 첫 상태를 전략에 맞게 제한하고 공통 생리 격자로 채점")
-    ap.add_argument("--physiology-classifier", help="생성 중 분류기 실행 이름. --physiology-comparison 필요")
+    ap.add_argument("--shared-path-from", default=None,
+                    help="공통 경로 비교: 이 실행(결정을 입력으로 받는 FM)이 뽑은 상태·처치 경로 위에서 --run의 FM이 연속값만 "
+                         "생성한다. --physiology-classifier를 주면 그 gradient를 더한다(파일 이름 _sharedpath_<실행>)")
+    ap.add_argument("--physiology-classifier", help="생성 중 분류기 실행 이름. --physiology-comparison 또는 --shared-path-from 필요")
     ap.add_argument("--physiology-strength", type=float, default=1.0, help="생성 중 분류기 기울기 배율")
     ap.add_argument("--proposals", type=int, default=200, help="guidance 제안 표본 수(M)")
     ap.add_argument("--w", type=float, default=1.0, help="guidance 강도. 1이 Bayes 규칙(평가 기본값)")
@@ -518,8 +521,11 @@ def main(argv=None) -> int:
     ap.add_argument("--m2", default=str(PROJECT_ROOT / "data" / "m2"))
     args = ap.parse_args(argv)
 
-    if args.physiology_classifier and not args.physiology_comparison:
-        ap.error("--physiology-classifier requires --physiology-comparison")
+    if args.physiology_classifier and not (args.physiology_comparison or args.shared_path_from):
+        ap.error("--physiology-classifier requires --physiology-comparison or --shared-path-from")
+    if args.shared_path_from and (args.classifier or args.constrained or args.physiology_comparison
+                                  or args.cfg_w != 1 or args.treat_w != 1):
+        ap.error("--shared-path-from requires a standalone FM comparison")
     if args.physiology_comparison and (args.classifier or args.constrained or args.cfg_w != 1 or args.treat_w != 1):
         ap.error("--physiology-comparison requires a standalone FM comparison")
     if not np.isfinite(args.physiology_strength) or args.physiology_strength < 0:
@@ -550,6 +556,31 @@ def main(argv=None) -> int:
             sampler = ConstrainedSampler(model, fs, device, n_out=args.samples, batch_size=args.batch_size,
                                          max_history=args.max_history)
             print(f"상태 제약 조건화: 기반 {args.run}(p(Y|H)), 첫 시각 상태를 관찰된 전략으로 제한")
+        if args.shared_path_from:
+            from ventflow.guidance.physiology import PhysiologyClassifier, flow_signature
+            from ventflow.guidance.sampler import SharedPathSampler
+
+            path_model, path_extra = load_checkpoint(PROJECT_ROOT / "outputs" / args.shared_path_from / "model.pt", device)
+            key = lambda d: json.dumps(d, sort_keys=True, default=float)  # noqa: E731
+            if key(path_extra["feature_space"]) != key(extra["feature_space"]):
+                ap.error("--shared-path-from and --run use different feature spaces")
+            physiology_classifier = None
+            if args.physiology_classifier:
+                path = PROJECT_ROOT / "outputs" / args.physiology_classifier / "physiology.pt"
+                checkpoint = torch.load(path, map_location=device, weights_only=True)
+                if checkpoint["signature"] != flow_signature(model, fs):
+                    ap.error("Classifier and FM checkpoints use different feature spaces or FM noise settings")
+                physiology_classifier = PhysiologyClassifier().to(device).eval()
+                physiology_classifier.load_state_dict(checkpoint["state_dict"])
+            try:
+                sampler = SharedPathSampler(path_model, model, fs, device, n_out=args.samples,
+                                            batch_size=args.batch_size, max_history=args.max_history,
+                                            classifier=physiology_classifier, strength=args.physiology_strength)
+            except ValueError as error:
+                ap.error(str(error))
+            print(f"공통 경로 비교: 상태·처치 경로는 {args.shared_path_from}, 연속값은 {args.run}"
+                  + (f" + 생리 분류기 {args.physiology_classifier}(w={args.physiology_strength:g})"
+                     if physiology_classifier is not None else ""))
         if args.physiology_comparison:
             from ventflow.guidance.physiology import PhysiologyClassifier, flow_signature
             from ventflow.guidance.sampler import ConstrainedSampler
@@ -720,6 +751,10 @@ def main(argv=None) -> int:
     if args.physiology_comparison:
         suffix += (f"_physiology_{args.physiology_classifier}_w{args.physiology_strength:g}"
                    if args.physiology_classifier else "_physiology_off")
+    if args.shared_path_from:
+        suffix += f"_sharedpath_{args.shared_path_from}"
+        suffix += (f"_physiology_{args.physiology_classifier}_w{args.physiology_strength:g}"
+                   if args.physiology_classifier else "")
     suffix += f"_cfgw{args.cfg_w:g}" if args.cfg_w != 1.0 else ""
     suffix += f"_tw{args.treat_w:g}" if args.treat_w != 1.0 else ""
     if args.fm_steps and args.fm_steps != int(getattr(model.cfg, "fm_steps", 16)):  # 학습 설정과 다른 적분 단계 수

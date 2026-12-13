@@ -124,6 +124,42 @@ foreach ($model in @("exp2_fm_base", "re_v21")) {
 **Experiment Results** 링크를 누르면 된다. 저장된 집계 CSV와 진행 로그를 15초마다 읽는다.
 평가 출력을 별도 파일로 남기지 않은 실행은 결과가 저장될 때 표시된다.
 
+### 실험 2 본 비교 · 공통 상태 경로 (2026-12-13)
+
+결정은 첫 1시간 호흡 지원 상태로 정의된다. 그래서 상태 사슬에 거는 정확한 classifier guidance는 분류기가
+그 상태의 indicator가 되어 첫 상태 제약과 같아지고, direct conditioning과 같은 분포 p(Y | H, a)를 겨냥한다.
+앞의 비교(상태 제약)에서 두 방법이 같게 나온 것은 이 때문이다. 본 비교는 두 방법을 같은 상태·처치 경로 위에
+올려, 결정을 연속 임상 변수 생성에 반영하는 방식만 비교한다.
+
+```powershell
+python scripts/run_experiments.py --exp2-shared-path
+```
+
+| 조건 | 상태·처치 경로 | 연속 임상 변수 | 출력 접미사 |
+|---|---|---|---|
+| Direct conditioning | `re_v21`(첫 상태를 결정에 맞게 제한) | `re_v21`(결정 입력) | `_sharedpath_re_v21_mm50` |
+| Classifier guidance | 같은 경로 | `exp2_fm_base` + `exp2_physiology` gradient | `_sharedpath_re_v21_physiology_exp2_physiology_w1_mm50` |
+| 결정 없는 FM, gradient 없음 | 같은 경로 | `exp2_fm_base` | `_sharedpath_re_v21_mm50` |
+
+- 경로와 연속값의 시작 잡음은 서로 다른 난수 생성기에서 같은 seed로 뽑아, 세 조건이 사례마다 같은 경로와
+  같은 잡음을 쓴다(`ventflow/guidance/sampler.py`의 `SharedPathSampler`, `evaluate --shared-path-from`).
+- 재삽관·사망은 경로가 같으므로 세 조건이 같다. 비교는 CRPS / 발관 사례 확률적 LOCF, 80% 구간 포함률,
+  급변 AUROC로 한다. 세 번째 조건은 gradient 자체의 효과를 보기 위한 것이다.
+- 실험 2는 발관 사례만 채점하므로 유지 사례는 50개만 생성한다(`--max-maintain 50`).
+- 요약은 `scripts/summarize_exp2.py`(기본 `--design shared`)가 `outputs/exp2_summary_val.csv`에 쓴다.
+  앞의 상태 제약 비교는 `--design constrained`로 `outputs/exp2_summary_constrained_val.csv`에 남긴다.
+
+#### 나중에 시도할 안 · 결정 정의를 첫 상태에서 떼기
+
+상태 사슬에서도 classifier guidance가 첫 상태 제약 이상의 일을 하게 하려면, 결정을 생성 경로에서 읽히지 않는
+별도 행위로 정의해야 한다. 예를 들어 결정을 t₀의 임상의 행위(발관 시도 기록)로 두고, 첫 1시간 상태는 결정과
+독립적으로 생성되게 한다. 그러면 분류기 p(a | H, Y)는 indicator가 아니라 경로 전체에서 학습한 확률이 되어,
+상태 사슬에도 학습한 분류기의 guidance를 걸 수 있다.
+
+- 필요한 일: 결정 라벨 재정의(cases의 action과 첫 상태 정합성 규칙 분리), 생성된 첫 상태가 결정과 어긋나는
+  경우의 처리 규칙, 결정 없는 모델과 direct 모델 재학습, 상태 사슬용 단계별 분류기(FUDGE 방식) 학습.
+- 대가: 재학습 비용이 크고, 실험 1과 같은 결정 정의를 쓰지 않게 되어 두 실험의 연결이 약해진다.
+
 ## 실험 1 · NF와 FM의 24시간 예측 비교 (설정 확정 후 test)
 
 ```bash

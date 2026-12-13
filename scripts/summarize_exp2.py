@@ -2,9 +2,12 @@
 
 Every arm is scored on the actual extubation cases of the split, with t0 at the extubation, against what each patient
 actually showed in the next 24 hours, on three aspects:
-- accuracy: the CRPS of the 12 continuous clinical variables at the measured times, as the ratio to the probabilistic
-  LOCF of the same queries (the last value before t0 plus train residuals; it does not use the decision), geometric
-  mean over variables with a patient-level bootstrap 95% interval. Below 1 means the model is better;
+- accuracy: the CRPS of the 12 continuous clinical variables at the measured times, as the ratio to the
+  decision-matched probabilistic LOCF of the same queries (the last value before t0 plus the residuals of the train
+  split's actual extubations, scripts/extubation_locf.py), geometric mean over variables with a patient-level
+  bootstrap 95% interval. Below 1 means the model is better. Like both methods this baseline knows the decision, so a
+  ratio below 1 means the history was used to tell patients apart. The ratio to the ordinary probabilistic LOCF
+  (pooled train residuals, mostly ventilator kept) is kept as a secondary column;
 - calibration: the share of actual values inside the generated 80% interval (target 0.80), averaged over the 10
   continuous variables (GCS motor and RASS are integer scores, so their intervals cover more by construction), and
   the median bias per variable;
@@ -13,6 +16,9 @@ actually showed in the next 24 hours, on three aspects:
   per-case probability and, when saved, its AUROC.
 
 The per-variable CRPS (patient mean, in the variable's unit), 80% coverage and median bias are written separately.
+By default (--design shared) both methods generate the continuous variables on the same support-state and treatment
+paths drawn by the direct-conditioning model, so reintubation and death are the same for both and only the continuous
+variables differ; --design constrained summarizes the earlier first-state-constraint runs.
 When per-case event probabilities are saved, the event Brier difference against direct conditioning gets a paired
 patient-level bootstrap 95% interval.
 """
@@ -30,14 +36,28 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from ventflow.evaluation.forecast import BANDS as CRPS_BANDS, MIN_CELL, NOT_PHYSIO, ORDINAL  # noqa: E402
 
 OUTPUTS = Path(__file__).resolve().parents[1] / "outputs"
-ARMS = (  # (label, run directory, file suffix); variants follow their method
-    ("Direct conditioning", "re_v21", ""),
-    ("Direct conditioning, no first-hour filter", "re_v21", "_nofilter"),
-    # Classifier guidance on the decision-free state chain. The decision is the first support state, so the
-    # classifier p(a | s_1, H) is its indicator and guidance renormalises the first step (report A.5).
-    ("Classifier guidance", "exp2_fm_base", "_constrained"),
-    ("Classifier guidance, extubation weight 15", "exp2_fm_base_w15", "_constrained"),
-)
+SHARED = "_sharedpath_re_v21"
+MAINTAIN = "_mm50"  # experiment 2 scores extubations only, so the shared-path runs keep just 50 maintain cases
+DESIGNS = {
+    # Main design: both methods generate the continuous variables on the same support-state and treatment paths,
+    # drawn by the direct-conditioning model with its first state matched to the decision. On the state chain any
+    # exact classifier is the indicator of the first state, so guidance there would only repeat that constraint;
+    # the comparison is therefore how each method puts the decision into the continuous variables.
+    "shared": (
+        ("Direct conditioning", "re_v21", SHARED + MAINTAIN),
+        # Decision-free FM plus the gradient of a separately trained physiology classifier (A.5).
+        ("Classifier guidance", "exp2_fm_base", SHARED + "_physiology_exp2_physiology_w1" + MAINTAIN),
+        # Same decision-free FM on the same paths without the gradient: what the guidance itself adds.
+        ("Decision-free FM, no gradient", "exp2_fm_base", SHARED + MAINTAIN),
+    ),
+    # Earlier design: classifier guidance on the decision-free state chain, i.e. the first-state constraint.
+    "constrained": (
+        ("Direct conditioning", "re_v21", ""),
+        ("Direct conditioning, no first-hour filter", "re_v21", "_nofilter"),
+        ("Classifier guidance", "exp2_fm_base", "_constrained"),
+        ("Classifier guidance, extubation weight 15", "exp2_fm_base_w15", "_constrained"),
+    ),
+}
 REFERENCE = "Direct conditioning"
 EVENTS = ("reintubation", "death")
 EXTUBATION = 0  # action code of extubation in the query files
@@ -45,15 +65,35 @@ BANDS = [*CRPS_BANDS, ("0-24h", 0, 24)]
 BAND_NAMES = [b for b, _, _ in BANDS]
 
 
-def extubation_queries(path: Path) -> pd.DataFrame:
+KEYS = ["subject_id", "var", "time", "gap"]
+
+
+def extubation_queries(path: Path, baseline: pd.DataFrame | None) -> pd.DataFrame:
+    """Extubation queries of one arm; with the decision-matched baseline merged as lvx_crps when it is available."""
     d = pd.read_csv(path)
-    return d[(d.action == EXTUBATION) & ~d["var"].isin(NOT_PHYSIO)]
+    d = d[(d.action == EXTUBATION) & ~d["var"].isin(NOT_PHYSIO)].copy()
+    if baseline is not None:
+        d["time"], d["gap"] = d.time.round(4), d.gap.round(4)
+        n = len(d)
+        d = d.merge(baseline, on=KEYS, how="left", validate="many_to_one")
+        assert len(d) == n
+    return d
 
 
-def locf_ratio(d: pd.DataFrame, n_boot: int, seed: int) -> dict[str, str]:
-    """Per band: geometric mean over variables of mean CRPS / mean probabilistic-LOCF CRPS (patient means, queries
-    with a last value), with a patient-level bootstrap 95% interval."""
-    q = d[d.lvr_crps.notna()]
+def load_baseline(split: str) -> pd.DataFrame | None:
+    path = OUTPUTS / f"baseline_locf_extubation_{split}.csv.gz"
+    if not path.is_file():
+        print(f"{path.name} missing: run scripts/extubation_locf.py --split {split} for the decision-matched LOCF.")
+        return None
+    b = pd.read_csv(path)
+    b["time"], b["gap"] = b.time.round(4), b.gap.round(4)
+    return b.drop_duplicates(KEYS)
+
+
+def locf_ratio(d: pd.DataFrame, n_boot: int, seed: int, column: str = "lvr_crps") -> dict[str, str]:
+    """Per band: geometric mean over variables of mean CRPS / mean baseline CRPS (patient means, queries with a last
+    value), with a patient-level bootstrap 95% interval."""
+    q = d[d[column].notna()].rename(columns={column: "base_crps"})
     ids = np.unique(q.subject_id)
     col = {s: i for i, s in enumerate(ids)}
     W = np.random.default_rng(seed).multinomial(len(ids), np.full(len(ids), 1 / len(ids)), size=n_boot).astype(float)
@@ -61,12 +101,12 @@ def locf_ratio(d: pd.DataFrame, n_boot: int, seed: int) -> dict[str, str]:
     for band, lo, hi in BANDS:
         point, draws = [], []
         for _, g in q[(q.time > lo) & (q.time <= hi)].groupby("var"):
-            pm = g.groupby("subject_id")[["crps", "lvr_crps"]].mean()
+            pm = g.groupby("subject_id")[["crps", "base_crps"]].mean()
             if len(pm) < MIN_CELL:
                 continue
             w = W[:, [col[s] for s in pm.index]]
-            point.append(np.log(pm.crps.mean() / pm.lvr_crps.mean()))
-            draws.append(np.log((w @ pm.crps.to_numpy()) / (w @ pm.lvr_crps.to_numpy())))
+            point.append(np.log(pm.crps.mean() / pm.base_crps.mean()))
+            draws.append(np.log((w @ pm.crps.to_numpy()) / (w @ pm.base_crps.to_numpy())))
         if point:
             lo_, hi_ = np.nanquantile(np.exp(np.mean(draws, axis=0)), [0.025, 0.975])
             out[band] = f"{np.exp(np.mean(point)):.3f} ({lo_:.3f}, {hi_:.3f})"
@@ -102,20 +142,29 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--split", default="val", choices=("val", "test"))
     parser.add_argument("--n-boot", type=int, default=2000)
     parser.add_argument("--seed", type=int, default=7)
+    parser.add_argument("--design", choices=tuple(DESIGNS), default="shared",
+                        help="shared: both methods on the same state and treatment paths (main); constrained: the "
+                             "earlier first-state constraint on the decision-free state chain.")
     parser.add_argument("--run-suffix", default="",
                         help="Suffix of every arm's run directory and of the summary files, e.g. _l3.")
     args = parser.parse_args(argv)
     tag = args.run_suffix
+    name = tag + ("" if args.design == "shared" else f"_{args.design}")
 
     rows, per_var, cases = [], [], {}
-    for label, run, suffix in ARMS:
+    baseline = load_baseline(args.split)
+    for label, run, suffix in DESIGNS[args.design]:
         run += tag
         queries = OUTPUTS / run / f"heldout_queries_{args.split}{suffix}_grid.csv.gz"
         if not queries.is_file():
             rows.append({"method": label, "status": f"missing {queries.relative_to(OUTPUTS.parent)}"})
             continue
-        d = extubation_queries(queries)
-        row = {"method": label, **{f"crps_vs_locf_{b}": v for b, v in locf_ratio(d, args.n_boot, args.seed).items()}}
+        d = extubation_queries(queries, baseline)
+        row = {"method": label}
+        if baseline is not None:
+            row.update({f"crps_vs_extubation_locf_{b}": v
+                        for b, v in locf_ratio(d, args.n_boot, args.seed, "lvx_crps").items()})
+        row.update({f"crps_vs_locf_{b}": v for b, v in locf_ratio(d, args.n_boot, args.seed).items()})
         v = by_variable(d).assign(method=label)
         per_var.append(v)
         whole = v[v.band == "0-24h"]
@@ -152,17 +201,22 @@ def main(argv: list[str] | None = None) -> int:
             for ev in EVENTS:
                 row[f"{ev}_brier_diff"] = event_brier_difference(
                     a[a.event == ev], r[r.event == ev], args.n_boot, args.seed)
+    if not per_var:
+        print("\n".join(r["status"] for r in rows))
+        print("No arm has results yet; nothing written.")
+        return 1
     summary = pd.DataFrame(rows)
-    path = OUTPUTS / f"exp2_summary{tag}_{args.split}.csv"
+    path = OUTPUTS / f"exp2_summary{name}_{args.split}.csv"
     summary.to_csv(path, index=False)
-    print("Actual extubation cases, t0 at the extubation. crps_vs_locf: CRPS / probabilistic LOCF CRPS, geometric mean "
-          "over the 12 variables (below 1 = model better). coverage80: share of actual values in the generated 80% "
+    print("Actual extubation cases, t0 at the extubation. crps_vs_extubation_locf: CRPS / decision-matched probabilistic "
+          "LOCF CRPS (train extubation residuals); crps_vs_locf: the same against the ordinary probabilistic LOCF. "
+          "Geometric mean over the 12 variables (below 1 = model better). coverage80: share of actual values in the generated 80% "
           "interval (target 0.80). abrupt_auroc: generated abrupt-change fraction vs actual abrupt change. Events: "
           "generated vs observed 24-hour rate and Brier of the per-case probability.")
     with pd.option_context("display.width", 250, "display.max_columns", 40):
         print(summary.to_string(index=False))
 
-    var_path = OUTPUTS / f"exp2_by_variable{tag}_{args.split}.csv"
+    var_path = OUTPUTS / f"exp2_by_variable{name}_{args.split}.csv"
     if per_var:
         table = pd.concat(per_var).pivot_table(index=["var", "band"], columns="method",
                                                values=["crps", "coverage80", "bias"])

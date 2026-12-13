@@ -473,6 +473,41 @@ def test_physiology_guidance_changes_only_continuous_samples(conditioned):
         assert diag["generation_seconds_per_case"] > 0
 
 
+def test_shared_path_sampler_keeps_paths_and_changes_only_continuous_samples():
+    """공통 경로 비교: 모든 비교 대상이 결정 조건 모델이 뽑은 같은 상태 경로를 쓰고, 연속값만 다르다."""
+    from ventflow.features.dataset import FeatureSpace
+    from ventflow.guidance.physiology import PhysiologyClassifier
+    from ventflow.guidance.sampler import SharedPathSampler
+
+    torch.manual_seed(5)
+    base = dict(fm_arch="mix", fm_steps=2, n_out_vars=6, fm_noise="gp", fm_noise_rho=(0.2,) * 6, fm_noise_ell=(2.0,) * 6)
+    direct = ForecastModel(replace(_cfg(), n_strategies=2, **base)).eval()
+    free = ForecastModel(replace(_cfg(), n_strategies=0, **base)).eval()
+    fs = FeatureSpace(hist_vars=[], out_vars=["hr", "spo2", "support_state", "death", "map", "rr"])
+    examples = [replace(ex, anchor=np.pad(ex.anchor, ((0, 2), (0, 0)))) for ex in _examples(3)]
+    strategies = [ex.strategy for ex in examples]
+    cpu = torch.device("cpu")
+    arms = {
+        "direct": SharedPathSampler(direct, direct, fs, cpu, n_out=3),
+        "free": SharedPathSampler(direct, free, fs, cpu, n_out=3),
+        "guided": SharedPathSampler(direct, free, fs, cpu, n_out=3, classifier=PhysiologyClassifier().eval()),
+    }
+    out = {name: sampler.sample(examples, strategies, seed=11)[0] for name, sampler in arms.items()}
+    assert free.fixed_paths is None and direct.fixed_paths is None
+    for b, ex in enumerate(examples):
+        state = np.isin(ex.query_var, [2, 3])
+        for name in ("free", "guided"):
+            np.testing.assert_array_equal(out["direct"][b][:, state], out[name][b][:, state])
+            assert np.isfinite(out[name][b]).all()
+        assert not np.allclose(out["free"][b][:, ~state], out["guided"][b][:, ~state])
+        # 학습 전 velocity는 0이라 생성값 = 시작 잡음: 두 모델이 같은 잡음을 쓴다(짝지은 비교)
+        np.testing.assert_allclose(out["direct"][b][:, ~state], out["free"][b][:, ~state], atol=1e-5)
+    with pytest.raises(ValueError):
+        SharedPathSampler(free, free, fs, cpu)  # 경로 모델은 결정을 입력으로 받아야 한다
+    with pytest.raises(ValueError):
+        SharedPathSampler(direct, direct, fs, cpu, classifier=PhysiologyClassifier().eval())
+
+
 def test_graph_history_reads_queries_independently_and_keeps_path_frozen():
     torch.manual_seed(7)
     cfg = _cfg(fm_arch="mix", query_self_attn=False, n_hist_feats=2)

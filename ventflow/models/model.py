@@ -105,6 +105,9 @@ class ForecastModel(nn.Module):
         # 처치 채널 사슬: 생성에서 실제 처치(batch.treat_path)로 고정할 채널 번호. 실제값과 대조할 때 쓴다
         # (실제 처치는 t₀ 이후 정보이므로 예측 성능이 아니라 '처치가 실제와 같을 때의 생리 경과'를 본다).
         self.fix_actual: tuple[int, ...] = ()
+        # 공통 경로 비교: (상태 경로 [n·B, 24], 처치 경로 [n·B, 24(, K)] 또는 None)을 주면 사슬에서 뽑지 않고 이 경로로
+        # 연속값만 생성한다. 다른 모델이 뽑은 경로를 그대로 받아 연속값 generator만 비교할 때 쓴다.
+        self.fixed_paths: tuple[torch.Tensor, torch.Tensor | None] | None = None
         # 처치 guidance 세기(FM, treat_drop으로 학습한 모델): 처치를 아는 조건과 처치만 '모름'인 조건의 속도 차이를 w_t배로.
         self.treat_w = 1.0
 
@@ -440,7 +443,10 @@ class ForecastModel(nn.Module):
         # 급변 조건을 켠 모델은 급변 점수를 먼저 정해 이후 상태와 연속값 생성에 같은 점수를 쓴다.
         s = self.draw_abrupt(batch, n, generator, cond=c) if self.cfg.abrupt_cond else None
         # 예측 1시간 뒤부터 상태를 이어 뽑는다. 발관·유지에 맞는 첫 상태를 지정했다면 첫 시간에 적용한다.
-        path = self.sample_paths(batch, n, generator, cond=c, s=s, first_allowed=first_allowed)
+        if self.fixed_paths is not None:  # 다른 모델이 뽑은 상태·처치 경로를 그대로 쓴다
+            path, fixed_tpath = self.fixed_paths
+        else:
+            path, fixed_tpath = self.sample_paths(batch, n, generator, cond=c, s=s, first_allowed=first_allowed), None
 
         # 환자마다 n개 표본을 뽑으므로 각 표본에 같은 질의 시각과 변수 목록을 붙인다.
         time, var = self._expand(c["time"], n), self._expand(c["var"], n)
@@ -452,7 +458,7 @@ class ForecastModel(nn.Module):
         h_tnull = None
         if self.treats is not None:
             # 이미 뽑은 상태에 맞춰 처치를 생성하고, 각 연속값 질의에는 해당 시각의 처치를 알려준다.
-            tpath = self.sample_treats(batch, path, n, generator, cond=c)
+            tpath = fixed_tpath if fixed_tpath is not None else self.sample_treats(batch, path, n, generator, cond=c)
             self.last_treat = tpath.reshape(n, B, *tpath.shape[1:])
             t0n = self._expand(batch.treat0, n)
             if self.treat_w != 1.0:  # 처치 guidance의 비교 조건: 처치만 '모름'
