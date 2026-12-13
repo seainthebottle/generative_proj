@@ -414,5 +414,24 @@ GraFITi FM/GraFITi NF **0.949**(0.942–0.956)였다. 발관 0–6시간의 GraF
 **1.040**(1.019–1.060)이었다. GraFITi FM의 epoch 시간은 Transformer FM보다 약 43% 짧았다.
 
 예측 정확도를 기준으로 `re_v21`을 주력으로 유지하고 새 학습의 기본 인코더는 Transformer로 정했다.
-세 모델의 상태·처치 사슬도 각자 학습했으므로 관찰된 차이는 모델 전체의 차이다. GraFITi 변형의 테스트 평가는 수행하지 않았다.
+세 모델의 상태·처치 사슬도 각자 학습했으므로 관찰된 차이는 모델 전체의 차이다. GraFITi FM의 테스트 평가는 수행하지 않았다(GraFITi NF는 아래).
 원본 집계와 시간은 각 `outputs/{re_v21,grafiti_fm,grafiti_nf}`의 `heldout_forecast_geomean_val_grid.csv`와 `report.json`에 있다.
+
+### 2026-12-13 GraFITi NF test 평가 (실험 1 추가 비교)
+
+```powershell
+python -m ventflow.evaluate --run grafiti_nf --split test --grid --samples 100 --batch-size 8 --max-history 1536 --device cuda
+```
+
+실험 1과 같은 test 사례(발관 247건, 유지 4,290건)에서 평가했다. 짝지은 비율은 `heldout_queries_test_grid.csv.gz`의
+질의별 CRPS로 변수 × 시간대 환자 평균의 비를 구해 12변수 기하평균하고, 환자 단위 bootstrap 2,000회로 95% 구간을 냈다.
+같은 계산으로 기존 FM/NF 0.982를 재현했다.
+
+| 비율 | 0–1시간 | 0–6시간 | 6–12시간 | 12–24시간 | 전체 (95% 구간) | 발관 사례 (95% 구간) |
+|---|---:|---:|---:|---:|---:|---:|
+| FM `re_v21` / NF `exp1_nf` | 1.002 | 0.987 | 0.979 | 0.961 | 0.982 (0.975–0.989) | 1.008 (0.993–1.023) |
+| FM `re_v21` / GraFITi NF | 0.970 | 0.932 | 0.920 | 0.911 | 0.933 (0.925–0.940) | 0.928 (0.905–0.947) |
+| NF `exp1_nf` / GraFITi NF | 0.969 | 0.944 | 0.940 | 0.948 | 0.950 (0.942–0.958) | 0.921 (0.901–0.936) |
+
+GraFITi NF의 확률적 LOCF 대비 비율은 전체 0.913(0.902–0.925), 발관 사례 0.842이고, LOCF 대비는 0.719다.
+GraFITi NF는 상태·처치 사슬을 따로 학습했으므로 FM과의 차이는 encoder·사슬·generator를 함께 바꾼 전체 효과다.
