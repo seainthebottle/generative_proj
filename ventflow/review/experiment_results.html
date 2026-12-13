@@ -20,7 +20,7 @@ th:first-child{text-align:left} thead th{text-align:center} tbody tr:last-child>
 </head>
 <body><main>
 <h1>Experiment 2 · Physiology Guidance</h1>
-<p>검증 분할에서 모델별로 guidance를 켰을 때 생리 변수 예측이 얼마나 달라지는지 비교합니다.</p>
+<p>검증 분할에서 모든 모델이 re_v21이 뽑은 같은 상태와 치료 경로 위에서 연속 임상 변수를 생성합니다. 첫 상태가 결정에 맞춰져 있어, 경로를 보는 결정 없는 FM은 결정을 이미 압니다. 경로를 보지 않는 FM에서는 guidance를 켰을 때만 분류기로 결정이 들어갑니다.</p>
 <div id="status" class="status" aria-live="polite"></div>
 <div class="results">
 <div class="controls">
@@ -29,10 +29,9 @@ th:first-child{text-align:left} thead th{text-align:center} tbody tr:last-child>
 <label>Metric <select id="metric"><option value="crps">CRPS</option><option value="crps_vs_lvr">CRPS / Probabilistic LOCF</option></select></label>
 <button type="button" id="refresh">Refresh</button>
 </div>
-<p class="note">낮을수록 좋습니다. Δ는 같은 모델에서 guidance를 켰을 때의 상대 변화율입니다. 결과가 저장되기 전에는 해당 셀이 비어 있습니다.</p>
+<p class="note">낮을수록 좋습니다. Δ는 같은 모델에서 guidance를 켰을 때의 상대 변화율입니다. 유지 사례는 50건만 평가합니다. 결과가 저장되기 전에는 해당 셀이 비어 있습니다.</p>
 <div class="scroll"><table aria-label="Physiology guidance comparison">
-<thead><tr><th rowspan="2" scope="col">Variable</th><th colspan="3" scope="colgroup">exp2_fm_base</th><th colspan="3" scope="colgroup">re_v21</th></tr>
-<tr><th scope="col">Off</th><th scope="col">On</th><th scope="col">Δ</th><th scope="col">Off</th><th scope="col">On</th><th scope="col">Δ</th></tr></thead>
+<thead id="head"></thead>
 <tbody id="rows"></tbody></table></div>
 <p class="note" id="message" role="status"></p>
 </div>
@@ -47,34 +46,54 @@ function cell(row, tag, text, cls) {
   row.append(node);
   return node;
 }
+// 모델별 열 묶음: guidance가 없는 모델은 한 열, Off와 On이 있는 모델은 Off, On, Δ
+function groups() {
+  const out = [];
+  results.forEach((entry, index) => {
+    let group = out.find(g => g.model === entry.model);
+    if (!group) out.push(group = { model: entry.model, label: entry.label, off: null, on: null });
+    group[entry.guided ? "on" : "off"] = index;
+  });
+  return out;
+}
+function header(list) {
+  const top = document.createElement("tr"), sub = document.createElement("tr");
+  const corner = cell(top, "th", "Variable"); corner.rowSpan = 2; corner.scope = "col";
+  for (const g of list) {
+    const paired = g.on != null;
+    const th = cell(top, "th", g.label + " (" + g.model + ")"); th.scope = "colgroup"; th.colSpan = paired ? 3 : 1;
+    for (const name of paired ? ["Off", "On", "Δ"] : ["Decision input"]) cell(sub, "th", name).scope = "col";
+  }
+  $("head").replaceChildren(top, sub);
+}
 function render() {
   const action = $("action").value, band = $("band").value, metric = $("metric").value;
   $("status").replaceChildren(); $("rows").replaceChildren();
   for (const entry of results) {
     const card = document.createElement("div");
-    cell(card, "strong", entry.model + (entry.guided ? " · On" : " · Off"));
-    const p = entry.progress, seconds = entry.timings[action];
-    let detail = "Pending";
+    cell(card, "strong", entry.model + (entry.model === "re_v21" ? "" : entry.guided ? " · On" : " · Off"));
+    const seconds = entry.timings[action];
+    let detail = entry.trained ? "Pending" : "Not trained yet";
     if (entry.metrics.length) detail = "Complete" + (seconds == null ? "" : " · " + fmt(seconds, 3) + " s/case");
-    else if (p?.error) detail = "Error in evaluation log";
-    else if (p?.total) detail = "Last logged · " + p.done.toLocaleString() + " / " + p.total.toLocaleString();
-    else if (p) detail = "Log available";
     cell(card, "span", detail);
     $("status").append(card);
   }
+  const list = groups();
+  header(list);
   const selections = results.map(entry => new Map(entry.metrics.filter(
     m => m.action === action && m.band === band).map(m => [m.var, m])));
   const vars = [...new Set(selections.flatMap(m => [...m.keys()]))].sort();
   for (const name of vars) {
     const row = $("rows").insertRow();
     cell(row, "th", name).scope = "row";
-    for (let j = 0; j < selections.length; j += 2) {
-      const off = selections[j].get(name), on = selections[j + 1].get(name);
+    for (const g of list) {
+      const off = selections[g.off]?.get(name), on = g.on == null ? null : selections[g.on].get(name);
       const a = off?.[metric], b = on?.[metric];
-      for (const [value, datum] of [[a, off], [b, on]]) {
+      for (const [value, datum] of g.on == null ? [[a, off]] : [[a, off], [b, on]]) {
         const td = cell(row, "td", fmt(value));
         if (datum?.patients != null) td.title = datum.patients + " patients";
       }
+      if (g.on == null) continue;
       const delta = a > 0 && b != null && off.patients === on.patients ? (b / a - 1) * 100 : null;
       cell(row, "td", delta == null ? "–" : (delta > 0 ? "+" : "") + delta.toFixed(1) + "%",
            delta < 0 ? "good" : delta > 0 ? "bad" : "");

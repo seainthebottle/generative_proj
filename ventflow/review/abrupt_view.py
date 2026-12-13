@@ -342,7 +342,7 @@ def main(argv=None) -> int:
         outputs = PROJECT_ROOT / "outputs"
         f = load_forecaster(outputs / args.run, device)
         f.model.treat_w = args.treat_w
-        if args.run in {"re_v21", "exp2_fm_base"} and args.treat_w == 1.0:
+        if args.run in EXP2_RUNS and args.treat_w == 1.0:
             from ventflow.guidance.physiology import PhysiologyClassifier, flow_signature
 
             from .forecaster import PhysiologyForecaster
@@ -353,7 +353,7 @@ def main(argv=None) -> int:
             if checkpoint is not None:
                 classifier = PhysiologyClassifier().to(device).eval()
                 classifier.load_state_dict(checkpoint["state_dict"])
-            for run in (args.run, "exp2_fm_base" if args.run == "re_v21" else "re_v21"):
+            for run in (args.run, *(run for run in EXP2_RUNS if run != args.run)):
                 if not (outputs / run / "model.pt").is_file():
                     continue
                 base = f if run == args.run else load_forecaster(outputs / run, device)
@@ -397,6 +397,9 @@ def main(argv=None) -> int:
     print(f"저장: {out} (환자 단위 자료, 로컬에서만 열 것)")
     return 0
 
+
+# 실험 2 모델: direct conditioning, 결정 없는 FM, 경로를 보지 않는 결정 없는 FM(결정은 분류기로만 들어간다).
+EXP2_RUNS = ("re_v21", "exp2_fm_base", "exp2_fm_pathfree")
 
 PAGE = r"""<!doctype html><html lang="ko"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">

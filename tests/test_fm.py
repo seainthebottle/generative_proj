@@ -445,14 +445,14 @@ def test_fm_legacy_checkpoint_keys_load():
         assert torch.equal(v, sd[k] + 1.0), k
 
 
-@pytest.mark.parametrize("conditioned", [False, True])
-def test_physiology_guidance_changes_only_continuous_samples(conditioned):
+@pytest.mark.parametrize("conditioned,path_free", [(False, False), (True, False), (False, True)])
+def test_physiology_guidance_changes_only_continuous_samples(conditioned, path_free):
     from ventflow.features.dataset import FeatureSpace
     from ventflow.guidance.physiology import PhysiologyClassifier
     from ventflow.guidance.sampler import ConstrainedSampler
 
     torch.manual_seed(3)
-    cfg = replace(_cfg(fm_arch="mix"), n_strategies=2 if conditioned else 0, fm_steps=2,
+    cfg = replace(_cfg(fm_arch="mix"), n_strategies=2 if conditioned else 0, fm_steps=2, flow_path_free=path_free,
                   n_out_vars=6, fm_noise="gp", fm_noise_rho=(0.2,) * 6, fm_noise_ell=(2.0,) * 6)
     model = ForecastModel(cfg).eval()
     fs = FeatureSpace(hist_vars=[], out_vars=["hr", "spo2", "support_state", "death", "map", "rr"])

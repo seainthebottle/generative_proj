@@ -1,20 +1,31 @@
-"""Read aggregate outputs for the four physiology guidance comparisons."""
+"""Read aggregate outputs of experiment 2 on the shared state and treatment paths (run_experiments.py).
+
+Every arm generates the continuous variables on the paths drawn by re_v21 with the first state matched to the
+decision, so only the continuous variables differ:
+- re_v21: direct conditioning (the decision is an input);
+- exp2_fm_base: decision-free FM that still sees the paths, whose first state carries the decision;
+- exp2_fm_pathfree: decision-free FM that does not see the paths, so with guidance on the decision reaches the
+  continuous variables only through the physiology classifier.
+"""
 from __future__ import annotations
 
 import csv
 import math
-import re
 from pathlib import Path
 from statistics import mean
 
 PAGE_PATH = Path(__file__).with_suffix(".html")
+SHARED = "_sharedpath_re_v21"
+MAINTAIN = "_mm50"
+GUIDED = "_physiology_exp2_physiology_w1"
+# (run, guidance on, label shown above the run's columns)
 CONDITIONS = (
-    ("exp2_fm_base", False, None),
-    ("exp2_fm_base", True, "physiology_retry.log"),
-    ("re_v21", False, "physiology_off_retry.log"),
-    ("re_v21", True, "physiology_on_retry.log"),
+    ("re_v21", False, "Direct conditioning"),
+    ("exp2_fm_base", False, "Decision-free FM, sees paths"),
+    ("exp2_fm_base", True, "Decision-free FM, sees paths"),
+    ("exp2_fm_pathfree", False, "Decision-free FM, no paths"),
+    ("exp2_fm_pathfree", True, "Decision-free FM, no paths"),
 )
-PROGRESS = re.compile(r"생성·채점[^\r\n]*?\|\s*(\d+)/(\d+)")
 
 
 def _rows(path):
@@ -33,28 +44,11 @@ def _number(value):
     return result if math.isfinite(result) else None
 
 
-def _progress(path):
-    try:
-        with path.open("rb") as stream:
-            stream.seek(max(0, path.stat().st_size - 32768))
-            tail = stream.read().decode("utf-8", errors="replace")
-    except FileNotFoundError:
-        return None
-    if "Traceback (most recent call last)" in tail:
-        return {"error": True}
-    matches = PROGRESS.findall(tail)
-    if matches:
-        done, total = map(int, matches[-1])
-        return {"done": done, "total": total}
-    return {}
-
-
 def read_results(outputs: Path):
     results = []
-    for model, enabled, log in CONDITIONS:
+    for model, enabled, label in CONDITIONS:
         directory = outputs / model
-        mode = "exp2_physiology_w1" if enabled else "off"
-        suffix = f"val_physiology_{mode}_grid"
+        suffix = f"val{SHARED}{GUIDED if enabled else ''}{MAINTAIN}_grid"
         diagnostics = _rows(directory / f"guidance_diagnostics_{suffix}.csv")
         scores = _rows(directory / f"heldout_forecast_{suffix}.csv") if diagnostics else []
         timings = {}
@@ -69,6 +63,6 @@ def read_results(outputs: Path):
                 continue
             metrics.append({**{key: row[key] for key in ("var", "band", "action")},
                             **{key: _number(row.get(key)) for key in ("crps", "crps_vs_lvr", "patients")}})
-        results.append({"model": model, "guided": enabled, "metrics": metrics, "timings": timings,
-                        "progress": _progress(directory / log) if log and not metrics else None})
+        results.append({"model": model, "label": label, "guided": enabled, "metrics": metrics, "timings": timings,
+                        "trained": (directory / "model.pt").is_file()})
     return results
