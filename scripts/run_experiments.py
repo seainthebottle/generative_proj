@@ -60,6 +60,9 @@ def main(argv: list[str] | None = None) -> int:
                         help="Run only this encoder with --compare-history-encoders.")
     parser.add_argument("--grafiti-nf-fm", action="store_true",
                         help="Train and evaluate NF and FM with the original GraFITi graph encoder.")
+    parser.add_argument("--exp1-layers", type=int, metavar="N",
+                        help="Retrain experiment 1 (Transformer FM and NF, GraFITi NF) with N encoder layers. "
+                             "Runs get an _lN suffix, train for 40 epochs, and the existing two-layer runs stay untouched.")
     parser.add_argument("--exp2-references", action="store_true",
                         help="Add experiment 2 references on validation: the decision-free FM without conditioning, "
                              "state-constrained conditioning, and an extubation-weighted base for post-hoc methods.")
@@ -73,7 +76,8 @@ def main(argv: list[str] | None = None) -> int:
         if not args.dry_run:
             subprocess.run(full, cwd=ROOT, check=True)
 
-    if sum((args.sweep_fm_generation, args.compare_history_encoders, args.grafiti_nf_fm, args.exp2_references)) > 1:
+    if sum((args.sweep_fm_generation, args.compare_history_encoders, args.grafiti_nf_fm, args.exp2_references,
+            args.exp1_layers is not None)) > 1:
         parser.error("Choose a single comparison mode.")
     if args.history_encoder and not args.compare_history_encoders:
         parser.error("--history-encoder requires --compare-history-encoders.")
@@ -160,6 +164,35 @@ def main(argv: list[str] | None = None) -> int:
     if not args.dry_run and not has_labs():
         raise SystemExit("The observation files still lack platelets, bilirubin or glucose.")
     if args.through == "prepare":
+        return 0
+
+    if args.exp1_layers is not None:
+        if args.exp1_layers < 1:
+            parser.error("--exp1-layers must be positive")
+        if not args.dry_run and not GP.is_file():
+            parser.error("--exp1-layers requires the existing GP noise settings")
+        suffix = f"_l{args.exp1_layers}"
+        layers = ("--enc-layers", str(args.exp1_layers))
+        # FM 검증 손실은 40 epoch 안에 평평해지고 NF는 30 epoch 뒤 과적합하므로 40 epoch로 줄인다.
+        train = tuple("40" if previous == "--epochs" else value
+                      for previous, value in zip(("",) + TRAIN, TRAIN))
+        fm, nf_flow, nf, grafiti = (f"{name}{suffix}" for name in ("re_v21", "exp1_nf_flow", "exp1_nf", "grafiti_nf"))
+        if not complete_run(fm):
+            run("-m", "ventflow.train", "--run", fm, *train, *DIRECT, *FM, "--fm-noise", "gp",
+                "--fm-noise-params", str(GP), "--history-encoder", "transformer", *layers, *device)
+        if not complete_run(nf_flow):
+            run("-m", "ventflow.train", "--run", nf_flow, *train, *DIRECT, "--generator", "nf",
+                "--history-encoder", "transformer", *layers, *device)
+        if not complete_run(nf):
+            run("scripts/compose_checkpoint.py", "--path-from", fm, "--flow-from", nf_flow,
+                "--run", nf, "--allow-generator-change")
+        if not complete_run(grafiti):
+            run("-m", "ventflow.train", "--run", grafiti, *train, *DIRECT, "--generator", "nf",
+                "--history-encoder", "grafiti-original", *layers, *device)
+        if args.through not in ("prepare", "train"):
+            split = "test" if args.through == "test" else "val"
+            for name in (fm, nf, grafiti):
+                run("-m", "ventflow.evaluate", "--run", name, "--split", split, *EVAL, *device)
         return 0
 
     if args.grafiti_nf_fm:

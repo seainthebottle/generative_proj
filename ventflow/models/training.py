@@ -45,6 +45,7 @@ class TrainConfig:
     # 학습률을 epochs에 걸쳐 cosine으로 0까지 줄인다. 이때 흐름 성분(또는 성분을 나누지 않는 모델 전체)은
     # 검증 손실 최저 epoch 대신 마지막 epoch를 쓰고 early stopping 없이 epochs를 다 돈다.
     # FM 검증 손실은 일찍 평평해져 최저 epoch가 고정 학습률의 출렁임으로 정해지기 때문이다.
+    # NF는 검증 NLL이 정확한 likelihood이고 후반에 과적합으로 오르므로, cosine이어도 최저 epoch를 고른다.
     lr_cosine: bool = False
     history_drop: float = 0.0
     history_min_fraction: float = 1.0
@@ -246,11 +247,12 @@ def fit(
         log(f"epoch {epoch + 1:3d}  train NLL {train_nll:.4f}  val NLL {val_nll:.4f}"
             f" (발관 {parts['extubation']:.4f}, 유지 {parts['maintain']:.4f}{extra}){_memory_note(device)}")
 
+        last_flow = cfg.lr_cosine and getattr(model.cfg, "generator", "nf") == "fm"
         if split:
             sd = selection_model.state_dict()
             for c, b in comp.items():
                 v = parts["pathall_weighted"] if c == "path" and "pathall_weighted" in parts else parts[f"{c}_weighted"]
-                if v < b["val"] or (cfg.lr_cosine and c == "flow"):
+                if v < b["val"] or (last_flow and c == "flow"):
                     b.update(val=v, epoch=epoch, stale=0,
                              state={k: t.detach().cpu().clone() for k, t in sd.items() if model.component_of(k) == c})
                 else:
@@ -259,7 +261,7 @@ def fit(
                 log(f"early stopping: 상태 사슬·흐름 모두 {cfg.patience} epoch 동안 검증 NLL 개선 없음")
                 break
             continue
-        if val_nll < best_val or cfg.lr_cosine:
+        if val_nll < best_val or last_flow:
             best_val, best_epoch, stale = val_nll, epoch, 0
             best_state = {k: v.detach().cpu().clone() for k, v in selection_model.state_dict().items()}
         else:
