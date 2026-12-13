@@ -242,3 +242,18 @@ GraFITi 변형은 측정 시각과 관측 변수를 연결하는 이분 그래�
 집계로 갱신한 과거 관측 표현을 기존 질의 cross-attention에 넘긴다. 미래 질의는 그래프 집계에 참여하지 않는다.
 두 `outputs/exp_fm_history_*` 실행에서 발관 0–6시간 및 전체 12–24시간 CRPS와 학습 시간을 비교한다.
 사례당 생성 시간은 `generation_diagnostics_val_grid.csv`의 `generation_seconds_per_case`에 기록한다.
+
+## 실험 1 encoder 층 수 3층 재학습 (2026-12-13)
+
+`python scripts/run_experiments.py --device cuda --exp1-layers 3`으로 Transformer FM(`re_v21_l3`), Transformer NF(`exp1_nf_l3`), GraFITi NF(`grafiti_nf_l3`)를 3층 encoder, 40 epoch로 다시 학습했다. 기존 모델은 2층(`n_enc_layers` 기본값)이다. 아래 수치는 검증 분할의 마지막 관측값 대비 CRPS 비(geomean, 낮을수록 좋음)와 검증 NLL이다.
+
+| 모델 | 전체 (2층 → 3층) | 발관 (2층 → 3층) | 검증 NLL (2층 → 3층) |
+|---|---|---|---|
+| Transformer FM | 0.664 → 0.673 | 0.584 → 0.592 | 0.796 → 0.797 |
+| Transformer NF | 없음 → 0.690 | 없음 → 0.599 | 0.505 → 0.507 |
+| GraFITi NF | 0.715 → 0.721 | 0.615 → 0.614 | 0.529 → 0.531 |
+
+- 세 모델 모두 개선이 없다. FM은 전 구간에서 조금 나빠졌지만 신뢰구간이 대부분 겹친다.
+- 3층에서도 FM이 NF보다 좋다(0.673 대 0.690). 실험 1의 결론은 바뀌지 않는다.
+- 기존 2층 `exp1_nf`는 검증 분할 평가가 없고, 과적합된 60 epoch 가중치였다. 3층 NF는 검증 NLL이 가장 낮은 epoch(26)를 썼다. 그래서 NF의 CRPS는 2층과 직접 비교하지 않는다.
+- 병목이 용량이 아니라 과적합이라는 위의 판단과 맞는다. 2층을 유지한다. 실험 2의 3층 재학습(`--exp2-layers 3`)은 아직 하지 않았다.
