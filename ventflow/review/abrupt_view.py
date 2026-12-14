@@ -348,7 +348,7 @@ def main(argv=None) -> int:
             from .forecaster import PhysiologyForecaster
 
             artifact = outputs / "exp2_physiology" / "physiology.pt"
-            classifier = load_physiology_classifier(artifact, device)[0] if artifact.is_file() else None
+            classifier, checkpoint = load_physiology_classifier(artifact, device) if artifact.is_file() else (None, None)
             for run in (args.run, *(run for run in EXP2_RUNS if run != args.run)):
                 if not (outputs / run / "model.pt").is_file():
                     continue
