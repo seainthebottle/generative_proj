@@ -171,7 +171,7 @@ class Forecasting:
     def __init__(self, f, ctx, asm, vars_, index: list[dict], n: int, seed: int, variants=None):
         from .forecaster import QueryGrid
 
-        self.f, self.asm, self.index, self.n, self.seed = f, asm, index, n, seed
+        self.f, self.ctx, self.asm, self.index, self.n, self.seed = f, ctx, asm, index, n, seed
         h = QueryGrid.hourly(ctx.vars)  # 첫 1시간도 촘촘히: 0.25, 0.5, 1, 2, …, 24
         self.grid = QueryGrid(np.concatenate([np.array([0.25, 0.5], np.float32), h.times]), h.variables)
         self.vi = {v: j for j, v in enumerate(self.grid.variables)}
@@ -193,12 +193,11 @@ class Forecasting:
         t = time.time()
         self.calls += 1
         pos = int(ix["pos"][k])
-        from .forecaster import PhysiologyForecaster
-
         f = self.variants[variant] if variant else self.f
-        comparison = isinstance(f, PhysiologyForecaster)
-        seed = self.seed + pos if comparison else self.seed + pos + 100003 * self.calls
-        ex = self.asm.example(pos, rng=None)
+        # 모델을 고르는 비교 화면(실험 1·2)에서는 같은 시점에 모델마다 같은 난수를 쓴다.
+        seed = self.seed + pos if variant else self.seed + pos + 100003 * self.calls
+        # 모델마다 자기 특성 공간으로 사례를 조립한다(GraFITi 등 입력 구성이 다른 모델).
+        ex = self.ctx.assembler(f.fs).example(pos, rng=None)  # 특성 공간별로 캐시된다
         q = {}
         obs_a = int(ix["action"][k])
         fixed = ()
@@ -342,6 +341,15 @@ def main(argv=None) -> int:
         outputs = PROJECT_ROOT / "outputs"
         f = load_forecaster(outputs / args.run, device)
         f.model.treat_w = args.treat_w
+        loaded = {args.run: f}
+
+        def load(run):
+            """같은 체크포인트를 두 번 올리지 않는다(re_v21은 실험 1·2에 모두 쓰인다)."""
+            if run not in loaded:
+                loaded[run] = load_forecaster(outputs / run, device)
+            return loaded[run]
+
+        main_fs = f.fs.to_dict()
         if args.run in EXP2_RUNS and args.treat_w == 1.0:
             from ventflow.guidance.physiology import flow_signature, load_physiology_classifier
 
@@ -352,13 +360,19 @@ def main(argv=None) -> int:
             for run in (args.run, *(run for run in EXP2_RUNS if run != args.run)):
                 if not (outputs / run / "model.pt").is_file():
                     continue
-                base = f if run == args.run else load_forecaster(outputs / run, device)
-                if not (base.model.is_fm and base.model.cfg.discrete_states and base.fs.to_dict() == f.fs.to_dict()):
+                base = load(run)
+                if not (base.model.is_fm and base.model.cfg.discrete_states and base.fs.to_dict() == main_fs):
                     continue
                 variants[f"{run}:off"] = PhysiologyForecaster(base)
                 if checkpoint is not None and checkpoint["signature"] == flow_signature(base.model, base.fs):
                     variants[f"{run}:on"] = PhysiologyForecaster(base, classifier)
-            f = variants.get(f"{args.run}:off", f)
+        if args.run in EXP1_RUNS and args.treat_w == 1.0:
+            # 실험 1: 평가(ventflow.evaluate)와 같은 direct conditioning + 첫 상태 정합성 필터로 생성한다.
+            # 특성 공간이 달라도 된다. 사례는 모델마다 자기 특성 공간으로 다시 조립한다(Forecasting.__call__).
+            for run in (args.run, *(run for run in EXP1_RUNS if run != args.run)):
+                if (outputs / run / "model.pt").is_file():
+                    variants[f"{run}:exp1"] = load(run)
+        f = variants.get(f"{args.run}:off", variants.get(f"{args.run}:exp1", f))
     asm = ctx.assembler(f.fs if f is not None else load_feature_space(args.run))
     ref, thr = abrupt_setup(ctx, asm, args.seed)
     # 호흡 지원 상태: 발관에서 자르지 않은 원래 환기 구간과 기기 기록
@@ -379,7 +393,7 @@ def main(argv=None) -> int:
     meta = {"split": args.split, "n": len(recs), "seed": args.seed, "thr": round(thr, 3), "hours": int(ref.hours),
             "vars": [LABEL.get(v, (v, ""))[0] for v in ref.vars], "states": STATES,
             "forecast": None if f is None else {"run": args.run, "samples": args.samples, "therapy": bool(f.fs.therapy),
-                    "variants": list(variants)},
+                    "variants": [{"key": k, **variant_label(k)} for k in variants]},
             "cohort": {"min_icu_h": min_icu, "base_icu_h": CohortConfig().min_icu_hours,
                        "min_vent_h": CohortConfig().min_vent_hours}}
     out = Path(args.out) if args.out else PROJECT_ROOT / "outputs" / "review" / f"abrupt_view_{args.split}.html"
@@ -396,6 +410,17 @@ def main(argv=None) -> int:
 
 # 실험 2 모델: direct conditioning, 결정 없는 FM, 경로를 보지 않는 결정 없는 FM(결정은 분류기로만 들어간다).
 EXP2_RUNS = ("re_v21", "exp2_fm_base", "exp2_fm_pathfree")
+# 실험 1 모델: Transformer FM, Transformer NF(re_v21의 상태·처치 사슬 + NF), GraFITi NF.
+EXP1_RUNS = ("re_v21", "exp1_nf", "grafiti_nf")
+EXP1_LABEL = {"re_v21": "Transformer FM", "exp1_nf": "Transformer NF", "grafiti_nf": "GraFITi NF"}
+
+
+def variant_label(key: str) -> dict:
+    """Forecast 선택 상자의 묶음(group)과 항목 이름(label)."""
+    run, mode = key.split(":")
+    if mode == "exp1":
+        return {"group": "Experiment 1", "label": f"{EXP1_LABEL.get(run, run)} ({run})"}
+    return {"group": "Experiment 2", "label": f"{run} · Guidance {'On' if mode == 'on' else 'Off'}"}
 
 PAGE = r"""<!doctype html><html lang="ko"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -469,7 +494,7 @@ function list(){
     d.addEventListener("click",()=>show(i));L.appendChild(d)});
 }
 
-let selectedVariant = M.forecast?.variants?.[0] || "";
+let selectedVariant = M.forecast?.variants?.[0]?.key || "";
 function show(i){
   document.querySelectorAll(".item").forEach(e=>e.classList.remove("on"));document.getElementById("it"+i).classList.add("on");
   const p=DATA.patients[i], P=document.getElementById("panel");P.innerHTML="";
@@ -494,9 +519,10 @@ function show(i){
       FC={p,i,dt,ov,box,res:null,c:"both",fix:"",variant:selectedVariant,t0:null};
       const variant=box.querySelector("select.variant");
       if(variant){
-        for(const key of M.forecast.variants){
-          const [run,mode]=key.split(":");
-          variant.add(new Option(run+" · Guidance "+(mode==="on"?"On":"Off"),key));
+        const groups={};  // 실험 1·2를 optgroup으로 나눈다
+        for(const v of M.forecast.variants){
+          if(!groups[v.group]){groups[v.group]=document.createElement("optgroup");groups[v.group].label=v.group;variant.append(groups[v.group])}
+          groups[v.group].append(new Option(v.label,v.key));
         }
         variant.value=selectedVariant;
         variant.addEventListener("change",()=>{
