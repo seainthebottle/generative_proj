@@ -1,7 +1,8 @@
 """Discrimination of the experiment 2 physiology classifier on validation.
 
-The classifier scores how much a (noisy) 24-hour HR, MAP, RR and SpO2 grid after t0 looks like an extubated patient's,
-given the last values before t0 (the LOCF center). Classifier guidance pushes the generated grid along its gradient,
+The classifier scores how much a (noisy) 24-hour grid of its variables after t0 (HR, MAP, RR and SpO2 for the original
+one) looks like an extubated patient's, given the last values before t0 (the LOCF center) and, when it was trained
+with --context, the case before t0. Classifier guidance pushes the generated grid along its gradient,
 so it can only steer generation toward what it can tell apart. This script reports its AUROC and log loss for the
 actual decision on the validation cases at fixed noise levels tau of the FM path (tau = 1 is the actual grid,
 tau = 0 pure noise around the center, where only the center part of the classifier is informative), with the
@@ -22,7 +23,7 @@ from sklearn.metrics import roc_auc_score
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from ventflow.config import seed_everything, select_device  # noqa: E402
 from ventflow.config.settings import PROJECT_ROOT  # noqa: E402
-from ventflow.guidance.physiology import ClassifierData, PhysiologyClassifier  # noqa: E402
+from ventflow.guidance.physiology import ClassifierData, load_physiology_classifier  # noqa: E402
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -30,33 +31,32 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--classifier", default="exp2_physiology")
     parser.add_argument("--taus", default="0,0.25,0.5,0.75,0.9,1")
     parser.add_argument("--draws", type=int, default=5, help="Noise draws per tau.")
-    parser.add_argument("--k", type=int, default=4, help="Same as the classifier's training (physiology --k).")
-    parser.add_argument("--seed", type=int, default=7, help="Same as the classifier's training (physiology --seed).")
+    parser.add_argument("--k", type=int, help="Validation draws per case; default the classifier's training value (4).")
+    parser.add_argument("--seed", type=int, help="Seed of the case draws; default the classifier's training seed (7).")
     parser.add_argument("--device", default="cpu", choices=("auto", "cuda", "mps", "cpu"))
     args = parser.parse_args(argv)
-    seed_everything(args.seed)
     device = select_device(args.device)
-    payload = torch.load(PROJECT_ROOT / "outputs" / args.classifier / "physiology.pt", map_location=device,
-                         weights_only=False)
+    classifier, payload = load_physiology_classifier(PROJECT_ROOT / "outputs" / args.classifier / "physiology.pt",
+                                                     device)
+    seed = args.seed if args.seed is not None else int(payload.get("seed", 7))
+    k = args.k if args.k is not None else int(payload.get("k", 4))
+    seed_everything(seed)
     data = ClassifierData(payload["base_run"], PROJECT_ROOT / "data" / "m1", PROJECT_ROOT / "data" / "m2",
-                          device, args.seed)
+                          device, seed, classifier.variables)
     if data.signature != payload["signature"]:
         parser.error("the classifier was trained for a different FM noise or feature space")
-    y, center, target = data.dataset("val", args.k, args.seed + 2)  # the classifier's own validation cases
-    classifier = PhysiologyClassifier().to(device)
-    classifier.load_state_dict(payload["state_dict"])
-    classifier.eval()
+    y, center, context, target = data.dataset("val", k, seed + 2)  # the classifier's own validation cases
     labels = target.cpu().numpy()
     rate = labels.mean()
     constant = -(rate * np.log(rate) + (1 - rate) * np.log(1 - rate))
     rows = []
-    generator = torch.Generator().manual_seed(args.seed + 11)
+    generator = torch.Generator().manual_seed(seed + 11)
     with torch.no_grad():
         for tau in (float(t) for t in args.taus.split(",")):
             aurocs, losses = [], []
             for _ in range(args.draws if tau < 1 else 1):
                 t = torch.full((len(y),), tau, device=device)
-                logit = classifier(data.noisy(y, center, t, generator), center, t)
+                logit = classifier(data.noisy(y, center, t, generator), center, t, context)
                 aurocs.append(roc_auc_score(labels, logit.cpu().numpy()))
                 losses.append(torch.nn.functional.binary_cross_entropy_with_logits(logit, target).item())
             rows.append({"tau": tau, "auroc": np.mean(aurocs), "auroc_sd": np.std(aurocs),

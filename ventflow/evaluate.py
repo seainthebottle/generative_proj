@@ -557,7 +557,7 @@ def main(argv=None) -> int:
                                          max_history=args.max_history)
             print(f"상태 제약 조건화: 기반 {args.run}(p(Y|H)), 첫 시각 상태를 관찰된 전략으로 제한")
         if args.shared_path_from:
-            from ventflow.guidance.physiology import PhysiologyClassifier, flow_signature
+            from ventflow.guidance.physiology import flow_signature, load_physiology_classifier
             from ventflow.guidance.sampler import SharedPathSampler
 
             path_model, path_extra = load_checkpoint(PROJECT_ROOT / "outputs" / args.shared_path_from / "model.pt", device)
@@ -567,11 +567,9 @@ def main(argv=None) -> int:
             physiology_classifier = None
             if args.physiology_classifier:
                 path = PROJECT_ROOT / "outputs" / args.physiology_classifier / "physiology.pt"
-                checkpoint = torch.load(path, map_location=device, weights_only=True)
+                physiology_classifier, checkpoint = load_physiology_classifier(path, device)
                 if checkpoint["signature"] != flow_signature(model, fs):
                     ap.error("Classifier and FM checkpoints use different feature spaces or FM noise settings")
-                physiology_classifier = PhysiologyClassifier().to(device).eval()
-                physiology_classifier.load_state_dict(checkpoint["state_dict"])
             try:
                 sampler = SharedPathSampler(path_model, model, fs, device, n_out=args.samples,
                                             batch_size=args.batch_size, max_history=args.max_history,
@@ -582,7 +580,7 @@ def main(argv=None) -> int:
                   + (f" + 생리 분류기 {args.physiology_classifier}(w={args.physiology_strength:g})"
                      if physiology_classifier is not None else ""))
         if args.physiology_comparison:
-            from ventflow.guidance.physiology import PhysiologyClassifier, flow_signature
+            from ventflow.guidance.physiology import flow_signature, load_physiology_classifier
             from ventflow.guidance.sampler import ConstrainedSampler
 
             if not (model.is_fm and model.cfg.discrete_states):
@@ -590,11 +588,9 @@ def main(argv=None) -> int:
             physiology_classifier = None
             if args.physiology_classifier:
                 path = PROJECT_ROOT / "outputs" / args.physiology_classifier / "physiology.pt"
-                checkpoint = torch.load(path, map_location=device, weights_only=True)
+                physiology_classifier, checkpoint = load_physiology_classifier(path, device)
                 if checkpoint["signature"] != flow_signature(model, fs):
                     ap.error("Classifier and FM checkpoints use different feature spaces or FM noise settings")
-                physiology_classifier = PhysiologyClassifier().to(device).eval()
-                physiology_classifier.load_state_dict(checkpoint["state_dict"])
             sampler = ConstrainedSampler(
                 model, fs, device, n_out=args.samples, batch_size=args.batch_size,
                 max_history=args.max_history, physiology_comparison=True,

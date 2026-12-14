@@ -631,3 +631,50 @@ def test_resume_matches_uninterrupted_training(tmp_path, ema):
     with pytest.raises(ValueError, match="학습 설정"):
         fit(ForecastModel(_cfg(fm_arch="mix", query_self_attn=False)), train, val, other, dev,
             log=lambda s: None, checkpoint=ckpt, resume=True)
+
+
+def test_physiology_classifier_with_context_guides_and_round_trips(tmp_path):
+    """변수를 고르고 t₀ 이전 맥락(anchor, 정적 변수, 직전 치료 one-hot)을 읽는 분류기: 격자 질의가 그 변수로 바뀌고,
+    맥락이 gradient에 들어가며, 체크포인트에서 같은 구조로 다시 읽힌다."""
+    from ventflow.features.dataset import FeatureSpace
+    from ventflow.guidance.physiology import (PhysiologyClassifier, case_context, context_spec, context_width,
+                                              load_physiology_classifier)
+    from ventflow.guidance.sampler import SharedPathSampler
+
+    torch.manual_seed(5)
+    base = dict(fm_arch="mix", fm_steps=2, n_out_vars=6, fm_noise="gp", fm_noise_rho=(0.2,) * 6, fm_noise_ell=(2.0,) * 6)
+    direct = ForecastModel(replace(_cfg(), n_strategies=2, **base)).eval()
+    free = ForecastModel(replace(_cfg(), n_strategies=0, **base)).eval()
+    fs = FeatureSpace(hist_vars=[], out_vars=["hr", "spo2", "support_state", "death", "map", "rr"])
+    examples = [replace(ex, anchor=np.pad(ex.anchor, ((0, 2), (0, 0)))) for ex in _examples(3)]
+    spec = context_spec(fs, (3, 2))
+    assert spec["anchor_codes"] == [0, 1, 4, 5]
+    ctx = case_context([replace(ex, treat0=np.array([1, -1])) for ex in examples], spec)
+    assert ctx.shape == (3, context_width(spec)) == (3, 3 * 4 + len(fs.static_num) + 5)
+    np.testing.assert_array_equal(ctx[:, -5:], [[0, 1, 0, 0, 0]] * 3)  # 채널 0은 범주 1, 채널 1은 모름
+
+    clf = PhysiologyClassifier(("hr", "map"), spec, hidden=16, layers=2).eval()
+    x, center = torch.randn(3, 48), torch.zeros(3, 48)
+    tau, target = torch.full((3,), 0.5), torch.ones(3)
+    c = torch.as_tensor(ctx)
+    assert not torch.allclose(clf.velocity_score(x, center, tau, target, c),
+                              clf.velocity_score(x, center, tau, target, c + 1.0))
+    with pytest.raises(ValueError):
+        clf(x, center, tau)  # 맥락을 읽는 분류기에 맥락이 없으면 멈춘다
+
+    strategies = [ex.strategy for ex in examples]
+    cpu = torch.device("cpu")
+    plain = SharedPathSampler(direct, free, fs, cpu, n_out=3).sample(examples, strategies, seed=11)[0]
+    guided = SharedPathSampler(direct, free, fs, cpu, n_out=3, classifier=clf).sample(examples, strategies, seed=11)[0]
+    for ex, y, yg in zip(examples, plain, guided):
+        cont = ~np.isin(ex.query_var, [2, 3])
+        assert np.isfinite(yg).all() and not np.allclose(y[:, cont], yg[:, cont])
+
+    path = tmp_path / "physiology.pt"
+    torch.save({"state_dict": clf.state_dict(), "config": clf.config(), "signature": {}}, path)
+    loaded, _ = load_physiology_classifier(path, cpu)
+    assert loaded.variables == ("hr", "map") and loaded.context == spec
+    torch.testing.assert_close(loaded(x, center, tau, c), clf(x, center, tau, c))
+    old = tmp_path / "old.pt"  # config 없는 예전 체크포인트는 원래 네 변수 분류기
+    torch.save({"state_dict": PhysiologyClassifier().state_dict(), "signature": {}}, old)
+    assert load_physiology_classifier(old, cpu)[0].variables == ("hr", "map", "rr", "spo2")

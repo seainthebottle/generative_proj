@@ -343,16 +343,12 @@ def main(argv=None) -> int:
         f = load_forecaster(outputs / args.run, device)
         f.model.treat_w = args.treat_w
         if args.run in EXP2_RUNS and args.treat_w == 1.0:
-            from ventflow.guidance.physiology import PhysiologyClassifier, flow_signature
+            from ventflow.guidance.physiology import flow_signature, load_physiology_classifier
 
             from .forecaster import PhysiologyForecaster
 
             artifact = outputs / "exp2_physiology" / "physiology.pt"
-            checkpoint = torch.load(artifact, map_location=device, weights_only=True) if artifact.is_file() else None
-            classifier = None
-            if checkpoint is not None:
-                classifier = PhysiologyClassifier().to(device).eval()
-                classifier.load_state_dict(checkpoint["state_dict"])
+            classifier = load_physiology_classifier(artifact, device)[0] if artifact.is_file() else None
             for run in (args.run, *(run for run in EXP2_RUNS if run != args.run)):
                 if not (outputs / run / "model.pt").is_file():
                     continue

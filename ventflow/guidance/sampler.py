@@ -24,7 +24,8 @@ from ventflow.models import ForecastModel, collate_examples
 from ventflow.models.batch import CaseExample
 
 from .classifier import StrategyClassifier
-from .grid import CLASSIFIER_VARS, GRID_HOURS, ensure_queries, grid_pairs
+from .grid import GRID_HOURS, ensure_queries, grid_pairs
+from .physiology import classifier_grid_codes
 
 
 @dataclass
@@ -150,7 +151,7 @@ class ConstrainedSampler:
             raise ValueError("상태 제약 조건화에는 이산 상태 사슬 모델(--discrete-states)이 필요하다.")
         self.base, self.fs, self.device = base.eval(), fs, device
         self.n_out, self.batch_size, self.max_history, self.positivity = n_out, batch_size, max_history, positivity
-        self.grid = grid_pairs([fs.out_codes[v] for v in CLASSIFIER_VARS]) if physiology_comparison else None
+        self.grid = grid_pairs(classifier_grid_codes(classifier, fs)) if physiology_comparison else None
         self.classifier, self.strength = classifier, strength
 
     @torch.no_grad()
@@ -170,12 +171,13 @@ class ConstrainedSampler:
             p1 = self.base.first_state_probs(batch).cpu().numpy()  # [B, 6]
             guidance = None
             if self.classifier is not None and self.strength:
-                from .physiology import make_guidance
+                from .physiology import classifier_context, make_guidance
 
                 original_indices = torch.as_tensor(np.stack(indices), device=self.device)
                 sorted_indices = self.base._sort_order(batch).argsort(dim=1).gather(1, original_indices)
                 guidance = make_guidance(self.classifier, sorted_indices,
-                                         torch.tensor(a, device=self.device), self.strength)
+                                         torch.tensor(a, device=self.device), self.strength,
+                                         classifier_context(self.classifier, chunk, self.device))
             start = perf_counter()
             smp = self.base.sample(batch, self.n_out, generator=gen, first_allowed=allowed,
                                    physiology_guidance=guidance).cpu().numpy()
@@ -222,7 +224,7 @@ class SharedPathSampler:
         self.path_model, self.model, self.fs, self.device = path_model.eval(), model.eval(), fs, device
         self.n_out, self.batch_size, self.max_history = n_out, batch_size, max_history
         self.classifier, self.strength = classifier, strength
-        self.grid = grid_pairs([fs.out_codes[v] for v in CLASSIFIER_VARS])
+        self.grid = grid_pairs(classifier_grid_codes(classifier, fs))
 
     @torch.no_grad()
     def sample(self, examples: list[CaseExample], strategies, seed: int) -> tuple[list[np.ndarray], list[dict]]:
@@ -244,12 +246,13 @@ class SharedPathSampler:
                      if self.path_model.treats is not None else None)
             guidance = None
             if self.classifier is not None and self.strength:
-                from .physiology import make_guidance
+                from .physiology import classifier_context, make_guidance
 
                 original_indices = torch.as_tensor(np.stack(indices), device=self.device)
                 sorted_indices = self.model._sort_order(batch).argsort(dim=1).gather(1, original_indices)
                 guidance = make_guidance(self.classifier, sorted_indices,
-                                         torch.tensor(a, device=self.device), self.strength)
+                                         torch.tensor(a, device=self.device), self.strength,
+                                         classifier_context(self.classifier, chunk, self.device))
             start = perf_counter()
             self.model.fixed_paths = (path, tpath)
             try:
