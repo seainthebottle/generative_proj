@@ -647,11 +647,16 @@ def test_physiology_classifier_with_context_guides_and_round_trips(tmp_path):
     free = ForecastModel(replace(_cfg(), n_strategies=0, **base)).eval()
     fs = FeatureSpace(hist_vars=[], out_vars=["hr", "spo2", "support_state", "death", "map", "rr"])
     examples = [replace(ex, anchor=np.pad(ex.anchor, ((0, 2), (0, 0)))) for ex in _examples(3)]
-    spec = context_spec(fs, (3, 2))
+    spec = context_spec(fs, (6, 5, 5, 5, 5, 5, 5, 2, 2))
     assert spec["anchor_codes"] == [0, 1, 4, 5]
-    ctx = case_context([replace(ex, treat0=np.array([1, -1])) for ex in examples], spec)
-    assert ctx.shape == (3, context_width(spec)) == (3, 3 * 4 + len(fs.static_num) + 5)
-    np.testing.assert_array_equal(ctx[:, -5:], [[0, 1, 0, 0, 0]] * 3)  # 채널 0은 범주 1, 채널 1은 모름
+    assert spec["therapy_channels"] == [5, 6, 7, 8]  # FiO2와 환기 설정은 t0 상태로 정해져 결정이 새므로 뺀다
+    treat0 = np.array([1, 0, 0, 0, 0, 2, -1, 1, 0])
+    ctx = case_context([replace(ex, treat0=treat0) for ex in examples], spec)
+    assert ctx.shape == (3, context_width(spec)) == (3, 3 * 4 + len(fs.static_num) + 14)
+    # 수액 범주 2, 승압제 모름, 진정제 켜짐, 근이완제 꺼짐
+    np.testing.assert_array_equal(ctx[:, -14:], [[0, 0, 1, 0, 0] + [0] * 5 + [0, 1, 1, 0]] * 3)
+    old = {k: v for k, v in spec.items() if k != "therapy_channels"}  # 고치기 전 체크포인트는 모든 채널을 읽는다
+    assert context_width(old) == 3 * 4 + len(fs.static_num) + 40
 
     clf = PhysiologyClassifier(("hr", "map"), spec, hidden=16, layers=2).eval()
     x, center = torch.randn(3, 48), torch.zeros(3, 48)
