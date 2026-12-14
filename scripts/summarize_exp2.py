@@ -21,7 +21,8 @@ paths drawn by the direct-conditioning model, so reintubation and death are the 
 variables differ; --design pathfree does the same with a decision-free FM that does not see those paths, so the
 decision reaches its continuous variables only through the classifier; --design constrained summarizes the earlier
 first-state-constraint runs. --strengths 1,2,4 adds one classifier guidance row per gradient scale (shared and
-pathfree designs) and writes the tables with a _w1-2-4 suffix.
+pathfree designs) and writes the tables with a _w1-2-4 suffix; --classifiers exp2_physiology,exp2_physiology_v2 does
+the same per physiology classifier (suffix _exp2_physiology-exp2_physiology_v2).
 When per-case event probabilities are saved, the event Brier difference against direct conditioning gets a paired
 patient-level bootstrap 95% interval.
 """
@@ -70,6 +71,7 @@ DESIGNS = {
     ),
 }
 REFERENCE = "Direct conditioning"
+CLASSIFIER = "exp2_physiology"  # physiology classifier of the DESIGNS guidance arms
 EVENTS = ("reintubation", "death")
 EXTUBATION = 0  # action code of extubation in the query files
 BANDS = [*CRPS_BANDS, ("0-24h", 0, 24)]
@@ -148,16 +150,22 @@ def event_brier_difference(arm: pd.DataFrame, ref: pd.DataFrame, n_boot: int, se
     return f"{d.mean():+.4f} ({lo:+.4f}, {hi:+.4f})"
 
 
-def arms(design: str, strengths: list[float]) -> list[tuple[str, str, str]]:
-    """The design's arms, with the classifier guidance arm (gradient scale 1) repeated for every scale."""
+def arms(design: str, strengths: list[float], classifiers: list[str] | None = None) -> list[tuple[str, str, str]]:
+    """The design's arms, with the classifier guidance arm repeated for every classifier and gradient scale.
+    Labels name the scale when there are several and the classifier when it is not the default one."""
+    classifiers = classifiers or [CLASSIFIER]
     out = []
     for label, run, suffix in DESIGNS[design]:
-        if "_physiology_" in suffix and suffix.endswith("_w1" + MAINTAIN):
-            stem = suffix[: -len("_w1" + MAINTAIN)]
-            out += [(label if strengths == [1.0] else f"{label} (w={w:g})", run, f"{stem}_w{w:g}{MAINTAIN}")
-                    for w in strengths]
-        else:
+        tail = f"_physiology_{CLASSIFIER}_w1" + MAINTAIN
+        if not suffix.endswith(tail):
             out.append((label, run, suffix))
+            continue
+        stem = suffix[: -len(tail)]
+        for classifier in classifiers:
+            for w in strengths:
+                notes = ([classifier] if classifiers != [CLASSIFIER] else []) + ([f"w={w:g}"] if strengths != [1.0] else [])
+                out.append((f"{label} ({', '.join(notes)})" if notes else label, run,
+                            f"{stem}_physiology_{classifier}_w{w:g}{MAINTAIN}"))
     return out
 
 
@@ -173,6 +181,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--strengths", default="1",
                         help="Comma-separated classifier gradient scales (evaluate --physiology-strength) for the "
                              "shared and pathfree designs; each gets its own Classifier guidance row, e.g. 1,2,4.")
+    parser.add_argument("--classifiers", default=CLASSIFIER,
+                        help="Comma-separated physiology classifier runs (evaluate --physiology-classifier) for the "
+                             "shared and pathfree designs; each gets its own Classifier guidance rows.")
     parser.add_argument("--run-suffix", default="",
                         help="Suffix of every arm's run directory and of the summary files, e.g. _l3.")
     args = parser.parse_args(argv)
@@ -188,10 +199,17 @@ def main(argv: list[str] | None = None) -> int:
         if args.design == "constrained":
             parser.error("--strengths applies to the shared and pathfree designs")
         name += "_w" + "-".join(f"{w:g}" for w in strengths)
+    classifiers = [c.strip() for c in args.classifiers.split(",") if c.strip()]
+    if not classifiers:
+        parser.error("--classifiers needs at least one run")
+    if classifiers != [CLASSIFIER]:
+        if args.design == "constrained":
+            parser.error("--classifiers applies to the shared and pathfree designs")
+        name += "_" + "-".join(classifiers)
 
     rows, per_var, cases = [], [], {}
     baseline = load_baseline(args.split)
-    for label, run, suffix in arms(args.design, strengths):
+    for label, run, suffix in arms(args.design, strengths, classifiers):
         run += tag
         queries = OUTPUTS / run / f"heldout_queries_{args.split}{suffix}_grid.csv.gz"
         if not queries.is_file():

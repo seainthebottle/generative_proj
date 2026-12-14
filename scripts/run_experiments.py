@@ -82,6 +82,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--guidance-strengths", default="1", metavar="W[,W...]",
                         help="Classifier gradient scales to evaluate with --exp2-shared-path or --exp2-path-free, "
                              "e.g. 1,2,4. Evaluations already on disk are skipped, and the summary gets one row per scale.")
+    parser.add_argument("--physiology-classifier", default="exp2_physiology", metavar="RUN",
+                        help="Physiology classifier run for --exp2-shared-path and --exp2-path-free guidance (trained "
+                             "with the default options when missing only if it is exp2_physiology).")
     parser.add_argument("--resume", action="store_true",
                         help="Continue every interrupted training run from outputs/<run>/checkpoint.pt "
                              "(runs without a checkpoint start from scratch).")
@@ -111,7 +114,11 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--guidance-strengths must be positive")
     if strengths != [1.0] and not (args.exp2_shared_path or args.exp2_path_free):
         parser.error("--guidance-strengths requires --exp2-shared-path or --exp2-path-free")
-    strength_args = ("--strengths", ",".join(f"{w:g}" for w in strengths))
+    if args.physiology_classifier != "exp2_physiology" and not (args.exp2_shared_path or args.exp2_path_free):
+        parser.error("--physiology-classifier requires --exp2-shared-path or --exp2-path-free")
+    strength_args = ("--strengths", ",".join(f"{w:g}" for w in strengths),
+                     *(() if args.physiology_classifier == "exp2_physiology"
+                       else ("--classifiers", f"exp2_physiology,{args.physiology_classifier}")))
 
     def evaluate_guidance(common: tuple[str, ...], run_name: str, classifier: str) -> None:
         """Classifier guidance at every scale, then the same model without the gradient; skip finished evaluations."""
@@ -150,9 +157,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.exp2_shared_path:
         if not args.dry_run and not (complete_run("re_v21") and complete_run("exp2_fm_base")):
             parser.error("--exp2-shared-path requires re_v21 and exp2_fm_base")
-        classifier = "exp2_physiology"
-        if not (OUTPUTS / classifier / "physiology.pt").is_file():
+        classifier = args.physiology_classifier  # depends only on the GP noise and features
+        if classifier == "exp2_physiology" and not (OUTPUTS / classifier / "physiology.pt").is_file():
             run("-m", "ventflow.guidance.physiology", "--base", "exp2_fm_base", "--run", classifier, *device)
+        elif not args.dry_run and not (OUTPUTS / classifier / "physiology.pt").is_file():
+            parser.error(f"outputs/{classifier}/physiology.pt is missing: train it with ventflow.guidance.physiology")
         # Only extubations are scored, so keep 50 maintain cases (summarize_exp2.MAINTAIN).
         common = ("-m", "ventflow.evaluate", "--split", "val", "--shared-path-from", "re_v21",
                   "--max-maintain", "50", *EVAL, *device)
@@ -176,9 +185,11 @@ def main(argv: list[str] | None = None) -> int:
                 "--freeze-path-from", "exp2_fm_base", "--history-encoder", "transformer", *device)
         if args.through == "train":
             return 0
-        classifier = "exp2_physiology"  # depends only on the GP noise and features, shared with exp2_fm_base
-        if not (OUTPUTS / classifier / "physiology.pt").is_file():
+        classifier = args.physiology_classifier  # depends only on the GP noise and features
+        if classifier == "exp2_physiology" and not (OUTPUTS / classifier / "physiology.pt").is_file():
             run("-m", "ventflow.guidance.physiology", "--base", "exp2_fm_base", "--run", classifier, *device)
+        elif not args.dry_run and not (OUTPUTS / classifier / "physiology.pt").is_file():
+            parser.error(f"outputs/{classifier}/physiology.pt is missing: train it with ventflow.guidance.physiology")
         common = ("-m", "ventflow.evaluate", "--split", "val", "--shared-path-from", "re_v21",
                   "--max-maintain", "50", *EVAL, *device)
         if not (OUTPUTS / "re_v21" / "heldout_queries_val_sharedpath_re_v21_mm50_grid.csv.gz").is_file():
