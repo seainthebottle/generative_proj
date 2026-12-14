@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import math
 from pathlib import Path
 import shlex
 import subprocess
@@ -78,6 +79,9 @@ def main(argv: list[str] | None = None) -> int:
                              "decision-free FM whose continuous generator does not see the state and treatment paths "
                              "(chains frozen from exp2_fm_base), then compare it with and without the physiology "
                              "classifier against direct conditioning on validation.")
+    parser.add_argument("--guidance-strengths", default="1", metavar="W[,W...]",
+                        help="Classifier gradient scales to evaluate with --exp2-shared-path or --exp2-path-free, "
+                             "e.g. 1,2,4. Evaluations already on disk are skipped, and the summary gets one row per scale.")
     parser.add_argument("--resume", action="store_true",
                         help="Continue every interrupted training run from outputs/<run>/checkpoint.pt "
                              "(runs without a checkpoint start from scratch).")
@@ -99,6 +103,25 @@ def main(argv: list[str] | None = None) -> int:
             args.exp2_shared_path, args.exp2_path_free,
             args.exp1_layers is not None, args.exp2_layers is not None)) > 1:
         parser.error("Choose a single comparison mode.")
+    try:
+        strengths = [float(w) for w in args.guidance_strengths.split(",")]
+    except ValueError:
+        parser.error("--guidance-strengths takes comma-separated numbers, e.g. 1,2,4")
+    if any(not math.isfinite(w) or w <= 0 for w in strengths):
+        parser.error("--guidance-strengths must be positive")
+    if strengths != [1.0] and not (args.exp2_shared_path or args.exp2_path_free):
+        parser.error("--guidance-strengths requires --exp2-shared-path or --exp2-path-free")
+    strength_args = ("--strengths", ",".join(f"{w:g}" for w in strengths))
+
+    def evaluate_guidance(common: tuple[str, ...], run_name: str, classifier: str) -> None:
+        """Classifier guidance at every scale, then the same model without the gradient; skip finished evaluations."""
+        for w in strengths:
+            out = OUTPUTS / run_name / f"heldout_queries_val_sharedpath_re_v21_physiology_{classifier}_w{w:g}_mm50_grid.csv.gz"
+            if not out.is_file():
+                run(*common, "--run", run_name, "--physiology-classifier", classifier, "--physiology-strength", f"{w:g}")
+        if not (OUTPUTS / run_name / "heldout_queries_val_sharedpath_re_v21_mm50_grid.csv.gz").is_file():
+            run(*common, "--run", run_name)
+
     if args.history_encoder and not args.compare_history_encoders:
         parser.error("--history-encoder requires --compare-history-encoders.")
     if args.sweep_fm_generation:
@@ -134,11 +157,10 @@ def main(argv: list[str] | None = None) -> int:
         common = ("-m", "ventflow.evaluate", "--split", "val", "--shared-path-from", "re_v21",
                   "--max-maintain", "50", *EVAL, *device)
         run(*common, "--run", "re_v21")  # direct conditioning on its own paths
-        run(*common, "--run", "exp2_fm_base", "--physiology-classifier", classifier)  # classifier guidance
-        run(*common, "--run", "exp2_fm_base")  # the same decision-free FM without the gradient
+        evaluate_guidance(common, "exp2_fm_base", classifier)  # classifier guidance, and the FM without the gradient
         if not (OUTPUTS / "baseline_locf_extubation_val.csv.gz").is_file():
             run("scripts/extubation_locf.py", "--split", "val")
-        run("scripts/summarize_exp2.py", "--split", "val")
+        run("scripts/summarize_exp2.py", "--split", "val", *strength_args)
         return 0
 
     if args.exp2_path_free:
@@ -161,11 +183,10 @@ def main(argv: list[str] | None = None) -> int:
                   "--max-maintain", "50", *EVAL, *device)
         if not (OUTPUTS / "re_v21" / "heldout_queries_val_sharedpath_re_v21_mm50_grid.csv.gz").is_file():
             run(*common, "--run", "re_v21")  # direct conditioning, the same run as --exp2-shared-path
-        run(*common, "--run", base, "--physiology-classifier", classifier)
-        run(*common, "--run", base)
+        evaluate_guidance(common, base, classifier)
         if not (OUTPUTS / "baseline_locf_extubation_val.csv.gz").is_file():
             run("scripts/extubation_locf.py", "--split", "val")
-        run("scripts/summarize_exp2.py", "--split", "val", "--design", "pathfree")
+        run("scripts/summarize_exp2.py", "--split", "val", "--design", "pathfree", *strength_args)
         return 0
 
     if args.exp2_references:

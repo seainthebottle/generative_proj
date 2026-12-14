@@ -20,7 +20,8 @@ By default (--design shared) both methods generate the continuous variables on t
 paths drawn by the direct-conditioning model, so reintubation and death are the same for both and only the continuous
 variables differ; --design pathfree does the same with a decision-free FM that does not see those paths, so the
 decision reaches its continuous variables only through the classifier; --design constrained summarizes the earlier
-first-state-constraint runs.
+first-state-constraint runs. --strengths 1,2,4 adds one classifier guidance row per gradient scale (shared and
+pathfree designs) and writes the tables with a _w1-2-4 suffix.
 When per-case event probabilities are saved, the event Brier difference against direct conditioning gets a paired
 patient-level bootstrap 95% interval.
 """
@@ -147,6 +148,19 @@ def event_brier_difference(arm: pd.DataFrame, ref: pd.DataFrame, n_boot: int, se
     return f"{d.mean():+.4f} ({lo:+.4f}, {hi:+.4f})"
 
 
+def arms(design: str, strengths: list[float]) -> list[tuple[str, str, str]]:
+    """The design's arms, with the classifier guidance arm (gradient scale 1) repeated for every scale."""
+    out = []
+    for label, run, suffix in DESIGNS[design]:
+        if "_physiology_" in suffix and suffix.endswith("_w1" + MAINTAIN):
+            stem = suffix[: -len("_w1" + MAINTAIN)]
+            out += [(label if strengths == [1.0] else f"{label} (w={w:g})", run, f"{stem}_w{w:g}{MAINTAIN}")
+                    for w in strengths]
+        else:
+            out.append((label, run, suffix))
+    return out
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--split", default="val", choices=("val", "test"))
@@ -156,15 +170,28 @@ def main(argv: list[str] | None = None) -> int:
                         help="shared: both methods on the same state and treatment paths (main); pathfree: the same paths, "
                              "but the decision-free FM does not see them; constrained: the earlier first-state "
                              "constraint on the decision-free state chain.")
+    parser.add_argument("--strengths", default="1",
+                        help="Comma-separated classifier gradient scales (evaluate --physiology-strength) for the "
+                             "shared and pathfree designs; each gets its own Classifier guidance row, e.g. 1,2,4.")
     parser.add_argument("--run-suffix", default="",
                         help="Suffix of every arm's run directory and of the summary files, e.g. _l3.")
     args = parser.parse_args(argv)
     tag = args.run_suffix
     name = tag + ("" if args.design == "shared" else f"_{args.design}")
+    try:
+        strengths = [float(w) for w in args.strengths.split(",")]
+    except ValueError:
+        parser.error("--strengths takes comma-separated numbers, e.g. 1,2,4")
+    if any(not np.isfinite(w) or w <= 0 for w in strengths):
+        parser.error("--strengths must be positive")
+    if strengths != [1.0]:
+        if args.design == "constrained":
+            parser.error("--strengths applies to the shared and pathfree designs")
+        name += "_w" + "-".join(f"{w:g}" for w in strengths)
 
     rows, per_var, cases = [], [], {}
     baseline = load_baseline(args.split)
-    for label, run, suffix in DESIGNS[args.design]:
+    for label, run, suffix in arms(args.design, strengths):
         run += tag
         queries = OUTPUTS / run / f"heldout_queries_{args.split}{suffix}_grid.csv.gz"
         if not queries.is_file():

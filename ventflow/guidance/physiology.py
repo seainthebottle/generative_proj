@@ -79,11 +79,62 @@ def make_guidance(classifier, per_case_indices, strategies, strength):
     return prepare
 
 
-def main(argv=None):
-    from ventflow.features.dataset import CaseAssembler, FeatureSpace, build_target_obs, sample_cases
-    from ventflow.models.training import load_checkpoint
-    from ventflow.train import load_inputs
+class ClassifierData:
+    """Inputs of the physiology classifier for a base FM: the observed 24-hour grid of CLASSIFIER_VARS per case,
+    its LOCF center (when the FM uses the LOCF prior), the decision, and the FM's GP noise factor."""
 
+    def __init__(self, base_run: str, m1: Path, m2: Path, device: torch.device, seed: int):
+        from ventflow.features.dataset import CaseAssembler, FeatureSpace, build_target_obs
+        from ventflow.models.training import load_checkpoint
+        from ventflow.train import load_inputs
+
+        base, extra = load_checkpoint(PROJECT_ROOT / "outputs" / base_run / "model.pt", device)
+        if not base.is_fm or not base.cfg.discrete_states:
+            raise ValueError("the base must be a Flow Matching model with discrete states")
+        fs = FeatureSpace.from_dict(extra["feature_space"])
+        self.signature = flow_signature(base, fs)
+        self.device = device
+        self.cases, hourly, stays, obs, fio2, vent, text = load_inputs(m1, m2, extra.get("limit_patients"), seed)
+        self.assembler = CaseAssembler(fs, obs, build_target_obs(obs, fio2, vent, text), hourly, self.cases, stays)
+        self.codes = [fs.out_codes[name] for name in CLASSIFIER_VARS]
+        times = torch.as_tensor(np.repeat(GRID_HOURS, len(self.codes)), device=device)[None]
+        variables = torch.tensor(self.codes * len(GRID_HOURS), device=device)[None]
+        self.factor = None
+        if base.flow.noise_kind == "gp":
+            flow = base.flow
+            covariance = gp_covariance(times, variables, torch.ones_like(times, dtype=torch.bool),
+                                       flow.rho, flow.ell, flow.nugget, mix=flow.mix)
+            self.factor = torch.linalg.cholesky(covariance[0])
+        self.use_prior = base.flow.prior != "none"
+
+    def dataset(self, split: str, k: int, seed: int):
+        """(grid, center, decision) tensors for sample_cases(split, k) drawn with the given seed."""
+        from ventflow.features.dataset import sample_cases
+
+        rng = np.random.default_rng(seed)
+        positions = sample_cases(self.cases, split, k, rng)
+        grids, centers, targets = [], [], []
+        for position in positions:
+            ex = self.assembler.example(position, rng)
+            grids.append(observed_grid(ex, self.codes).ravel())
+            anchor = ex.anchor[self.codes]
+            center = anchor[:, 0] * anchor[:, 2] if self.use_prior else np.zeros(len(self.codes))
+            centers.append(np.tile(center, len(GRID_HOURS)))
+            targets.append(ex.strategy)
+        if set(targets) != {0, 1}:
+            raise ValueError(f"{split} must contain both strategies")
+        return tuple(torch.as_tensor(np.asarray(values), device=self.device, dtype=torch.float32)
+                     for values in (grids, centers, targets))
+
+    def noisy(self, y, center, tau, generator):
+        """The FM path state at time tau between the GP noise around the center (tau = 0) and the data (tau = 1)."""
+        noise = torch.randn(y.shape, generator=generator).to(self.device)
+        if self.factor is not None:
+            noise = noise @ self.factor.T
+        return center + tau[:, None] * (y - center) + (1 - tau[:, None]) * noise
+
+
+def main(argv=None):
     parser = argparse.ArgumentParser(description="Train the time-dependent physiology classifier")
     parser.add_argument("--base", default="exp2_fm_base")
     parser.add_argument("--run", default="exp2_physiology")
@@ -99,56 +150,20 @@ def main(argv=None):
         parser.error("epochs, batch-size and k must be positive")
     seed_everything(args.seed)
     device = select_device(args.device)
-    base, extra = load_checkpoint(PROJECT_ROOT / "outputs" / args.base / "model.pt", device)
-    if not base.is_fm or not base.cfg.discrete_states:
-        parser.error("the base must be a Flow Matching model with discrete states")
-    fs = FeatureSpace.from_dict(extra["feature_space"])
-    signature = flow_signature(base, fs)
-    cases, hourly, stays, obs, fio2, vent, text = load_inputs(
-        args.m1, args.m2, extra.get("limit_patients"), args.seed)
-    assembler = CaseAssembler(fs, obs, build_target_obs(obs, fio2, vent, text), hourly, cases, stays)
-    codes = [fs.out_codes[name] for name in CLASSIFIER_VARS]
-    times = torch.as_tensor(np.repeat(GRID_HOURS, len(codes)), device=device)[None]
-    variables = torch.tensor(codes * len(GRID_HOURS), device=device)[None]
-    factor = None
-    if base.flow.noise_kind == "gp":
-        flow = base.flow
-        covariance = gp_covariance(times, variables, torch.ones_like(times, dtype=torch.bool),
-                                   flow.rho, flow.ell, flow.nugget, mix=flow.mix)
-        factor = torch.linalg.cholesky(covariance[0])
-        del flow
-
-    use_prior = base.flow.prior != "none"
-    del base
-
-    def dataset(split, seed):
-        rng = np.random.default_rng(seed)
-        positions = sample_cases(cases, split, args.k, rng)
-        grids, centers, targets = [], [], []
-        for position in positions:
-            ex = assembler.example(position, rng)
-            grids.append(observed_grid(ex, codes).ravel())
-            anchor = ex.anchor[codes]
-            center = anchor[:, 0] * anchor[:, 2] if use_prior else np.zeros(len(codes))
-            centers.append(np.tile(center, len(GRID_HOURS)))
-            targets.append(ex.strategy)
-        if set(targets) != {0, 1}:
-            parser.error(f"{split} must contain both strategies")
-        return tuple(torch.as_tensor(np.asarray(values), device=device, dtype=torch.float32)
-                     for values in (grids, centers, targets))
-
-    train = dataset("train", args.seed + 1)
-    validation = dataset("val", args.seed + 2)
+    try:
+        data = ClassifierData(args.base, args.m1, args.m2, device, args.seed)
+        train = data.dataset("train", args.k, args.seed + 1)
+        validation = data.dataset("val", args.k, args.seed + 2)
+    except ValueError as error:
+        parser.error(str(error))
+    signature = data.signature
     classifier = PhysiologyClassifier().to(device)
     optimizer = torch.optim.AdamW(classifier.parameters(), lr=1e-3)
 
-    def loss(data, idx, generator):
-        y, center, target = (tensor[idx] for tensor in data)
+    def loss(split, idx, generator):
+        y, center, target = (tensor[idx] for tensor in split)
         tau = torch.rand(len(idx), generator=generator).to(device)
-        noise = torch.randn(y.shape, generator=generator).to(device)
-        if factor is not None:
-            noise = noise @ factor.T
-        x = center + tau[:, None] * (y - center) + (1 - tau[:, None]) * noise
+        x = data.noisy(y, center, tau, generator)
         return F.binary_cross_entropy_with_logits(classifier(x, center, tau), target)
 
     generator = torch.Generator().manual_seed(args.seed)
