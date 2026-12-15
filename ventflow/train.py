@@ -198,6 +198,9 @@ def main(argv=None) -> int:
     ap.add_argument("--history-encoder", choices=("transformer", "grafiti-original", "grafiti"),
                     default=ModelConfig.history_encoder,
                     help="조건 인코더(기본: Transformer). grafiti는 이전 실험의 이력 전용 그래프 버전이다.")
+    ap.add_argument("--hist-time-enc", action="store_true",
+                    help="이력 토큰에 측정 경과 시간의 Fourier encoding(sin/cos, 주기 24h/n)을 더한다. "
+                         "기본은 log1p(경과 h)를 선형으로만 넣는다. --history-encoder transformer 또는 grafiti")
     ap.add_argument("--freeze-path-from", help="이 실행의 상태·처치 사슬을 복사해 고정한다")
     ap.add_argument("--flow-path-free", action="store_true",
                     help="연속값 generator가 t₀ 이후 상태·처치 경로를 조건으로 받지 않는다(학습과 생성 모두 '모름'). "
@@ -268,6 +271,8 @@ def main(argv=None) -> int:
     args = ap.parse_args(argv)
     if args.history_encoder == "grafiti" and args.query_self_attn:
         ap.error("--history-encoder grafiti에는 독립 미래 질의가 필요하다.")
+    if args.history_encoder == "grafiti-original" and args.hist_time_enc:
+        ap.error("--hist-time-enc는 grafiti-original 인코더에 쓰지 않는다(시간 노드가 따로 있다).")
     if args.history_encoder == "grafiti-original" and args.query_self_attn:
         ap.error("--query-self-attn을 쓰려면 --history-encoder transformer를 지정한다.")
     if args.freeze_path_from:
@@ -418,6 +423,7 @@ def main(argv=None) -> int:
         n_flow_blocks=args.flow_blocks,
         query_self_attn=args.query_self_attn,
         history_encoder=args.history_encoder,
+        hist_time_enc=args.hist_time_enc,
         grafiti_query_channels=(tuple(fs.hist_codes.get(var, len(fs.hist_vars) + index + 1)
                                       for index, var in enumerate(fs.out_vars))
                                 if args.history_encoder == "grafiti-original" else ()),
@@ -502,6 +508,7 @@ def main(argv=None) -> int:
         "history_h": args.history_h,
         "generator": args.generator,
         "history_encoder": args.history_encoder,
+        "hist_time_enc": bool(args.hist_time_enc),
         "frozen_path_from": args.freeze_path_from,
         "fm_arch": args.fm_arch if args.generator == "fm" else None,
         "fm_prior": args.fm_prior if args.generator == "fm" else None,

@@ -110,6 +110,12 @@ class ConditionEncoder(nn.Module):
         self.hist_var_emb = nn.Embedding(cfg.n_hist_vars + 1, d, padding_idx=0)
         self.hist_value = nn.Linear(1, d)
         self.hist_feat = nn.Linear(cfg.n_hist_feats, d) if cfg.n_hist_feats > 0 else None
+        # 경과 시간 Fourier encoding(cfg.hist_time_enc). hist_feat의 첫 열이 log1p(경과 h)이므로 그 열이 있어야 한다.
+        self.hist_time = None
+        if getattr(cfg, "hist_time_enc", False):
+            if cfg.n_hist_feats < 1:
+                raise ValueError("hist_time_enc에는 이력 경과 시간 특성(n_hist_feats ≥ 1)이 필요합니다.")
+            self.hist_time = TimeEncoding(d, horizon=24.0)
 
         self.static_base = nn.Parameter(torch.zeros(d))
         self.static_proj = nn.Linear(cfg.n_static, d) if cfg.n_static > 0 else None
@@ -185,6 +191,9 @@ class ConditionEncoder(nn.Module):
         hist = self.hist_var_emb(batch.hist_var) + self.hist_value(batch.hist_value.unsqueeze(-1))
         if self.hist_feat is not None:
             hist = hist + self.hist_feat(batch.hist_feat)
+        if self.hist_time is not None:
+            # 몇 시간 전 측정인지를 sin/cos(2πn·경과/24h)로 더한다. 순서 번호가 아니라 실제 시간이라 불규칙 간격에 맞다.
+            hist = hist + self.hist_time(torch.expm1(batch.hist_feat[..., 0]))
         hist = hist + self.type_emb.weight[self.TYPE_HIST]
         if self.cfg.history_encoder == "grafiti":
             # 측정 시각이 같은 이력만 같은 시간 노드를 공유한다. 미래 질의는 그래프에 넣지 않는다.

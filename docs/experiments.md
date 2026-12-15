@@ -471,3 +471,17 @@ python -m ventflow.evaluate --run grafiti_nf --split test --grid --samples 100 -
 
 GraFITi NF의 확률적 LOCF 대비 비율은 전체 0.913(0.902–0.925), 발관 사례 0.842이고, LOCF 대비는 0.719다.
 GraFITi NF는 상태·처치 사슬을 따로 학습했으므로 FM과의 차이는 encoder·사슬·generator를 함께 바꾼 전체 효과다.
+
+## 이력 경과 시간 Fourier encoding (`--hist-time-enc`, 학습 전)
+
+Transformer 이력 토큰은 측정 경과 시간을 log1p(경과 h) 하나의 선형 변환으로만 받는다(위치 번호 encoding은 쓰지 않는다).
+`--hist-time-enc`는 미래 질의와 같은 `TimeEncoding`(sin/cos, 주기 24h/n, n = 1…8)을 경과 시간에 적용해 이력 토큰에 더한다.
+기존 체크포인트에는 이 키가 없어 꺼진 채로 읽히므로, 효과를 보려면 `re_v21`과 같은 설정에 옵션만 더해 처음부터 학습한다.
+상태·처치 사슬의 전용 인코더도 같은 이력 토큰을 쓰므로 함께 바뀌고, 그래서 `--freeze-path-from re_v21`은 쓸 수 없다.
+
+```bash
+python -m ventflow.train --run re_v21_htime --history-encoder transformer --hist-time-enc --strategy --discrete-states --derived-inputs all --history-h 72 --therapy-chain --more-inputs labs,therapy,urine,body --generator fm --fm-arch mix --fm-prior locf --fm-noise gp --fm-noise-params outputs/re_v13/fm_noise_cross.json --cfg-drop 0.1 --epochs 60 --lr-cosine --max-history 1536
+python -m ventflow.evaluate --run re_v21_htime --split val --grid --samples 100 --batch-size 8 --max-history 1536
+```
+
+`outputs/{re_v21,re_v21_htime}/heldout_forecast_geomean_val_grid.csv`의 확률적 LOCF 대비 CRPS 비율과 `report.json`의 검증 NLL을 비교한다.

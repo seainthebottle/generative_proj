@@ -32,6 +32,9 @@ class ModelConfig:
     # 질의 decoder의 질의 간 self-attention. 키가 없는 예전 체크포인트는 True(위 모듈 설명).
     query_self_attn: bool = True
     history_encoder: str = "transformer"
+    # 이력 토큰에 측정 경과 시간(t₀ − 측정 시각)의 Fourier encoding을 더한다(encoder.py TimeEncoding, 주기 24h/n).
+    # 기본 이력 토큰은 log1p(경과 h) 하나를 선형으로만 넣는다. 키가 없는 예전 체크포인트는 False.
+    hist_time_enc: bool = False
     grafiti_query_channels: tuple[int, ...] = ()
     # 이산 상태 사슬(models/states.py). True이면 support_state·death를 흐름에서 빼고 시간별 범주 사슬로 낸다.
     # 흐름은 그 경로를 조건으로 연속 변수를 낸다. 생성값을 정규화 단위로 돌려주려고 support_state의 중심/척도를 둔다.

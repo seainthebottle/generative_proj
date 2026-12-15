@@ -183,3 +183,25 @@ def test_old_config_keeps_query_self_attention():
     d = small_config().to_dict()
     d.pop("query_self_attn")
     assert ModelConfig.from_dict(d).query_self_attn
+
+
+def test_history_time_encoding_is_used_and_optional():
+    """--hist-time-enc: 경과 시간 Fourier encoding이 이력 표현에 들어가고, 키가 없는 예전 설정은 끈 채로 읽는다."""
+    from ventflow.models.config import ModelConfig
+
+    old = small_config().to_dict()
+    old.pop("hist_time_enc")
+    assert ModelConfig.from_dict(old).hist_time_enc is False
+    assert _model().encoder.hist_time is None
+
+    m = _model(hist_time_enc=True)
+    assert m.encoder.hist_time is not None
+    b = _batch()
+    with torch.no_grad():
+        before, _ = m.encoder.encode_history(b)
+        m.encoder.hist_time.proj.weight.add_(0.5)
+        after, valid = m.encoder.encode_history(b)
+    hist = valid.clone()
+    hist[:, : 1 + m.cfg.n_out_vars] = False  # 정적·anchor 토큰은 이력 attention을 거쳐 간접으로만 바뀐다
+    assert not torch.allclose(before[hist], after[hist])
+    assert torch.isfinite(m.log_prob(b)[0]).all()
